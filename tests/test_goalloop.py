@@ -886,6 +886,98 @@ def test_audit_severity_vocabulary_and_fail_closed_default(
 
 
 @covers("M10-002")
+def test_audit_ingest_rejects_severity_impersonating_titles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec", convergence="no_major")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    paths = LoopPaths(root=tmp_path)
+    findings = tmp_path / "findings.json"
+
+    # A confirmed title starting with a severity parenthetical and NO
+    # structured severity would read back from the audit log as minor
+    # instead of the fail-closed major, flipping no_major convergence.
+    # Ingest rejects it before any write.
+    findings.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "(minor) whatever",
+                    "verdict": "confirmed",
+                    "evidence": "fake repro",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    tracker_before = paths.tracker.read_bytes()
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 2
+    )
+    assert "impersonate the severity notation" in capsys.readouterr().err
+    assert paths.tracker.read_bytes() == tracker_before
+    assert not paths.audit.exists()
+
+    # With the structured field present the paren-prefixed title is accepted:
+    # the parser consumes the structured token as the severity, so the round
+    # reads back minor-only and converges under no_major. Refuted titles are
+    # untouched (REFUTED lines carry no severity).
+    findings.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "(minor) whatever",
+                    "verdict": "confirmed",
+                    "evidence": "fake repro",
+                    "severity": "minor",
+                },
+                {
+                    "title": "(minor) alleged",
+                    "verdict": "refuted",
+                    "evidence": "proof",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    assert _last_json(capsys)["converged"] is True
+    rounds = load_audit_rounds(paths)
+    assert rounds[-1].confirmed_severities == ["minor"]
+    assert rounds[-1].refuted_titles == ["(minor) alleged"]
+
+    # A structured major with a minor-impersonating title stays major:
+    # the structured token wins and the round does NOT converge.
+    major_root = tmp_path / "major"
+    _init_loop(major_root, auditor="codex exec", convergence="no_major")
+    _write_tracker(major_root, ["| A-01 | first | check | done | |"])
+    findings.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "(minor) whatever",
+                    "verdict": "confirmed",
+                    "evidence": "fake repro",
+                    "severity": "major",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(major_root)])
+        == 0
+    )
+    assert _last_json(capsys)["converged"] is False
+    major_rounds = load_audit_rounds(LoopPaths(root=major_root))
+    assert major_rounds[-1].confirmed_severities == ["major"]
+
+
+@covers("M10-002")
 def test_audit_notes_append_an_operator_section_to_the_prompt(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -977,6 +1069,101 @@ def test_init_audit_convergence_flag_round_trips(
     payload = _last_json(capsys)
     assert payload["convergence"] == "no_major"
     assert payload["converged"] is False
+
+
+@covers("M10-002")
+def test_init_rejects_audit_flags_without_auditor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Without --auditor there is no audit block to carry the flags; silently
+    # dropping them would leave the audit vacuously converged — a weaker
+    # definition of done than the operator asked for. Refuse, write nothing.
+    rounds_root = tmp_path / "rounds_only"
+    assert (
+        goalloop_main(
+            [
+                "init",
+                "--name",
+                "demo",
+                "--root",
+                str(rounds_root),
+                "--max-audit-rounds",
+                "2",
+            ]
+        )
+        == 2
+    )
+    error = capsys.readouterr().err
+    assert "--max-audit-rounds" in error
+    assert "require --auditor" in error
+    assert not rounds_root.exists()
+
+    convergence_root = tmp_path / "convergence_only"
+    assert (
+        goalloop_main(
+            [
+                "init",
+                "--name",
+                "demo",
+                "--root",
+                str(convergence_root),
+                "--audit-convergence",
+                "no_major",
+            ]
+        )
+        == 2
+    )
+    assert "require --auditor" in capsys.readouterr().err
+    assert not convergence_root.exists()
+
+    # Both offending flags are named together.
+    both_root = tmp_path / "both_orphaned"
+    assert (
+        goalloop_main(
+            [
+                "init",
+                "--name",
+                "demo",
+                "--root",
+                str(both_root),
+                "--max-audit-rounds",
+                "2",
+                "--audit-convergence",
+                "no_major",
+            ]
+        )
+        == 2
+    )
+    error = capsys.readouterr().err
+    assert "--max-audit-rounds" in error
+    assert "--audit-convergence" in error
+    assert not both_root.exists()
+
+    # With --auditor the same flags round-trip through the charter.
+    audited_root = tmp_path / "with_auditor"
+    assert (
+        goalloop_main(
+            [
+                "init",
+                "--name",
+                "demo",
+                "--root",
+                str(audited_root),
+                "--auditor",
+                "codex exec",
+                "--max-audit-rounds",
+                "2",
+                "--audit-convergence",
+                "no_major",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert goalloop_main(["audit", "status", "--root", str(audited_root)]) == 0
+    payload = _last_json(capsys)
+    assert payload["max_rounds"] == 2
+    assert payload["convergence"] == "no_major"
 
 
 @covers("M10-001")

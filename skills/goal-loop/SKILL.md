@@ -19,9 +19,11 @@ Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop �
 
 1. **Charter the goal.** Run `goalloop init --name <loop> --gate '<command>'`
    (repeat `--gate` for each required check; add `--auditor '<command>'` to
-   enable adversarial audit, and `--gate-timeout-sec <seconds>` to bound each
-   gate's wall-clock — a hung gate is killed and reported as exit 124 with
-   `timed_out: true` instead of blocking the loop forever). Then edit
+   enable adversarial audit — it is the switch that enables the audit flags,
+   so `--max-audit-rounds` and `--audit-convergence` are rejected without it
+   rather than silently dropped — and `--gate-timeout-sec <seconds>` to bound
+   each gate's wall-clock — a hung gate is killed and reported as exit 124
+   with `timed_out: true` instead of blocking the loop forever). Then edit
    `goalloop.charter.md` to a real goal
    definition: concrete Outcome, the Evidence that proves it, explicit Scope
    bounds, and Stop conditions that escalate instead of iterating. If you
@@ -58,7 +60,10 @@ Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop �
    model/agent, read-only). Triage its findings by attempting reproduction,
    write the triaged JSON (`title` / `verdict: confirmed|refuted` /
    `evidence`, plus optional `severity: critical|major|minor` — omitted
-   counts as major), and run `goalloop audit ingest findings.json` —
+   counts as major; a confirmed title must not begin with a parenthesized
+   severity token like `(minor)` when the structured field is absent —
+   ingest rejects it fail-closed), and run `goalloop audit ingest
+   findings.json` —
    confirmed findings become a new `R<N>` tracker wave to implement;
    refutations enter the log so the auditor cannot re-raise them without new
    evidence. Loop until a round satisfies the convergence policy: the default

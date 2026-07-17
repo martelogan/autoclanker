@@ -52,6 +52,11 @@ from goalloop.model import (
 )
 
 _R_WAVE_RE: Final = re.compile(r"^R(\d+)$")
+# A confirmed title beginning with a lowercase-exact severity parenthetical —
+# precisely the token set the audit-log parser can misconsume as the severity
+# when no structured field was written. Rejected at ingest (fail-closed): the
+# log-line format itself is pinned byte-exact and never changes.
+_SEVERITY_TITLE_RE: Final = re.compile(r"^\((critical|major|minor)\)")
 
 EXIT_VALIDATION_ERROR = 2
 
@@ -73,6 +78,27 @@ def run_init(args: argparse.Namespace) -> int:
     gate_timeout_sec = cast("int | None", args.gate_timeout_sec)
     if gate_timeout_sec is not None and gate_timeout_sec <= 0:
         raise ValueError("--gate-timeout-sec must be a positive integer (seconds).")
+    max_audit_rounds = cast("int | None", args.max_audit_rounds)
+    audit_convergence = cast("str | None", args.audit_convergence)
+    if args.auditor is None:
+        orphaned = [
+            flag
+            for flag, value in (
+                ("--max-audit-rounds", max_audit_rounds),
+                ("--audit-convergence", audit_convergence),
+            )
+            if value is not None
+        ]
+        if orphaned:
+            # The charter's audit block exists only when an auditor is
+            # configured; silently dropping these flags would leave the
+            # audit vacuously converged — a weaker definition of done than
+            # the operator asked for. Recorded, never silent: refuse.
+            raise ValueError(
+                f"{' and '.join(orphaned)} require --auditor: without one "
+                "there is no audit block to carry them, and the audit would "
+                "be vacuously converged. Add --auditor or drop the flag(s)."
+            )
     gates = list(args.gate) if args.gate else ["true"]
     paths.root.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
@@ -81,8 +107,10 @@ def run_init(args: argparse.Namespace) -> int:
             args.name,
             gates,
             args.auditor,
-            args.max_audit_rounds,
-            audit_convergence=args.audit_convergence,
+            max_audit_rounds if max_audit_rounds is not None else 10,
+            audit_convergence=(
+                audit_convergence if audit_convergence is not None else "zero"
+            ),
             gate_timeout_sec=gate_timeout_sec,
         ),
     )
@@ -414,6 +442,21 @@ def _parse_triaged_findings(
                     f"Finding {label} must not contain '|' or newlines (they "
                     f"would corrupt the tracker table): {value!r}"
                 )
+        if (
+            verdict == "confirmed"
+            and severity is None
+            and _SEVERITY_TITLE_RE.match(title)
+        ):
+            # Without a structured severity, the parenthesized prefix would
+            # round-trip through the audit log as the finding's severity —
+            # e.g. "(minor) whatever" reads back as minor instead of the
+            # fail-closed default, flipping no_major convergence.
+            raise ValueError(
+                f"Confirmed finding title {title!r} would impersonate the "
+                "severity notation in the audit log. Provide the structured "
+                '"severity" field, or rename the title so it does not start '
+                "with a parenthesized severity token."
+            )
         (confirmed if verdict == "confirmed" else refuted).append(
             {"title": title, "evidence": evidence, "severity": severity}
         )
@@ -772,14 +815,23 @@ def register_goalloop_commands(
         "--auditor",
         help="Command that runs an independent read-only audit (e.g. codex exec).",
     )
-    init.add_argument("--max-audit-rounds", type=int, default=10)
+    init.add_argument(
+        "--max-audit-rounds",
+        type=int,
+        default=None,
+        help="Adversarial audit round cap (default 10); requires --auditor "
+        "— passing it without one is a validation error, never a "
+        "silently dropped flag.",
+    )
     init.add_argument(
         "--audit-convergence",
         choices=("zero", "no_major"),
-        default="zero",
-        help="Convergence policy: zero = a round confirming nothing new; "
-        "no_major = a round confirming nothing critical/major (large "
-        "surfaces where esoteric minor findings never dry up).",
+        default=None,
+        help="Convergence policy: zero (default) = a round confirming "
+        "nothing new; no_major = a round confirming nothing "
+        "critical/major (large surfaces where esoteric minor findings "
+        "never dry up). Requires --auditor — passing it without one is "
+        "a validation error, never a silently dropped flag.",
     )
     _add_root(init)
     _set(init, run_init)

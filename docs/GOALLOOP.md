@@ -34,6 +34,10 @@ artifact), and use exit codes: 0 success, 1 not-met/gate-failure
   — scaffold the charter and tracker; refuses to overwrite an existing loop.
   `K` defaults to 10: audits should run as long as needed for convergence,
   with the cap as a runaway backstop rather than an expected stop.
+  `--max-audit-rounds` and `--audit-convergence` require `--auditor`: passing
+  either without one is a validation error (exit 2, nothing written) — the
+  audit block exists only when an auditor is configured, so the flags would
+  otherwise be silently dropped and the audit left vacuously converged.
 - `goalloop status` — progress summary: per-wave done/total with pending rows,
   gates, audit state.
 - `goalloop assert ID_OR_WAVE...` — exit 1 unless the named rows/waves are
@@ -82,6 +86,11 @@ artifact), and use exit codes: 0 success, 1 not-met/gate-failure
   machinery drives the fixes), with the severity recorded on the tracker row
   and the audit-log line; refutations go to the audit log. Rounds past
   `max_rounds` are rejected with instructions to escalate to a human.
+  A confirmed title must not begin with a parenthesized severity token
+  (`(critical)`/`(major)`/`(minor)`) when the structured `severity` field is
+  absent — ingest rejects it fail-closed, because the bare parenthetical
+  would read back from the audit log as that severity instead of the
+  fail-closed default; provide the structured field or rename the title.
   Ingestion is a **lock-guarded, findings-digest-idempotent transaction**:
   the whole read-check-append sequence holds the loop lock (concurrent
   ingests serialize instead of writing duplicate rounds), and the findings
@@ -113,8 +122,12 @@ completed round confirms nothing new. Under `audit.convergence: no_major` it
 converges when a round confirms nothing of critical or major severity — a
 minor-only round converges. A finding ingested without a severity counts as
 major (fail-closed: an unlabeled finding must never be what lets the audit
-converge). With no auditor configured, the audit phase is vacuously
-converged. The convergence policy and notes join the contract digest, so
+converge), and confirmed titles that would impersonate the severity notation
+— a leading `(critical)`/`(major)`/`(minor)` with no structured field — are
+rejected at ingest rather than reinterpreted. With no auditor configured,
+the audit phase is vacuously converged (which is why `init` refuses audit
+flags without `--auditor`). The convergence policy and notes join the
+contract digest, so
 changing either mid-loop is goalpost-moving: `goal` blocks until an explicit
 re-lock.
 
