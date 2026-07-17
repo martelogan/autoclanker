@@ -1,4 +1,4 @@
-use clankerprof_core::compare::{compare_json, CompareOptions};
+use clankerprof_core::compare::{compare_json, CompareOptions, COMPARE_SCHEMA_VERSION};
 use clankerprof_core::facts::sample_facts_from_json;
 use clankerprof_core::model::ProfileFacts;
 use clankerprof_core::render::{
@@ -312,6 +312,16 @@ struct CompareArgs {
         overrides_with = "threshold_rel"
     )]
     threshold_rel: String,
+    /// Absolute time-increase threshold in nanoseconds for the dual-axis gate.
+    // String, not i64: the strict shared grammar (digits only — no sign,
+    // whitespace, or underscores) owns the error message in both languages.
+    #[arg(
+        long,
+        default_value = "0",
+        allow_negative_numbers = true,
+        overrides_with = "threshold_time_ns"
+    )]
+    threshold_time_ns: String,
     /// Comma-delimited slice names to gate on.
     #[arg(long, overrides_with = "focus_slices")]
     focus_slices: Option<String>,
@@ -1344,10 +1354,21 @@ fn parse_compare_threshold(raw: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+/// Strict shared grammar with Python's `_compare_time_threshold`: ASCII
+/// digits only (no sign, whitespace, or underscores), range 0..=i64::MAX.
+fn parse_compare_time_threshold(raw: &str) -> Result<i64, String> {
+    let message = "Compare time threshold must be a non-negative integer.";
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(message.to_string());
+    }
+    raw.parse::<i64>().map_err(|_| message.to_string())
+}
+
 fn run_compare(args: CompareArgs) -> Result<i32, String> {
     let options = CompareOptions {
         threshold_abs: parse_compare_threshold(&args.threshold_abs)?,
         threshold_rel: parse_compare_threshold(&args.threshold_rel)?,
+        threshold_time_ns: parse_compare_time_threshold(&args.threshold_time_ns)?,
         focus_slices: split_focus(args.focus_slices.as_deref()),
         focus_boundaries: split_focus(args.focus_boundaries.as_deref()),
     };
@@ -1370,12 +1391,15 @@ fn run_compare(args: CompareArgs) -> Result<i32, String> {
             "has_regression": has_regression,
             "ok": true,
             "output": output_path.to_string_lossy(),
+            "schema_version": COMPARE_SCHEMA_VERSION,
             "tool": "clankerprof_compare",
         }),
         None => serde_json::Value::Null,
     };
     emit_with_receipt(&rendered, args.output.as_ref(), receipt)?;
-    Ok(if has_regression { 2 } else { 0 })
+    // 5, not 2: a measured regression must stay distinguishable from
+    // validation errors for exit-code-only consumers (goalloop gates, CI).
+    Ok(if has_regression { 5 } else { 0 })
 }
 
 fn split_focus(value: Option<&str>) -> BTreeSet<String> {

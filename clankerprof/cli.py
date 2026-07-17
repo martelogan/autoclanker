@@ -11,7 +11,7 @@ import zlib
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, Final, NoReturn, cast
 
 import yaml
 
@@ -69,6 +69,12 @@ from clankerprof.render import (
     strict_int64,
 )
 from clankerprof.stats import CategoryStats
+
+# A measured regression is not a malformed input: exit-code-only consumers
+# (goalloop gates, CI) must be able to tell 'regression found' (5, verdict on
+# stdout) from validation errors (2, error envelope on stderr). Mirrored by
+# clankerprof-rs and the autoclanker pprof umbrella.
+EXIT_REGRESSION: Final = 5
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -1381,6 +1387,9 @@ def run_boundaries(args: argparse.Namespace) -> dict[str, Any]:
 
 
 _COMPARE_THRESHOLD_MESSAGE = "Compare thresholds must be finite, non-negative numbers."
+_COMPARE_TIME_THRESHOLD_MESSAGE = (
+    "Compare time threshold must be a non-negative integer."
+)
 
 
 def _compare_threshold(raw: object) -> float:
@@ -1390,6 +1399,17 @@ def _compare_threshold(raw: object) -> float:
         value = float(cast(float, raw))
     if value < 0:
         raise ValueError(_COMPARE_THRESHOLD_MESSAGE)
+    return value
+
+
+def _compare_time_threshold(raw: str) -> int:
+    """Strict shared grammar with the Rust core: ASCII digits only (no sign,
+    whitespace, or underscores), range 0..=i64::MAX."""
+    if re.fullmatch(r"\d+", raw, re.ASCII) is None:
+        raise ValueError(_COMPARE_TIME_THRESHOLD_MESSAGE)
+    value = int(raw)
+    if value > 2**63 - 1:
+        raise ValueError(_COMPARE_TIME_THRESHOLD_MESSAGE)
     return value
 
 
@@ -1404,6 +1424,7 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         CompareOptions(
             threshold_abs=_compare_threshold(args.threshold_abs),
             threshold_rel=_compare_threshold(args.threshold_rel),
+            threshold_time_ns=_compare_time_threshold(args.threshold_time_ns),
             focus_slices=_focus_slices(args.focus_slices),
             focus_boundaries=_focus_slices(args.focus_boundaries),
         ),
@@ -1418,6 +1439,7 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
             "tool": "clankerprof_compare",
             "ok": True,
             "output": args.output,
+            "schema_version": payload["schema_version"],
             "has_regression": payload["has_regression"],
         }
     return payload
@@ -1654,6 +1676,11 @@ def register_commands(subparsers: Any) -> None:
     # rejects spellings like '1_0' and ' 2 ' that bare float() accepts.
     compare.add_argument("--threshold-abs", default=2.0)
     compare.add_argument("--threshold-rel", default=15.0)
+    # String for the same reason: the shared digits-only int grammar rejects
+    # signs, whitespace, and underscores identically in both languages. The
+    # default 0 makes any absolute-time increase a necessary condition while
+    # keeping identical reports non-regressing (strictly-greater gate).
+    compare.add_argument("--threshold-time-ns", default="0")
     compare.add_argument("--focus-slices")
     compare.add_argument(
         "--focus-boundaries",
@@ -1768,7 +1795,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if payload.get("tool") == "clankerprof_compare" and payload.get(
             "has_regression"
         ):
-            return 2
+            return EXIT_REGRESSION
         return 0
     except ValueError as exc:
         print(

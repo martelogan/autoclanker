@@ -117,7 +117,7 @@ callers, or compare gates.
 | slice JSON | Responsibility view with top frames and metadata. |
 | sample-facts JSON | Stable decoded facts that target and slice projections can replay. |
 | semantic callers CSV | Runtime/native leaves such as `Object#new` mapped back to callers. |
-| compare JSON + exit code | Before/after regression gate for benchmark or CI use. |
+| compare JSON + exit code | Before/after dual-axis regression gate (`clankerprof.compare.v2`) for benchmark or CI use: exit 5 = regression found, exit 2 = validation error. |
 
 ## Architecture
 
@@ -491,19 +491,34 @@ alias for existing scripts.
 
 ## Compare Gates
 
-`compare` consumes two slice or boundary JSON reports and fails with exit code
-`2` when a focused row crosses both absolute and relative thresholds:
+`compare` consumes two slice or boundary JSON reports and emits a versioned
+`clankerprof.compare.v2` verdict. A row is a regression only when BOTH axes
+worsen: its share crosses the absolute (`--threshold-abs` percentage points)
+and relative (`--threshold-rel` percent) thresholds AND its absolute time
+grows by more than `--threshold-time-ns` nanoseconds (default 0: any absolute
+increase). A uniformly faster profile whose mix shifts is therefore never
+flagged. Per-row absolute time comes from the report's own fields (`time_ns`
+on slice/bucket/category/domain rows, `total_time_ns` on boundary rows); rows
+without time fields keep the legacy share-only gate, recorded per row as
+`"gate_basis": "share_only"` (`"share_and_time"` when both axes were judged)
+alongside `before_time_ns`/`after_time_ns`/`delta_time_ns`:
 
 ```bash
 clankerprof compare \
   --before tmp/before.json \
   --after tmp/after.json \
   --threshold-abs 2.0 \
-  --threshold-rel 15.0
+  --threshold-rel 15.0 \
+  --threshold-time-ns 0
 ```
 
-This makes profile evidence usable in CI or benchmark harnesses without
-depending on terminal-only summaries.
+When a regression is found the verdict prints to stdout and the CLI exits
+with code `5` — distinct from validation errors, which exit `2` with an error
+envelope on stderr — so exit-code-only consumers (CI, goalloop gates) can
+tell a measured regression from garbage input. The same codes apply through
+`autoclanker pprof compare` and `clankerprof-rs`. This makes profile evidence
+usable in CI or benchmark harnesses without depending on terminal-only
+summaries.
 
 ## Library Map
 

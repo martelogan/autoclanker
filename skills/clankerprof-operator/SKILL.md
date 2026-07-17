@@ -79,6 +79,21 @@ clankerprof slices --facts profile-facts.json --config clankerprof-slices.yml --
 clankerprof compare --before before-scopes.json --after after-scopes.json --focus-scopes "Request render"
 ```
 
+The compare gate is dual-axis (`clankerprof.compare.v2`): a row regresses only
+when its share crosses `--threshold-abs`/`--threshold-rel` AND its absolute
+time grows by more than `--threshold-time-ns` (default 0 — any increase). A
+uniformly faster profile whose mix shifts is never flagged; rows without time
+fields keep the legacy share-only gate, recorded per row as
+`"gate_basis": "share_only"`. Branch on exit codes, not output scraping:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | No regression; verdict JSON on stdout. |
+| 5 | Regression found; verdict JSON on stdout. |
+| 2 | Validation or usage error; `{"ok": false, "error": ...}` on stderr. |
+
+The same codes apply through `autoclanker pprof compare` and `clankerprof-rs`.
+
 When real-profile reference artifacts are available locally, use the parity
 helper. Do not commit profiles or private reference outputs.
 

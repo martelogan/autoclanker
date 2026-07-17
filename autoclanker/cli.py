@@ -28,6 +28,11 @@ from goalloop.cli import register_goalloop_commands
 EXIT_VALIDATION_ERROR = 2
 EXIT_SESSION_ERROR = 3
 EXIT_ADAPTER_ERROR = 4
+# 'pprof compare' found a measured regression: distinct from the validation/
+# session/adapter namespace so exit-code-only consumers (goalloop gates, CI)
+# never confuse a real regression with garbage input. Mirrors the standalone
+# clankerprof CLI and clankerprof-rs.
+EXIT_COMPARE_REGRESSION = 5
 
 _LOCAL_OUTPUT_COMMAND_PREFIXES = (
     ("bigbets", "emit"),
@@ -184,7 +189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if payload.get("tool") == "clankerprof_compare" and payload.get(
             "has_regression"
         ):
-            return EXIT_VALIDATION_ERROR
+            return EXIT_COMPARE_REGRESSION
         return 0
     except ValidationFailure as exc:
         _emit_error(str(exc))

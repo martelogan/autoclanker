@@ -36,7 +36,10 @@ JSON payload is authoritative: validation errors emit `{"ok": false, "error":
 …}` on stderr; structural blocks emit `{"ok": false, "reason": …}` on stdout
 with a reason other than `gate failed`; gate failures emit reason
 `gate failed` with a `results` array. Exit 0 = done remains the only contract
-harness drivers rely on. Also available as `autoclanker goalloop …`.
+harness drivers rely on. For example, a `clankerprof compare` gate that finds
+a regression fails the gate with code 5 (propagated verbatim), distinguishable
+from a malformed-report validation failure (2). Also available as
+`autoclanker goalloop …`.
 
 - `goalloop init --name N [--gate CMD]... [--gate-timeout-sec S] [--auditor CMD]
   [--max-audit-rounds K] [--audit-convergence zero|no_major]

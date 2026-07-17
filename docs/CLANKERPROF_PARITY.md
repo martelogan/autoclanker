@@ -176,6 +176,7 @@ semantics.
 | Structured slice comparison with absolute/relative thresholds | covered | `test_clankerprof_slice_analysis_supports_filters_collapse_attributes_and_compare` |
 | Structured boundary comparison over boundary, bucket, category, and domain rows | covered | `test_clankerprof_compare_supports_boundary_outputs` |
 | Non-zero regression gate exit code | covered | `test_clankerprof_compare_exits_nonzero_for_regression_gate` |
+| Regression exits 5, validation errors exit 2, in Python, the umbrella alias, and clankerprof-rs | covered | `test_clankerprof_compare_regression_exit_is_distinct_from_validation`, `test_clankerprof_rust_compare_dual_axis_gate_matches_python` |
 | Top per-function regressions and improvements in JSON | covered | `test_clankerprof_compare_exits_nonzero_for_regression_gate` |
 | Strict-JSON compare artifacts: new/removed rows serialize `delta_rel` as `null`, never `Infinity` | covered | `test_clankerprof_compare_new_rows_emit_finite_json` |
 | Boundary `top_improvements` ordered by magnitude, most negative first | covered | `test_clankerprof_boundary_compare_orders_top_improvements_by_magnitude` |
@@ -190,6 +191,16 @@ semantics.
 | Empty predicate tables and non-string scope `count` values fail closed in both languages; owner `fallback` follows Python truthiness | covered | `test_clankerprof_scope_config_rejects_empty_tables_and_bad_count`, `test_clankerprof_rust_facts_and_scope_validation_matches_python` |
 | Library regexes name libraries via participating group 1 with whole-match fallback, byte-identically across languages | covered | `test_clankerprof_library_regex_group_fallback`, `test_clankerprof_rust_library_regex_fallback_matches_python` |
 | Text compare report wording from older slice tools | not claimed | JSON gate compatibility is the stable contract. |
+
+## Compare gates
+
+| Capability | Status | Test coverage |
+| --- | --- | --- |
+| Regression gate requires share AND absolute-time increase; time-less rows fall back to recorded share-only gating; verdict is versioned clankerprof.compare.v2 | covered | `test_clankerprof_compare_absolute_speedup_is_not_a_regression`, `test_clankerprof_compare_share_only_rows_keep_legacy_gate`, `test_clankerprof_rust_compare_dual_axis_gate_matches_python` |
+| Per-row absolute time reads the report's own keys (`time_ns` on slice/bucket/category/domain rows, `total_time_ns` on boundary rows); a name absent from one report resolves to 0, a present row lacking its time key resolves to the share-only fallback | covered | `test_clankerprof_compare_share_only_rows_keep_legacy_gate`, `test_clankerprof_rust_compare_dual_axis_gate_matches_python` |
+| Present time fields must be JSON integers within the aggregate range; deltas beyond the aggregate bound fail closed with shared messages in both languages | covered | `test_clankerprof_compare_time_fields_must_be_integers`, Rust `compare.rs` unit tests |
+| `--threshold-time-ns` shares one strict digits-only grammar (no sign/whitespace/underscores, range 0..=i64::MAX) with a strictly-greater gate in both CLIs | covered | `test_clankerprof_compare_time_threshold_flag_uses_strict_grammar`, `test_clankerprof_rust_compare_dual_axis_gate_matches_python` |
+| Verdicts and `--output` receipts carry `schema_version` `clankerprof.compare.v2`; the constant is pinned symmetric across languages | covered | `test_clankerprof_compare_schema_version_is_symmetric`, `test_clankerprof_compare_output_receipt_preserves_regression_exit` |
 
 ## CLI stream contract
 

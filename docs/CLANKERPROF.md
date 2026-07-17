@@ -53,7 +53,7 @@ names remain accepted for compatibility; new configs should prefer `scope`,
 | `clankerprof scopes` | Explain one or more parent denominators with cost kinds, display rollups, owners, and calibrated attributables. | JSON scope reports using the compatible boundary payload schema. |
 | `clankerprof boundaries` | Compatibility alias for `scopes`. | JSON boundary reports. |
 | `clankerprof slices` | Attribute selected CPU to path-based responsibility slices with filters, collapse rules, and metadata. | JSON slice reports for humans, agents, and compare gates. |
-| `clankerprof compare` | Compare two slice or boundary JSON outputs with absolute and relative regression thresholds. | JSON delta report plus exit code `2` on regression. |
+| `clankerprof compare` | Compare two slice or boundary JSON outputs with a dual-axis gate: share thresholds plus an absolute-time increase. | Versioned `clankerprof.compare.v2` delta report plus exit code `5` on regression (`2` stays validation errors). |
 | `clankerprof facts` | Export the decoded pprof sample-facts model for golden tests, agents, or cross-language parity work. | Versioned sample-facts JSON. |
 | `autoclanker pprof ...` | Run the same subcommands through the main `autoclanker` CLI. | Same payloads as `clankerprof`. |
 
@@ -544,8 +544,13 @@ clankerprof compare \
 
 For slice reports, the command returns per-slice deltas plus top function
 regressions/improvements. For boundary reports, it returns stable deltas for
-boundary, bucket, category, and domain rows. The CLI exits `2` when a
-regression exceeds the configured thresholds for gate-friendly automation.
+boundary, bucket, category, and domain rows. The gate is dual-axis: a row
+regresses only when its share crosses both thresholds AND its absolute time
+grows by more than `--threshold-time-ns` (default 0 — any increase). Rows
+without time fields keep the legacy share-only gate, recorded per row as
+`"gate_basis": "share_only"`. The CLI exits `5` when a
+regression exceeds the configured thresholds for gate-friendly automation;
+validation errors keep exit `2`.
 `autoclanker pprof ...` exposes the same subcommands as a convenience alias.
 
 ## Library Shape

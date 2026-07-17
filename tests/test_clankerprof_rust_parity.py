@@ -575,6 +575,179 @@ def test_clankerprof_rust_compare_matches_python_boundary_compare(
     assert improvements[0]["name"] == "render"
 
 
+def test_clankerprof_compare_schema_version_is_symmetric() -> None:
+    from clankerprof.compare import COMPARE_SCHEMA_VERSION
+
+    rust_source = (
+        Path(__file__).resolve().parents[1]
+        / "crates"
+        / "clankerprof-core"
+        / "src"
+        / "compare.rs"
+    ).read_text(encoding="utf-8")
+    assert (
+        f'pub const COMPARE_SCHEMA_VERSION: &str = "{COMPARE_SCHEMA_VERSION}";'
+        in rust_source
+    )
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_dual_axis_gate_matches_python(
+    tmp_path: Path,
+) -> None:
+    # The verifier probe: uniformly faster profile whose app share rises.
+    # Byte parity covers the v2 verdict fields (schema_version, gate_basis,
+    # before/after/delta_time_ns), and the exit-code contract distinguishes
+    # regression (5) from validation errors (2) in both binaries.
+    before: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 10_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 50.0, "time_ns": 5_000_000_000},
+            {"name": "other", "pct": 50.0, "time_ns": 5_000_000_000},
+        ],
+    }
+    after_fast: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 5_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 60.0, "time_ns": 3_000_000_000},
+            {"name": "other", "pct": 40.0, "time_ns": 2_000_000_000},
+        ],
+    }
+    after_slow: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 12_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 60.0, "time_ns": 7_200_000_000},
+            {"name": "other", "pct": 40.0, "time_ns": 4_800_000_000},
+        ],
+    }
+    before_path = tmp_path / "dual-before.json"
+    fast_path = tmp_path / "dual-after-fast.json"
+    slow_path = tmp_path / "dual-after-slow.json"
+    malformed_path = tmp_path / "dual-malformed.json"
+    before_path.write_text(json.dumps(before), encoding="utf-8")
+    fast_path.write_text(json.dumps(after_fast), encoding="utf-8")
+    slow_path.write_text(json.dumps(after_slow), encoding="utf-8")
+    malformed_path.write_text(
+        json.dumps({"tool": "clankerprof_slices"}), encoding="utf-8"
+    )
+
+    # Absolute speedup: exit 0 in both languages, byte-identical v2 verdicts.
+    speedup_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(fast_path),
+    ]
+    python_run = _run_python_cli_raw(speedup_argv)
+    rust_run = _run_rust_cli_raw(speedup_argv)
+    assert python_run.returncode == 0, python_run.stdout
+    assert rust_run.returncode == 0, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+    verdict = json.loads(python_run.stdout)
+    assert verdict["schema_version"] == "clankerprof.compare.v2"
+    assert verdict["has_regression"] is False
+    app_row = next(row for row in verdict["slices"] if row["name"] == "app")
+    assert app_row["gate_basis"] == "share_and_time"
+    assert app_row["delta_time_ns"] == -2_000_000_000
+
+    # Genuine dual-axis regression: exit 5 (not the validation 2) in both.
+    regression_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(slow_path),
+    ]
+    python_run = _run_python_cli_raw(regression_argv)
+    rust_run = _run_rust_cli_raw(regression_argv)
+    assert python_run.returncode == 5, python_run.stdout
+    assert rust_run.returncode == 5, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+    assert json.loads(python_run.stdout)["has_regression"] is True
+
+    # Malformed input on the same command surface: exit 2 with an identical
+    # error envelope on stderr and empty stdout.
+    malformed_argv = [
+        "compare",
+        "--before",
+        str(malformed_path),
+        "--after",
+        str(fast_path),
+    ]
+    python_run = _run_python_cli_raw(malformed_argv)
+    rust_run = _run_rust_cli_raw(malformed_argv)
+    assert python_run.returncode == 2, python_run.stderr
+    assert rust_run.returncode == 2, rust_run.stderr
+    assert python_run.stdout == "" and rust_run.stdout == ""
+    assert rust_run.stderr == python_run.stderr
+
+    # --threshold-time-ns shares one strict digits-only grammar and gates
+    # identically: at the exact delta it stays stable, below it regresses.
+    for spelling in ("1_0", " 2 ", "1.5", "+1", "9223372036854775808"):
+        envelope = _assert_identical_envelope(
+            [*regression_argv, "--threshold-time-ns", spelling],
+            f"time-threshold-{spelling!r}",
+        )
+        assert json.loads(envelope) == {
+            "ok": False,
+            "error": "Compare time threshold must be a non-negative integer.",
+        }
+    at_threshold = _assert_identical_success(
+        [*regression_argv, "--threshold-time-ns", "2200000000"],
+        "time-threshold-at-delta",
+    )
+    assert json.loads(at_threshold)["has_regression"] is False
+    below_argv = [*regression_argv, "--threshold-time-ns", "2199999999"]
+    python_run = _run_python_cli_raw(below_argv)
+    rust_run = _run_rust_cli_raw(below_argv)
+    assert python_run.returncode == 5, python_run.stdout
+    assert rust_run.returncode == 5, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+
+    # Time-less rows keep the recorded share-only fallback byte-identically.
+    shareonly_before = tmp_path / "shareonly-before.json"
+    shareonly_after = tmp_path / "shareonly-after.json"
+    shareonly_before.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 100},
+                "slices": [{"name": "hot", "pct": 10.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shareonly_after.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 100},
+                "slices": [{"name": "hot", "pct": 50.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shareonly_argv = [
+        "compare",
+        "--before",
+        str(shareonly_before),
+        "--after",
+        str(shareonly_after),
+    ]
+    python_run = _run_python_cli_raw(shareonly_argv)
+    rust_run = _run_rust_cli_raw(shareonly_argv)
+    assert python_run.returncode == 5, python_run.stdout
+    assert rust_run.returncode == 5, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+    shareonly_row = json.loads(python_run.stdout)["slices"][0]
+    assert shareonly_row["gate_basis"] == "share_only"
+    assert shareonly_row["delta_time_ns"] is None
+
+
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
 def test_clankerprof_rust_cli_rejects_malformed_flags(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
@@ -721,7 +894,7 @@ def test_clankerprof_rust_output_receipts_and_usage_envelopes_match_python(
                 str(after_path),
             ]
         )
-        == 2
+        == 5
     )
     python_receipt = capsys.readouterr().out
     completed = run_rust(
@@ -735,7 +908,7 @@ def test_clankerprof_rust_output_receipts_and_usage_envelopes_match_python(
             str(after_path),
         ]
     )
-    assert completed.returncode == 2, completed.stderr
+    assert completed.returncode == 5, completed.stderr
     assert completed.stdout.replace(
         str(rust_compare), "<path>"
     ) == python_receipt.replace(str(python_compare), "<path>")
@@ -3195,8 +3368,8 @@ def test_clankerprof_rust_round3_fixes_match_python(tmp_path: Path) -> None:
     ]
     python_run = _run_python_cli_raw(argv)
     rust_run = _run_rust_cli_raw(argv)
-    assert python_run.returncode == 2, python_run.stderr
-    assert rust_run.returncode == 2, rust_run.stderr
+    assert python_run.returncode == 5, python_run.stderr
+    assert rust_run.returncode == 5, rust_run.stderr
     assert rust_run.stdout == python_run.stdout
     payload = json.loads(python_run.stdout)
     negative = next(row for row in payload["slices"] if row["name"] == "negative")
@@ -5523,8 +5696,8 @@ def test_clankerprof_rust_round10_cluster_z_matches_python(tmp_path: Path) -> No
     ]
     python_run = _run_python_cli_raw(unfocused_argv)
     rust_run = _run_rust_cli_raw(unfocused_argv)
-    assert python_run.returncode == 2, python_run.stderr
-    assert rust_run.returncode == 2, rust_run.stderr
+    assert python_run.returncode == 5, python_run.stderr
+    assert rust_run.returncode == 5, rust_run.stderr
     assert python_run.stdout == rust_run.stdout
     assert json.loads(python_run.stdout)["has_regression"] is True
 

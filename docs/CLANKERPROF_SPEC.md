@@ -742,9 +742,21 @@ present `null` is a wrong shape and a validation error, not an absent array
 (conflating them would let a nulled-out array turn a real regression into an
 apparent removal). Numeric report fields must be JSON numbers: malformed
 values are a validation error in both implementations, never coerced to
-zero. Compare gates on the supplied percentage fields; per-row `time_ns` is
-evidence for human readers, is not read by the gate, and is not
-cross-validated against the percentages — compare inputs are trusted
+zero. The gate is dual-axis: a row is a regression only when its share
+crosses both percentage thresholds AND its absolute time grows by more than
+`--threshold-time-ns` nanoseconds (default 0 — any increase, strictly
+greater, so identical reports never regress). Per-row absolute time is read
+from the report's own fields — `time_ns` on slice, bucket, category, and
+domain rows, `total_time_ns` on boundary rows; a name absent from one report
+resolves its time to 0 (mirroring the pct default), while a present row
+lacking its time key keeps the legacy share-only gate, recorded per row as
+`"gate_basis": "share_only"` (`"share_and_time"` when both axes were judged).
+Present time values must be JSON integers within the aggregate range
+(`<Context> field '<key>' must be an integer.`), and a time delta beyond the
+aggregate bound fails closed with
+`Compare time delta for '<name>' exceeds the aggregate bound.` in both
+languages. Time fields are not cross-validated against the percentages —
+compare inputs are trusted
 projection artifacts, and compare is not a tamper-detection boundary
 (coherently edited reports are undetectable by construction; the facts
 summary redundancy check exists at import instead, where the decoded
@@ -761,17 +773,27 @@ float grammar
 whitespace, and non-ASCII digits are validation errors, and a NaN, infinite,
 overflowing, or negative threshold is an option-validation error (a
 non-finite threshold would silently disable gating; a negative one would
-gate identical reports as regressions). For slice
+gate identical reports as regressions). `--threshold-time-ns` uses a strict
+digits-only integer grammar (no sign, whitespace, or underscores; range
+0..=i64::MAX) with the shared message
+`Compare time threshold must be a non-negative integer.`. Verdicts are
+versioned: every compare payload carries `schema_version`
+`clankerprof.compare.v2` (v1 is the retroactive name for the unversioned
+legacy verdict). For slice
 payloads, it reports:
 
 - total before/after primary time from summaries;
-- per-slice before percent, after percent, absolute delta, relative delta, and
-  status;
+- per-slice before percent, after percent, absolute delta, relative delta,
+  absolute-time fields (`before_time_ns`/`after_time_ns`/`delta_time_ns`,
+  `null` where unresolved), `gate_basis`, and status;
 - per-function deltas within each slice (frames sharing a function name are
   summed);
 - top regressions and improvements;
 - `has_regression`;
-- exit code `2` for regression through the CLI.
+- exit code `5` for regression through the CLI — distinct from validation
+  errors (`2`) so exit-code-only consumers can tell a measured regression
+  from malformed input, in Python, the umbrella alias, and clankerprof-rs
+  alike.
 
 For boundary payloads, it reports the same threshold semantics over stable
 boundary, bucket, category, and domain rows. Boundary compare is intentionally
@@ -833,7 +855,8 @@ hoist inserts the global just after the subcommand, so a later local
 Every subcommand, including `compare`, accepts `--output`. Receipts name the
 writing tool in a `tool` key; the `facts` receipt additionally carries
 `schema_version` and `summary`, and the `compare` receipt additionally
-carries `has_regression`. `compare`'s regression exit code is unchanged by
+carries `has_regression` and `schema_version`. `compare`'s regression exit
+code is unchanged by
 `--output`: the artifact is written and the receipt printed before the
 nonzero exit. `facts` without `--output` prints to stdout exactly the bytes
 it would write to the artifact — compact by default, indented with

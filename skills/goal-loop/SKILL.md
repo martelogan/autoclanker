@@ -119,7 +119,9 @@ contract choice). See docs/GOALLOOP.md and
 - `goalloop goal` exit 3 means a structural block (contract drift, empty
   tracker, pending rows, unconverged audit); gate failures propagate the
   gate's own exit code verbatim — branch on the JSON `reason` field, not the
-  exit code, and treat any nonzero as not-done.
+  exit code, and treat any nonzero as not-done. A `clankerprof compare` gate
+  that finds a regression fails the gate with code 5 (propagated verbatim),
+  distinct from its validation-error code 2.
 - Set `GOALLOOP_ACTOR` to name the driving harness/agent: every history and
   audit event is stamped with a UTC timestamp and that actor.
 - Never weaken gates or audit policy to make `goal` pass — that is contract

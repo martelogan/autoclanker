@@ -3,15 +3,25 @@ from __future__ import annotations
 import math
 
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from clankerprof.model import AGGREGATE_MAX, AGGREGATE_MIN
+
+# v1 is the retroactive name for the unversioned legacy verdict; v2 adds the
+# dual-axis gate fields (before/after/delta_time_ns, gate_basis) and this
+# top-level version marker.
+COMPARE_SCHEMA_VERSION: Final = "clankerprof.compare.v2"
+
+_TIME_THRESHOLD_MESSAGE: Final = (
+    "Compare time threshold must be a non-negative integer."
+)
 
 
 @dataclass(frozen=True, slots=True)
 class CompareOptions:
     threshold_abs: float = 2.0
     threshold_rel: float = 15.0
+    threshold_time_ns: int = 0
     focus_slices: frozenset[str] = frozenset()
     focus_boundaries: frozenset[str] = frozenset()
 
@@ -34,6 +44,13 @@ def _validated_options(options: CompareOptions | None) -> CompareOptions:
         # A non-finite threshold would silently disable gating; a negative one
         # would gate identical reports as regressions (0 > -1).
         raise ValueError("Compare thresholds must be finite, non-negative numbers.")
+    if isinstance(resolved.threshold_time_ns, bool) or not (
+        0 <= resolved.threshold_time_ns <= 2**63 - 1
+    ):
+        # Same fail-closed posture as the share thresholds: a negative time
+        # threshold would gate identical reports as regressions (0 > -1), and
+        # values beyond i64 could not be mirrored by the Rust core.
+        raise ValueError(_TIME_THRESHOLD_MESSAGE)
     return resolved
 
 
@@ -54,6 +71,42 @@ def _require_number(payload: dict[str, Any], key: str, context: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{context} field {key!r} must be a number.")
     return float(value)
+
+
+def _row_time(payload: dict[str, Any], key: str, context: str) -> int | None:
+    """Per-row absolute time for the dual-axis gate: a present row without its
+    time key resolves to ``None`` (the recorded share-only fallback), while a
+    present value must be a JSON integer within the aggregate bounds. Callers
+    resolve row-level absence (a name missing from one report entirely) to 0,
+    mirroring the pct default."""
+    if key not in payload:
+        return None
+    value: object = payload[key]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not AGGREGATE_MIN <= value <= AGGREGATE_MAX
+    ):
+        # Absent and out-of-range values share the message because Rust's JSON
+        # parser cannot distinguish out-of-range integers from non-integers.
+        raise ValueError(f"{context} field {key!r} must be an integer.")
+    return value
+
+
+def _delta_time_ns(
+    before_time: int | None, after_time: int | None, name: str
+) -> int | None:
+    """Absolute-time delta, computed exactly in unbounded ints; a delta of two
+    in-bound values can still exceed the aggregate bound, and fails closed
+    rather than serializing an integer the Rust core cannot represent."""
+    if before_time is None or after_time is None:
+        return None
+    delta = after_time - before_time
+    if not AGGREGATE_MIN <= delta <= AGGREGATE_MAX:
+        raise ValueError(
+            f"Compare time delta for '{name}' exceeds the aggregate bound."
+        )
+    return delta
 
 
 def _require_name(payload: dict[str, Any], key: str, context: str) -> str:
@@ -164,15 +217,38 @@ def _status(
     threshold_abs: float,
     threshold_rel: float,
     in_focus: bool,
+    delta_time_ns: int | None,
+    threshold_time_ns: int,
 ) -> tuple[str, bool]:
     delta_abs = after_pct - before_pct
     delta_rel = _delta_rel(before_pct, after_pct)
-    is_regression = in_focus and delta_abs > threshold_abs and delta_rel > threshold_rel
-    is_improvement = delta_abs < -threshold_abs and delta_rel < -threshold_rel
+    # Dual-axis gate: a regression must increase BOTH the share and the
+    # absolute time. Rows whose absolute time cannot be resolved keep the
+    # legacy share-only gate, recorded per row as gate_basis 'share_only'
+    # rather than silently weakening or hardening the verdict.
+    time_regressed = (
+        delta_time_ns > threshold_time_ns if delta_time_ns is not None else True
+    )
+    time_improved = (
+        delta_time_ns < -threshold_time_ns if delta_time_ns is not None else True
+    )
+    is_regression = (
+        in_focus
+        and delta_abs > threshold_abs
+        and delta_rel > threshold_rel
+        and time_regressed
+    )
+    is_improvement = (
+        delta_abs < -threshold_abs and delta_rel < -threshold_rel and time_improved
+    )
     status = (
         "regression" if is_regression else "improvement" if is_improvement else "stable"
     )
     return status, is_regression
+
+
+def _gate_basis(delta_time_ns: int | None) -> str:
+    return "share_and_time" if delta_time_ns is not None else "share_only"
 
 
 def compare_slice_json(
@@ -222,6 +298,15 @@ def compare_slice_json(
         )
         delta_abs = _finite_value(after_pct - before_pct, name)
         delta_rel = _delta_rel(before_pct, after_pct)
+        before_time = (
+            0
+            if before_payload is None
+            else _row_time(before_payload, "time_ns", "Slice")
+        )
+        after_time = (
+            0 if after_payload is None else _row_time(after_payload, "time_ns", "Slice")
+        )
+        delta_time = _delta_time_ns(before_time, after_time, name)
 
         in_focus = not resolved.focus_slices or name in resolved.focus_slices
         status, is_regression = _status(
@@ -230,6 +315,8 @@ def compare_slice_json(
             threshold_abs=resolved.threshold_abs,
             threshold_rel=resolved.threshold_rel,
             in_focus=in_focus,
+            delta_time_ns=delta_time,
+            threshold_time_ns=resolved.threshold_time_ns,
         )
         if is_regression:
             has_regression = True
@@ -266,8 +353,12 @@ def compare_slice_json(
                 "name": name,
                 "before_pct": before_pct,
                 "after_pct": after_pct,
+                "before_time_ns": before_time,
+                "after_time_ns": after_time,
                 "delta_abs": delta_abs,
                 "delta_rel": _finite_or_none(delta_rel),
+                "delta_time_ns": delta_time,
+                "gate_basis": _gate_basis(delta_time),
                 "status": status,
                 "frame_deltas": frame_deltas,
             }
@@ -288,6 +379,7 @@ def compare_slice_json(
 
     return {
         "tool": "clankerprof_compare",
+        "schema_version": COMPARE_SCHEMA_VERSION,
         "before_total_ns": _summary_total(before),
         "after_total_ns": _summary_total(after),
         "slices": slice_deltas,
@@ -298,9 +390,9 @@ def compare_slice_json(
 
 
 def _insert_row(
-    rows: dict[tuple[str, str, str], float],
+    rows: dict[tuple[str, str, str], tuple[float, int | None]],
     key: tuple[str, str, str],
-    value: float,
+    value: tuple[float, int | None],
     context: str,
 ) -> None:
     if key in rows:
@@ -310,11 +402,16 @@ def _insert_row(
     rows[key] = value
 
 
-def _boundary_rows(payload: dict[str, Any]) -> dict[tuple[str, str, str], float]:
+def _boundary_rows(
+    payload: dict[str, Any],
+) -> dict[tuple[str, str, str], tuple[float, int | None]]:
     raw_boundaries: object = payload.get("boundaries")
     if not isinstance(raw_boundaries, list):
         raise ValueError("Boundary comparison input must contain a boundaries array.")
-    rows: dict[tuple[str, str, str], float] = {}
+    # Values are (pct, absolute time): boundary rows carry their absolute time
+    # as 'total_time_ns'; bucket/category/domain rows carry 'time_ns' — the
+    # exact keys the render layer emits.
+    rows: dict[tuple[str, str, str], tuple[float, int | None]] = {}
     for item in cast(list[object], raw_boundaries):
         if not isinstance(item, dict):
             raise ValueError("Boundary rows must be objects.")
@@ -323,7 +420,10 @@ def _boundary_rows(payload: dict[str, Any]) -> dict[tuple[str, str, str], float]
         _insert_row(
             rows,
             ("boundary", boundary_name, boundary_name),
-            _require_number(boundary, "pct_of_profile", "Boundary"),
+            (
+                _require_number(boundary, "pct_of_profile", "Boundary"),
+                _row_time(boundary, "total_time_ns", "Boundary"),
+            ),
             "Boundary",
         )
         for bucket in _optional_rows(boundary, "buckets", "Boundary"):
@@ -331,7 +431,10 @@ def _boundary_rows(payload: dict[str, Any]) -> dict[tuple[str, str, str], float]
             _insert_row(
                 rows,
                 ("bucket", boundary_name, bucket_name),
-                _require_number(bucket, "pct", "Bucket"),
+                (
+                    _require_number(bucket, "pct", "Bucket"),
+                    _row_time(bucket, "time_ns", "Bucket"),
+                ),
                 "Bucket",
             )
             for category in _optional_rows(bucket, "categories", "Bucket"):
@@ -339,7 +442,10 @@ def _boundary_rows(payload: dict[str, Any]) -> dict[tuple[str, str, str], float]
                 _insert_row(
                     rows,
                     ("category", boundary_name, category_name),
-                    _require_number(category, "pct", "Category"),
+                    (
+                        _require_number(category, "pct", "Category"),
+                        _row_time(category, "time_ns", "Category"),
+                    ),
                     "Category",
                 )
         for domain in _optional_rows(boundary, "domains", "Boundary"):
@@ -347,7 +453,10 @@ def _boundary_rows(payload: dict[str, Any]) -> dict[tuple[str, str, str], float]
             _insert_row(
                 rows,
                 ("domain", boundary_name, domain_name),
-                _require_number(domain, "pct", "Domain"),
+                (
+                    _require_number(domain, "pct", "Domain"),
+                    _row_time(domain, "time_ns", "Domain"),
+                ),
                 "Domain",
             )
     return rows
@@ -382,10 +491,11 @@ def compare_boundary_json(
     has_regression = False
 
     for kind, boundary, name in sorted(row_keys):
-        before_pct = before_rows.get((kind, boundary, name), 0.0)
-        after_pct = after_rows.get((kind, boundary, name), 0.0)
+        before_pct, before_time = before_rows.get((kind, boundary, name), (0.0, 0))
+        after_pct, after_time = after_rows.get((kind, boundary, name), (0.0, 0))
         delta_abs = _finite_value(after_pct - before_pct, name)
         delta_rel = _delta_rel(before_pct, after_pct)
+        delta_time = _delta_time_ns(before_time, after_time, name)
         in_focus = (
             not resolved.focus_boundaries or boundary in resolved.focus_boundaries
         )
@@ -395,6 +505,8 @@ def compare_boundary_json(
             threshold_abs=resolved.threshold_abs,
             threshold_rel=resolved.threshold_rel,
             in_focus=in_focus,
+            delta_time_ns=delta_time,
+            threshold_time_ns=resolved.threshold_time_ns,
         )
         if is_regression:
             has_regression = True
@@ -405,8 +517,12 @@ def compare_boundary_json(
                 "name": name,
                 "before_pct": before_pct,
                 "after_pct": after_pct,
+                "before_time_ns": before_time,
+                "after_time_ns": after_time,
                 "delta_abs": delta_abs,
                 "delta_rel": _finite_or_none(delta_rel),
+                "delta_time_ns": delta_time,
+                "gate_basis": _gate_basis(delta_time),
                 "status": status,
             }
         )
@@ -414,6 +530,7 @@ def compare_boundary_json(
     row_deltas.sort(key=lambda item: abs(cast(float, item["delta_abs"])), reverse=True)
     return {
         "tool": "clankerprof_compare",
+        "schema_version": COMPARE_SCHEMA_VERSION,
         "projection": "boundaries",
         "before_total_ns": _summary_total(before),
         "after_total_ns": _summary_total(after),

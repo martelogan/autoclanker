@@ -68,5 +68,6 @@ clankerprof compare \
   --threshold-rel 15.0
 ```
 
-The compare command accepts slice or boundary/scope JSON. It exits `2` when a focused
-row regresses beyond both thresholds.
+The compare command accepts slice or boundary/scope JSON. It exits `5` when a focused
+row regresses beyond both share thresholds while its absolute time also grows
+(`--threshold-time-ns`, default 0); validation errors exit `2`.
