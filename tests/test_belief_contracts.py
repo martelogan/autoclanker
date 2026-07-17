@@ -9,6 +9,7 @@ from autoclanker.bayes_layer import (
     EraState,
     build_fixture_registry,
     compile_beliefs,
+    effective_metric_provenance,
     ingest_belief_input,
     ingest_human_beliefs,
     load_serialized_payload,
@@ -341,6 +342,52 @@ def test_validate_eval_result_round_trips_optional_run_id() -> None:
     assert serialized["run_id"] == "sha256:" + "ab" * 32
     round_tripped = validate_eval_result(serialized)
     assert round_tripped.run_id == result.run_id
+
+
+@covers("M2-003")
+def test_validate_eval_result_round_trips_optional_metric_provenance() -> None:
+    payload = load_serialized_payload(
+        ROOT / "examples/eval_results/valid_eval_result.json"
+    )
+    # Legacy payloads without metric_provenance stay valid, parse to None,
+    # and resolve to 'real' so old sessions keep their historical semantics.
+    legacy_result = validate_eval_result(payload)
+    assert legacy_result.metric_provenance is None
+    assert effective_metric_provenance(legacy_result) == "real"
+    serialized_legacy = cast(dict[str, object], to_json_value(legacy_result))
+    assert "metric_provenance" not in serialized_legacy
+
+    for provenance in ("real", "heuristic", "fixture", "absent"):
+        payload["metric_provenance"] = provenance
+        result = validate_eval_result(payload)
+        assert result.metric_provenance == provenance
+        assert effective_metric_provenance(result) == provenance
+        serialized = cast(dict[str, object], to_json_value(result))
+        assert serialized["metric_provenance"] == provenance
+        round_tripped = validate_eval_result(serialized)
+        assert round_tripped.metric_provenance == provenance
+
+    payload["metric_provenance"] = "invented"
+    with pytest.raises(ValidationFailure):
+        validate_eval_result(payload)
+
+
+@covers("M2-003")
+def test_effective_metric_provenance_classifies_legacy_metric_source() -> None:
+    payload = load_serialized_payload(
+        ROOT / "examples/eval_results/valid_eval_result.json"
+    )
+    for metric_source, expected in (
+        ("subprocess_output", "real"),
+        ("private_api", "real"),
+        ("local_heuristic", "heuristic"),
+        ("none", "absent"),
+        ("unrecognized_marker", "real"),
+    ):
+        payload["raw_metrics"] = {"score": 0.5, "metric_source": metric_source}
+        result = validate_eval_result(payload)
+        assert result.metric_provenance is None
+        assert effective_metric_provenance(result) == expected
 
 
 @covers("M2-003")

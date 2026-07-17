@@ -48,6 +48,10 @@
     "utility": { "type": "number" },
     "replication_index": { "type": "integer", "minimum": 0 },
     "run_id": { "type": "string", "minLength": 1 },
+    "metric_provenance": {
+      "type": "string",
+      "enum": ["real", "heuristic", "fixture", "absent"]
+    },
     "stdout_digest": { "type": "string" },
     "stderr_digest": { "type": "string" },
     "artifact_paths": {

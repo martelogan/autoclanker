@@ -12,7 +12,10 @@ from autoclanker.bayes_layer.adapters import available_adapter_kinds, load_adapt
 from autoclanker.bayes_layer.adapters.autoresearch import AutoresearchAdapter
 from autoclanker.bayes_layer.adapters.cevolve import CevolveAdapter
 from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
-from autoclanker.bayes_layer.belief_io import validate_adapter_config
+from autoclanker.bayes_layer.belief_io import (
+    effective_metric_provenance,
+    validate_adapter_config,
+)
 from autoclanker.bayes_layer.timeouts import (
     DEFAULT_GIT_TIMEOUT_SEC,
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
@@ -23,6 +26,7 @@ from autoclanker.bayes_layer.timeouts import (
 )
 from autoclanker.bayes_layer.types import (
     AdapterFailure,
+    AdapterKind,
     AdapterTimeout,
     EvalExecutionContext,
     GeneStateRef,
@@ -88,6 +92,50 @@ def test_autoresearch_adapter_falls_back_when_missing_path_allowed() -> None:
     assert metadata is not None
     assert metadata["execution_mode"] == "fixture_fallback"
     assert evaluation.candidate_id == "cand_autoresearch"
+
+
+@covers("M5-001", "M5-002")
+def test_mid_session_fixture_fallback_is_stamped() -> None:
+    """A fixture-fallback evaluation must never masquerade as real metrics."""
+
+    for adapter_cls, kind, missing_dir in (
+        (AutoresearchAdapter, "autoresearch", "missing-autoresearch"),
+        (CevolveAdapter, "cevolve", "missing-cevolve"),
+    ):
+        adapter = adapter_cls(
+            ValidAdapterConfig(
+                kind=cast(AdapterKind, kind),
+                mode="auto",
+                session_root=".autoclanker",
+                repo_path=str(Path(".local") / missing_dir),
+                allow_missing=True,
+            )
+        )
+        evaluation = adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id=f"cand_{kind}_fallback",
+            genotype=adapter.build_registry().default_genotype(),
+        )
+
+        assert evaluation.metric_provenance == "fixture"
+        assert evaluation.raw_metrics["execution_mode"] == "fixture_fallback"
+        assert evaluation.raw_metrics["adapter_kind"] == kind
+        assert effective_metric_provenance(evaluation) == "fixture"
+
+
+@covers("M4-001")
+def test_fixture_adapter_stamps_fixture_provenance() -> None:
+    adapter = FixtureAdapter(_fixture_config())
+    evaluation = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_fixture_provenance",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    assert evaluation.metric_provenance == "fixture"
+    # The honest-fixture raw_metrics surface stays untouched: no fallback
+    # marker is present on a first-class fixture evaluation.
+    assert "execution_mode" not in evaluation.raw_metrics
 
 
 @covers("M5-002")

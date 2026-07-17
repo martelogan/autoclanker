@@ -17,6 +17,7 @@ from autoclanker.bayes_layer.feature_encoder import (
 )
 from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.types import (
+    AggregatedObservation,
     CompiledPriorBundle,
     EncodedCandidate,
     EraState,
@@ -84,6 +85,25 @@ def _prior_lookup(
     }
 
 
+def _objective_aggregates(
+    observations: Sequence[ValidEvalResult],
+    *,
+    registry: GeneRegistry,
+) -> tuple[AggregatedObservation, ...]:
+    """Aggregates that may inform the objective posterior.
+
+    Aggregates whose every row failed or carried non-real metrics
+    (``objective_count == 0``) contribute nothing to the objective fit;
+    feasibility keeps seeing them through ``aggregate_eval_results`` directly.
+    """
+
+    return tuple(
+        aggregate
+        for aggregate in aggregate_eval_results(observations, registry=registry)
+        if aggregate.objective_count > 0
+    )
+
+
 def _target_kind_for_feature(feature_name: str) -> str:
     if feature_name.startswith("pair:"):
         return "pair_effect"
@@ -99,7 +119,7 @@ def _pair_whitelist(
     compiled_priors: CompiledPriorBundle,
     config: BayesLayerConfig,
 ) -> set[str]:
-    aggregates = aggregate_eval_results(observations, registry=registry)
+    aggregates = _objective_aggregates(observations, registry=registry)
     pair_support = Counter[str]()
     for _aggregate, encoded in iter_feature_memberships(aggregates, registry=registry):
         pair_support.update(encoded.pair_effects)
@@ -160,7 +180,7 @@ def _sorted_feature_names(
     config: BayesLayerConfig,
 ) -> tuple[str, ...]:
     feature_names = set(prior_lookup)
-    aggregates = aggregate_eval_results(observations, registry=registry)
+    aggregates = _objective_aggregates(observations, registry=registry)
     include_active_gene_count = False
     for aggregate, encoded in iter_feature_memberships(
         aggregates,
@@ -201,7 +221,7 @@ def _heuristic_fit_objective_surrogate(
     config: BayesLayerConfig,
     fallback_reason: str | None = None,
 ) -> ObjectivePosterior:
-    aggregates = aggregate_eval_results(observations, registry=registry)
+    aggregates = _objective_aggregates(observations, registry=registry)
     pair_whitelist = _pair_whitelist(
         observations,
         registry=registry,
@@ -323,7 +343,7 @@ def fit_objective_surrogate(
         compiled_priors=compiled_priors,
         config=active_config,
     )
-    aggregates = aggregate_eval_results(observations, registry=registry)
+    aggregates = _objective_aggregates(observations, registry=registry)
     baseline = fmean(item.utility_mean for item in aggregates) if aggregates else 0.0
     prior_lookup = _prior_lookup(compiled_priors, era_state=era_state)
     feature_order = _sorted_feature_names(

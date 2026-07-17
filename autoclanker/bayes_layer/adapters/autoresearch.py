@@ -4,6 +4,7 @@ import importlib.util
 import shutil
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import cast
 
 from autoclanker.bayes_layer.adapters.external import (
@@ -221,14 +222,28 @@ class AutoresearchAdapter:
         replication_index: int = 0,
         execution_context: EvalExecutionContext | None = None,
     ) -> ValidEvalResult:
-        delegate, _execution_mode, _detail = self._delegate()
-        return delegate.evaluate_candidate(
+        delegate, execution_mode, _detail = self._delegate()
+        result = delegate.evaluate_candidate(
             era_id=era_id,
             candidate_id=candidate_id,
             genotype=genotype,
             seed=seed,
             replication_index=replication_index,
             execution_context=execution_context,
+        )
+        if execution_mode != "fixture_fallback":
+            return result
+        # A missing upstream swapped in fixture numbers mid-session; stamp the
+        # observation honestly so downstream modeling can never mistake the
+        # fabricated metrics for real upstream measurements.
+        return replace(
+            result,
+            metric_provenance="fixture",
+            raw_metrics={
+                **result.raw_metrics,
+                "adapter_kind": self.kind,
+                "execution_mode": execution_mode,
+            },
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:

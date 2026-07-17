@@ -189,6 +189,7 @@ class FixtureAdapter:
                 workspace_snapshot_id=contract.workspace_snapshot_id,
                 contract_digest=contract.contract_digest,
             ),
+            metric_provenance="fixture",
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:

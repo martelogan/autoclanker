@@ -103,6 +103,7 @@ FailureMode: TypeAlias = Literal[
 EvalStatus: TypeAlias = Literal[
     "valid", "compile_fail", "runtime_fail", "oom", "timeout"
 ]
+MetricProvenance: TypeAlias = Literal["real", "heuristic", "fixture", "absent"]
 
 
 class AutoclankerError(Exception):
@@ -498,6 +499,7 @@ class ValidEvalResult:
     execution_metadata: EvalExecutionMetadata | None = None
     evidence_metadata: dict[str, JsonValue] | None = None
     run_id: str | None = None
+    metric_provenance: MetricProvenance | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,6 +538,8 @@ class AggregatedObservation:
     peak_vram_mb_mean: float
     count: int
     status_counts: dict[str, int]
+    objective_count: int = 0
+    objective_excluded_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -709,6 +713,7 @@ class PosteriorSummary:
     objective_used_jitter: float = 0.0
     objective_observation_noise: float | None = None
     objective_fallback_reason: str | None = None
+    objective_excluded_observation_count: int = 0
     fit_runtime_ms: float | None = None
     suggest_runtime_ms: float | None = None
     influence_summary: tuple[InfluenceSummary, ...] = ()

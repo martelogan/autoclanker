@@ -15,6 +15,7 @@ from typing import Any, cast
 from autoclanker.bayes_layer import (
     EraState,
     compile_beliefs,
+    effective_metric_provenance,
     load_inline_ideas_payload,
     load_serialized_payload,
     load_serialized_payload_from_text,
@@ -42,6 +43,7 @@ from autoclanker.bayes_layer.eval_contract import (
     isolated_execution_workspace,
     measured_execution_window,
 )
+from autoclanker.bayes_layer.feature_encoder import objective_eligible
 from autoclanker.bayes_layer.frontier import (
     FrontierDocument,
     frontier_candidates_payload,
@@ -344,6 +346,9 @@ def _compute_summary(
     acquisition_fallback_reason = (
         ranked[0].acquisition_fallback_reason if ranked else None
     )
+    objective_excluded_observation_count = sum(
+        1 for observation in observations if not objective_eligible(observation)
+    )
     return PosteriorSummary(
         era_id=era_state.era_id,
         observation_count=objective.observation_count,
@@ -365,6 +370,7 @@ def _compute_summary(
         objective_used_jitter=objective.used_jitter,
         objective_observation_noise=objective.observation_noise,
         objective_fallback_reason=objective.fallback_reason,
+        objective_excluded_observation_count=objective_excluded_observation_count,
         fit_runtime_ms=fit_runtime_ms,
         influence_summary=tuple(
             InfluenceSummary(
@@ -491,6 +497,7 @@ def _append_hardened_eval_result(
                 measurement=measurement,
             ),
             run_id=run_id,
+            metric_provenance=effective_metric_provenance(result),
         )
     store.append_observation(manifest.session_id, hardened)
     store.write_eval_run_record(
@@ -808,6 +815,9 @@ def handle_ingest_eval(args: argparse.Namespace) -> dict[str, JsonValue]:
             ),
         )
         result = replace(result, run_id=run_id)
+    # Every newly appended observation carries its metric provenance
+    # explicitly; the derived value preserves legacy payload semantics.
+    result = replace(result, metric_provenance=effective_metric_provenance(result))
     existing_observations = store.read_observations(args.session_id)
     if any(observation.run_id == run_id for observation in existing_observations):
         return {

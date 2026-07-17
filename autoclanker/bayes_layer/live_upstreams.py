@@ -25,6 +25,7 @@ from autoclanker.bayes_layer.types import (
     EvalStatus,
     GeneStateRef,
     JsonValue,
+    MetricProvenance,
     ValidAdapterConfig,
     ValidEvalResult,
 )
@@ -449,6 +450,7 @@ class AutoresearchUpstreamAdapter:
         timeout_sec = subprocess_timeout_sec()
         try:
             metrics: dict[str, JsonValue]
+            metric_provenance: MetricProvenance
             try:
                 completed = subprocess.run(
                     _subprocess_command(
@@ -465,6 +467,7 @@ class AutoresearchUpstreamAdapter:
                 # A timeout must never fall into the heuristic scoring path:
                 # fabricated metrics for a run that never finished would poison
                 # the posterior. Record an honest 'timeout' observation instead.
+                metric_provenance = "absent"
                 metrics = {
                     "status": "timeout",
                     "val_bpb": 0.0,
@@ -492,6 +495,7 @@ class AutoresearchUpstreamAdapter:
                         parsed_metrics.get("total_seconds", training_seconds)
                     )
                     peak_vram_mb = float(parsed_metrics.get("peak_vram_mb", 18_000.0))
+                    metric_provenance = "real"
                     metrics = {
                         "status": "valid",
                         "val_bpb": val_bpb,
@@ -507,6 +511,7 @@ class AutoresearchUpstreamAdapter:
                         "stdout_excerpt": completed.stdout[-4000:],
                     }
                 else:
+                    metric_provenance = "heuristic"
                     metrics = _score_autoresearch_settings(state_ids)
                     metrics["execution_backend"] = "repo_subprocess_heuristic_fallback"
                     metrics["metric_source"] = "local_heuristic"
@@ -556,6 +561,7 @@ class AutoresearchUpstreamAdapter:
                 dict[str, JsonValue] | None,
                 metrics["failure_metadata"],
             ),
+            metric_provenance=metric_provenance,
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:
@@ -689,6 +695,7 @@ class CevolveUpstreamAdapter:
         try:
             status: EvalStatus
             metrics: dict[str, JsonValue]
+            metric_provenance: MetricProvenance
             failure_metadata: dict[str, JsonValue] | None
             try:
                 completed = subprocess.run(
@@ -711,6 +718,7 @@ class CevolveUpstreamAdapter:
                 delta_perf = 0.0
                 utility = 0.0
                 status = "timeout"
+                metric_provenance = "absent"
                 metrics = {
                     "time_ms": candidate_time_ms,
                     "baseline_time_ms": baseline_time_ms,
@@ -729,6 +737,7 @@ class CevolveUpstreamAdapter:
                     delta_perf = baseline_time_ms - candidate_time_ms
                     utility = delta_perf - (0.02 * active_gene_count)
                     status = "valid"
+                    metric_provenance = "real"
                     metrics = {
                         "time_ms": candidate_time_ms,
                         "baseline_time_ms": baseline_time_ms,
@@ -781,6 +790,9 @@ class CevolveUpstreamAdapter:
                     status = (
                         "valid" if candidate_result.error is None else "runtime_fail"
                     )
+                    # The private-API fallback still executes the real cevolve
+                    # benchmark, so its measurements are genuinely 'real'.
+                    metric_provenance = "real"
                     metrics = {
                         "time_ms": candidate_time_ms,
                         "baseline_time_ms": baseline_time_ms,
@@ -838,6 +850,7 @@ class CevolveUpstreamAdapter:
                 str(Path(session_dir)),
             ),
             failure_metadata=failure_metadata,
+            metric_provenance=metric_provenance,
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:

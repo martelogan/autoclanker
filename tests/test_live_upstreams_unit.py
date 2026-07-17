@@ -10,6 +10,7 @@ import pytest
 
 from autoclanker.bayes_layer.adapters.autoresearch import AutoresearchAdapter
 from autoclanker.bayes_layer.adapters.cevolve import CevolveAdapter
+from autoclanker.bayes_layer.belief_io import effective_metric_provenance
 from autoclanker.bayes_layer.live_upstreams import (
     AutoresearchUpstreamAdapter,
     CevolveUpstreamAdapter,
@@ -337,6 +338,43 @@ def test_cevolve_live_upstream_adapter_unit_exercise(tmp_path: Path) -> None:
     assert "INSERTION_THRESHOLD = 16" in workspace_text
     assert Path(improved.artifact_paths[0]).exists()
     assert Path(improved.artifact_paths[1]).exists()
+
+
+@covers("M5-001", "M5-002")
+def test_heuristic_path_carries_heuristic_provenance(tmp_path: Path) -> None:
+    """Heuristic-table scoring is stamped 'heuristic' alongside its markers."""
+
+    repo = _make_autoresearch_repo(tmp_path)
+    adapter = AutoresearchUpstreamAdapter(_autoclanker_config("autoresearch", repo))
+    evaluation = adapter.evaluate_candidate(
+        era_id="era_unit_002",
+        candidate_id="cand_ar_heuristic_provenance",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    # The provenance field rides alongside the pinned marker strings.
+    assert (
+        evaluation.raw_metrics["execution_backend"]
+        == "repo_subprocess_heuristic_fallback"
+    )
+    assert evaluation.raw_metrics["metric_source"] == "local_heuristic"
+    assert evaluation.metric_provenance == "heuristic"
+    assert effective_metric_provenance(evaluation) == "heuristic"
+
+    cevolve_repo = _make_cevolve_repo(tmp_path)
+    cevolve_adapter = CevolveUpstreamAdapter(
+        _autoclanker_config("cevolve", cevolve_repo)
+    )
+    measured = cevolve_adapter.evaluate_candidate(
+        era_id="era_unit_002",
+        candidate_id="cand_ce_measured_provenance",
+        genotype=cevolve_adapter.build_registry().default_genotype(),
+        seed=3,
+    )
+
+    assert measured.raw_metrics["metric_source"] == "subprocess_output"
+    assert measured.metric_provenance == "real"
+    assert effective_metric_provenance(measured) == "real"
 
 
 def test_live_upstream_probes_report_missing_files(tmp_path: Path) -> None:

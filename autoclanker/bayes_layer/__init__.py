@@ -5,6 +5,7 @@ from autoclanker.bayes_layer.belief_compiler import (
     preview_compiled_beliefs,
 )
 from autoclanker.bayes_layer.belief_io import (
+    effective_metric_provenance,
     ingest_belief_input,
     ingest_human_beliefs,
     load_inline_ideas_payload,
@@ -41,6 +42,7 @@ __all__ = [
     "canonicalize_belief_input",
     "compile_beliefs",
     "default_canonicalization_mode",
+    "effective_metric_provenance",
     "ingest_belief_input",
     "ingest_human_beliefs",
     "load_canonicalization_model",

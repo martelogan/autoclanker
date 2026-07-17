@@ -510,6 +510,7 @@ def hardened_eval_result(
         ),
         evidence_metadata=result.evidence_metadata,
         run_id=result.run_id,
+        metric_provenance=result.metric_provenance,
     )
 
 

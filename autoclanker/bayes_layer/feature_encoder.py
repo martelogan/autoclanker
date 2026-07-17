@@ -5,6 +5,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from statistics import fmean, variance
 from typing import cast
 
+from autoclanker.bayes_layer.belief_io import effective_metric_provenance
 from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.types import (
     AggregatedObservation,
@@ -152,6 +153,25 @@ def encode_candidate(
     )
 
 
+def objective_eligible(observation: ValidEvalResult) -> bool:
+    """Return whether an observation may inform the objective posterior.
+
+    Only successful runs whose metrics were genuinely measured qualify:
+    failed-gate rows carry candidate-controllable numbers and heuristic or
+    absent metrics are fabricated constants, so any nonzero weight would let
+    them move the posterior. Honest ``fixture`` rows stay eligible because a
+    fixture session's only data is fixture data; the dishonest case is
+    precisely the ``fixture_fallback`` execution-mode marker. Feasibility
+    aggregation deliberately keeps seeing every row.
+    """
+
+    if observation.status != "valid":
+        return False
+    if effective_metric_provenance(observation) not in {"real", "fixture"}:
+        return False
+    return observation.raw_metrics.get("execution_mode") != "fixture_fallback"
+
+
 def aggregate_eval_results(
     observations: Sequence[ValidEvalResult],
     *,
@@ -163,8 +183,13 @@ def aggregate_eval_results(
 
     aggregates: list[AggregatedObservation] = []
     for patch_hash, patch_observations in sorted(grouped.items()):
-        utilities = [item.utility for item in patch_observations]
-        delta_perfs = [item.delta_perf for item in patch_observations]
+        eligible = [item for item in patch_observations if objective_eligible(item)]
+        # Objective statistics come from eligible rows only; when none exist
+        # the all-row means are kept as a legacy value and the aggregate is
+        # flagged with objective_count == 0 so the objective fit skips it.
+        utility_rows = eligible if eligible else patch_observations
+        utilities = [item.utility for item in utility_rows]
+        delta_perfs = [item.delta_perf for item in utility_rows]
         runtimes = [item.runtime_sec for item in patch_observations]
         vrams = [item.peak_vram_mb for item in patch_observations]
         status_counts = Counter(item.status for item in patch_observations)
@@ -188,6 +213,8 @@ def aggregate_eval_results(
                 peak_vram_mb_mean=fmean(vrams),
                 count=len(patch_observations),
                 status_counts=dict(sorted(status_counts.items())),
+                objective_count=len(eligible),
+                objective_excluded_count=len(patch_observations) - len(eligible),
             )
         )
     return tuple(aggregates)

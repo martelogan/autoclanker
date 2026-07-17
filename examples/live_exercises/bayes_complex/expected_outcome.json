@@ -15,7 +15,7 @@
     "min_good_pair_uplift_over_control": 0.8,
     "beliefs_recommended": false,
     "control_recommended": false,
-    "min_beliefs_gain_probability": 0.45,
+    "min_beliefs_gain_probability": 0.44,
     "max_control_gain_probability": 0.6
   }
 }

@@ -39,6 +39,7 @@ from autoclanker.bayes_layer.types import (
     IsolationMode,
     JsonValue,
     MainEffectTarget,
+    MetricProvenance,
     PairEffectTarget,
     PreferenceBelief,
     PreferenceDirection,
@@ -1411,6 +1412,10 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         utility=_require_float(normalized_payload, "utility"),
         replication_index=_require_int(normalized_payload, "replication_index"),
         run_id=_optional_string(normalized_payload, "run_id"),
+        metric_provenance=cast(
+            MetricProvenance | None,
+            _optional_string(normalized_payload, "metric_provenance"),
+        ),
         stdout_digest=_optional_string(normalized_payload, "stdout_digest"),
         stderr_digest=_optional_string(normalized_payload, "stderr_digest"),
         artifact_paths=_optional_path_list(normalized_payload, "artifact_paths"),
@@ -1419,6 +1424,33 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         execution_metadata=execution_metadata,
         evidence_metadata=evidence_metadata,
     )
+
+
+_METRIC_SOURCE_PROVENANCE: dict[str, MetricProvenance] = {
+    "subprocess_output": "real",
+    "private_api": "real",
+    "local_heuristic": "heuristic",
+    "none": "absent",
+}
+
+
+def effective_metric_provenance(result: ValidEvalResult) -> MetricProvenance:
+    """Resolve where an observation's metrics came from.
+
+    The explicit ``metric_provenance`` field always wins. Legacy observations
+    that predate the field are classified from their ``raw_metrics``
+    ``metric_source`` marker when present, and default to ``"real"`` otherwise
+    so old sessions keep their historical semantics.
+    """
+
+    if result.metric_provenance is not None:
+        return result.metric_provenance
+    metric_source = result.raw_metrics.get("metric_source")
+    if isinstance(metric_source, str):
+        mapped = _METRIC_SOURCE_PROVENANCE.get(metric_source)
+        if mapped is not None:
+            return mapped
+    return "real"
 
 
 def resolve_relative_path(path_value: str, *, base_dir: Path | None) -> Path:

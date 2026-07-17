@@ -364,6 +364,7 @@ class GoalloopAdapter:
                 "goalloop_loop_name": charter.name,
                 "goalloop_contract_digest": digest,
             },
+            metric_provenance="real" if metrics else "absent",
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:

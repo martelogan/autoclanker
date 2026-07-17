@@ -234,6 +234,13 @@ Requirements:
 - preserve intended and realized genotypes;
 - preserve `patch_hash`;
 - preserve the optional content-derived `run_id` used for idempotent observation ingest;
+- preserve the optional `metric_provenance` marker (`real` for genuinely
+  measured metrics, `heuristic` for locally scored fallback tables, `fixture`
+  for deterministic fixture results — including fixture-fallback substitution,
+  which must additionally be stamped as `execution_mode: fixture_fallback` in
+  `raw_metrics` — and `absent` when no metrics were produced); every newly
+  appended observation carries it explicitly, and legacy rows without the field
+  default to `real` so old sessions keep their historical semantics;
 - preserve optional eval-contract echoes and execution metadata;
 - preserve optional structured `evidence_metadata` for paired-test statistics,
   callsite attribution, confidence notes, profiler summaries, or similar
@@ -367,6 +374,14 @@ utility = delta_perf - lambda_sparsity * complexity - lambda_vram * soft_vram_ov
 
 - aggregate repeated observations by `patch_hash`;
 - preserve count and empirical variance where possible;
+- objective aggregation excludes failed and non-real observations; feasibility
+  aggregation sees all rows. Concretely: only rows with status `valid`, an
+  effective metric provenance of `real` or `fixture`, and no
+  `fixture_fallback` execution-mode marker may inform the objective posterior
+  (`objective_count` on each aggregate records how many rows qualified, and
+  aggregates where none qualified are dropped from the objective fit), while
+  valid-rate, status counts, runtime, and VRAM statistics keep covering every
+  row so failures continue to train feasibility;
 - reserve replication for baseline, incumbent, near-commit, and high-value uncertain candidates.
 
 ## 5. User-lane rules
