@@ -918,6 +918,15 @@ class FilesystemSessionStore:
         candidate_id: str,
         payload: Mapping[str, JsonValue],
     ) -> Path:
+        if (
+            not candidate_id
+            or candidate_id in {".", ".."}
+            or Path(candidate_id).name != candidate_id
+        ):
+            raise SessionFailure(
+                f"candidate_id {candidate_id!r} must be a single path component; "
+                "refusing to write an eval-run record outside eval_runs/."
+            )
         return _json_dump(
             self._eval_runs_path(session_id) / f"{candidate_id}.json",
             payload,

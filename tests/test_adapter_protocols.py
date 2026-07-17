@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import sys
 
 from pathlib import Path
@@ -12,8 +13,17 @@ from autoclanker.bayes_layer.adapters.autoresearch import AutoresearchAdapter
 from autoclanker.bayes_layer.adapters.cevolve import CevolveAdapter
 from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
 from autoclanker.bayes_layer.belief_io import validate_adapter_config
+from autoclanker.bayes_layer.timeouts import (
+    DEFAULT_GIT_TIMEOUT_SEC,
+    DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+    GIT_TIMEOUT_ENV,
+    SUBPROCESS_TIMEOUT_ENV,
+    git_timeout_sec,
+    subprocess_timeout_sec,
+)
 from autoclanker.bayes_layer.types import (
     AdapterFailure,
+    AdapterTimeout,
     EvalExecutionContext,
     GeneStateRef,
     JsonValue,
@@ -550,3 +560,72 @@ def test_goalloop_adapter_output_joining_env_collisions_and_nonfinite_metrics(
             candidate_id="cand_nan",
             genotype=nan_adapter.build_registry().default_genotype(),
         )
+
+
+def test_json_subprocess_adapter_maps_timeout_to_timeout_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(SUBPROCESS_TIMEOUT_ENV, "1")
+    adapter = load_adapter(
+        ValidAdapterConfig(
+            kind="subprocess",
+            mode="subprocess_cli",
+            session_root=".autoclanker",
+            command=(sys.executable, "-c", "import time; time.sleep(5)"),
+        )
+    )
+    genotype = (GeneStateRef(gene_id="tuning.chunk", state_id="chunk_large"),)
+
+    result = adapter.evaluate_candidate(
+        era_id="era_timeout_001",
+        candidate_id="cand_timeout",
+        genotype=genotype,
+        seed=3,
+    )
+
+    expected_basis = "|".join(sorted(ref.canonical_key for ref in genotype))
+    assert result.status == "timeout"
+    assert result.failure_metadata == {
+        "reason": "subprocess_timeout",
+        "timeout_sec": 1.0,
+    }
+    assert result.raw_metrics == {
+        "adapter_kind": "subprocess",
+        "metric_source": "none",
+    }
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+    assert result.peak_vram_mb == 0.0
+    assert result.runtime_sec == 1.0
+    assert result.patch_hash == (
+        "sha256:" + hashlib.sha256(expected_basis.encode("utf-8")).hexdigest()
+    )
+
+    # Non-eval operations surface the timeout as a typed adapter failure
+    # (exit-4 path) instead of synthesizing results.
+    with pytest.raises(AdapterTimeout, match="timed out"):
+        adapter.probe()
+
+
+def test_timeout_env_knobs_fall_back_to_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(SUBPROCESS_TIMEOUT_ENV, raising=False)
+    monkeypatch.delenv(GIT_TIMEOUT_ENV, raising=False)
+    assert subprocess_timeout_sec() == DEFAULT_SUBPROCESS_TIMEOUT_SEC
+    assert git_timeout_sec() == DEFAULT_GIT_TIMEOUT_SEC
+
+    monkeypatch.setenv(SUBPROCESS_TIMEOUT_ENV, "not_a_number")
+    monkeypatch.setenv(GIT_TIMEOUT_ENV, "-5")
+    assert subprocess_timeout_sec() == DEFAULT_SUBPROCESS_TIMEOUT_SEC
+    assert git_timeout_sec() == DEFAULT_GIT_TIMEOUT_SEC
+
+    monkeypatch.setenv(SUBPROCESS_TIMEOUT_ENV, "")
+    monkeypatch.setenv(GIT_TIMEOUT_ENV, "0")
+    assert subprocess_timeout_sec() == DEFAULT_SUBPROCESS_TIMEOUT_SEC
+    assert git_timeout_sec() == DEFAULT_GIT_TIMEOUT_SEC
+
+    monkeypatch.setenv(SUBPROCESS_TIMEOUT_ENV, "12.5")
+    monkeypatch.setenv(GIT_TIMEOUT_ENV, "7.5")
+    assert subprocess_timeout_sec() == 12.5
+    assert git_timeout_sec() == 7.5

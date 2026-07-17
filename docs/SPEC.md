@@ -258,7 +258,9 @@ Requirements:
 - preserve candidate `family_id`, `origin_kind`, parent refs, notes, and budget weight;
 - persist a stable `frontier_status.json` artifact;
 - expose frontier summaries through `session suggest` and `session frontier-status`;
-- keep legacy candidate pools valid by normalizing them into a default frontier family.
+- keep legacy candidate pools valid by normalizing them into a default frontier family;
+- reject any `candidate_id` that is not a single safe path component matching
+  `[A-Za-z0-9][A-Za-z0-9._-]*` (candidate ids name on-disk eval-run artifacts).
 
 ### 3.8 Issue-seed generation
 
@@ -325,6 +327,12 @@ Implement a typed adapter protocol that can support:
 - status / probe reporting.
 
 The protocol must be generic enough for future external loops and concrete enough to ship first-party support for `autoresearch` and `cevolve`.
+
+All adapter subprocesses run under bounded wall-clock timeouts (env-configurable
+via `AUTOCLANKER_SUBPROCESS_TIMEOUT_SEC` and `AUTOCLANKER_GIT_TIMEOUT_SEC`,
+deliberately digest-neutral); expiry yields an eval result with status
+`timeout` — never fabricated metrics — and git helper timeouts degrade to the
+same conservative fallbacks as git being unavailable.
 
 ## 4. Modeling rules
 

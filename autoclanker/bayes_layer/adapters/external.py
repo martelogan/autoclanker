@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import inspect
@@ -23,8 +24,10 @@ from autoclanker.bayes_layer.belief_io import (
 )
 from autoclanker.bayes_layer.eval_contract import capture_eval_contract
 from autoclanker.bayes_layer.registry import GeneRegistry
+from autoclanker.bayes_layer.timeouts import subprocess_timeout_sec
 from autoclanker.bayes_layer.types import (
     AdapterFailure,
+    AdapterTimeout,
     EvalContractSnapshot,
     EvalExecutionContext,
     GeneStateRef,
@@ -299,13 +302,20 @@ class JsonSubprocessAdapter:
             raise AdapterFailure("Subprocess adapters require a non-empty command.")
 
     def _run(self, request: Mapping[str, JsonValue]) -> JsonValue:
-        completed = subprocess.run(
-            self.config.command,
-            input=json.dumps(request),
-            capture_output=True,
-            check=False,
-            text=True,
-        )
+        timeout_sec = subprocess_timeout_sec()
+        try:
+            completed = subprocess.run(
+                self.config.command,
+                input=json.dumps(request),
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AdapterTimeout(
+                f"Subprocess adapter command timed out after {timeout_sec:g}s."
+            ) from exc
         if completed.returncode != 0:
             detail = completed.stderr.strip() or completed.stdout.strip()
             raise AdapterFailure(
@@ -534,20 +544,66 @@ class JsonSubprocessAdapter:
         replication_index: int = 0,
         execution_context: EvalExecutionContext | None = None,
     ) -> ValidEvalResult:
-        payload = self._run(
-            self._request(
-                "evaluate_candidate",
+        timeout_sec = subprocess_timeout_sec()
+        try:
+            payload = self._run(
+                self._request(
+                    "evaluate_candidate",
+                    era_id=era_id,
+                    candidate_id=candidate_id,
+                    genotype=tuple(genotype),
+                    seed=seed,
+                    replication_index=replication_index,
+                    execution_context=execution_context,
+                )
+            )
+        except AdapterTimeout:
+            return self._timeout_eval_result(
                 era_id=era_id,
                 candidate_id=candidate_id,
                 genotype=tuple(genotype),
                 seed=seed,
                 replication_index=replication_index,
-                execution_context=execution_context,
+                timeout_sec=timeout_sec,
             )
-        )
         if not isinstance(payload, Mapping):
             raise AdapterFailure("Subprocess evaluate_candidate must return an object.")
         return validate_eval_result(cast(Mapping[str, object], payload))
+
+    def _timeout_eval_result(
+        self,
+        *,
+        era_id: str,
+        candidate_id: str,
+        genotype: tuple[GeneStateRef, ...],
+        seed: int,
+        replication_index: int,
+        timeout_sec: float,
+    ) -> ValidEvalResult:
+        patch_basis = "|".join(sorted(ref.canonical_key for ref in genotype))
+        patch_hash = "sha256:" + hashlib.sha256(patch_basis.encode("utf-8")).hexdigest()
+        return ValidEvalResult(
+            era_id=era_id,
+            candidate_id=candidate_id,
+            intended_genotype=genotype,
+            realized_genotype=genotype,
+            patch_hash=patch_hash,
+            status="timeout",
+            seed=seed,
+            runtime_sec=timeout_sec,
+            peak_vram_mb=0.0,
+            raw_metrics={
+                "adapter_kind": self.kind,
+                "metric_source": "none",
+            },
+            delta_perf=0.0,
+            utility=0.0,
+            replication_index=replication_index,
+            failure_metadata={
+                "reason": "subprocess_timeout",
+                "timeout_sec": timeout_sec,
+            },
+        )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:
         payload = _require_json_object(

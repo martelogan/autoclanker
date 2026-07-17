@@ -45,6 +45,7 @@ from autoclanker.bayes_layer.frontier import (
     frontier_candidates_payload,
     frontier_from_candidate_pairs,
     parse_frontier_payload,
+    require_safe_candidate_id,
     summarize_frontier,
 )
 from autoclanker.bayes_layer.posterior_graph import build_posterior_graph
@@ -184,8 +185,8 @@ def _candidate_input_to_refs(
         if not isinstance(raw_candidate, dict):
             raise ValidationFailure("Each candidate must be an object.")
         candidate_mapping = cast(dict[str, object], raw_candidate)
-        candidate_id = str(
-            candidate_mapping.get("candidate_id", f"cand_input_{index:03d}")
+        candidate_id = require_safe_candidate_id(
+            str(candidate_mapping.get("candidate_id", f"cand_input_{index:03d}"))
         )
         raw_genotype = candidate_mapping.get("genotype")
         if not isinstance(raw_genotype, list):

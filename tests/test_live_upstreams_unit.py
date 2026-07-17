@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import textwrap
 
 from pathlib import Path
@@ -414,3 +415,78 @@ def test_first_party_live_wrappers_resolve_relative_repo_paths_from_config_base_
     assert cevolve_probe.available is True
     assert "Resolved real autoresearch checkout" in autoresearch_probe.detail
     assert "Resolved real cevolve checkout" in cevolve_probe.detail
+
+
+def test_autoresearch_upstream_timeout_never_fabricates_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_autoresearch_repo(tmp_path)
+    train_path = repo / "train.py"
+    original = train_path.read_text(encoding="utf-8") + "import time\ntime.sleep(5)\n"
+    train_path.write_text(original, encoding="utf-8")
+    adapter = AutoresearchUpstreamAdapter(_autoclanker_config("autoresearch", repo))
+    monkeypatch.setenv("AUTOCLANKER_SUBPROCESS_TIMEOUT_SEC", "1")
+
+    result = adapter.evaluate_candidate(
+        era_id="era_unit_001",
+        candidate_id="cand_ar_timeout",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    assert result.status == "timeout"
+    assert result.raw_metrics["execution_backend"] == "repo_subprocess_timeout"
+    assert result.raw_metrics["metric_source"] == "none"
+    assert "local_heuristic" not in result.raw_metrics.values()
+    assert "repo_subprocess_heuristic_fallback" not in result.raw_metrics.values()
+    assert result.failure_metadata == {
+        "reason": "subprocess_timeout",
+        "timeout_sec": 1.0,
+    }
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+    assert result.runtime_sec == 1.0
+    assert train_path.read_text(encoding="utf-8") == original
+
+
+def test_cevolve_upstream_timeout_never_uses_private_api_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_cevolve_repo(tmp_path)
+    adapter = CevolveUpstreamAdapter(
+        ValidAdapterConfig(
+            kind="cevolve",
+            mode="auto",
+            session_root=".autoclanker-live",
+            repo_path=str(repo),
+            allow_missing=False,
+            metadata={
+                "public_eval_command": [
+                    sys.executable,
+                    "-c",
+                    "import time; time.sleep(5)",
+                ]
+            },
+        )
+    )
+    monkeypatch.setenv("AUTOCLANKER_SUBPROCESS_TIMEOUT_SEC", "1")
+
+    result = adapter.evaluate_candidate(
+        era_id="era_unit_001",
+        candidate_id="cand_ce_timeout",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    assert result.status == "timeout"
+    assert result.raw_metrics["execution_backend"] == "repo_subprocess_timeout"
+    assert result.raw_metrics["metric_source"] == "none"
+    assert "private_api" not in result.raw_metrics.values()
+    assert "private_api_fallback" not in result.raw_metrics.values()
+    assert result.failure_metadata == {
+        "reason": "subprocess_timeout",
+        "timeout_sec": 1.0,
+    }
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+    assert result.runtime_sec == 1.0

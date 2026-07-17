@@ -10,13 +10,14 @@ import tempfile
 import time
 
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from autoclanker.bayes_layer.belief_io import resolve_relative_path
+from autoclanker.bayes_layer.timeouts import git_timeout_sec
 from autoclanker.bayes_layer.types import (
     EvalContractSnapshot,
     EvalDriftStatus,
@@ -99,12 +100,16 @@ def _path_digest(path: Path | None, *, label: str) -> str:
 def _git_root(path: Path | None) -> Path | None:
     if path is None:
         return None
-    completed = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=git_timeout_sec(),
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if completed.returncode != 0:
         return None
     resolved = completed.stdout.strip()
@@ -114,12 +119,16 @@ def _git_root(path: Path | None) -> Path | None:
 def _git_head(path: Path | None) -> str | None:
     if path is None:
         return None
-    completed = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "HEAD"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=git_timeout_sec(),
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if completed.returncode != 0:
         return None
     revision = completed.stdout.strip()
@@ -129,12 +138,16 @@ def _git_head(path: Path | None) -> str | None:
 def _git_is_clean(path: Path | None) -> bool:
     if path is None:
         return False
-    completed = subprocess.run(
-        ["git", "-C", str(path), "status", "--porcelain"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "status", "--porcelain"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=git_timeout_sec(),
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return completed.returncode == 0 and not completed.stdout.strip()
 
 
@@ -580,39 +593,46 @@ def isolated_execution_workspace(
         if git_root is not None and revision is not None:
             with tempfile.TemporaryDirectory(prefix="autoclanker-worktree-") as tempdir:
                 temp_path = Path(tempdir)
-                completed = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(git_root),
-                        "worktree",
-                        "add",
-                        "--detach",
-                        str(temp_path),
-                        revision,
-                    ],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                if completed.returncode == 0:
+                completed: subprocess.CompletedProcess[str] | None
+                try:
+                    completed = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(git_root),
+                            "worktree",
+                            "add",
+                            "--detach",
+                            str(temp_path),
+                            revision,
+                        ],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=git_timeout_sec(),
+                    )
+                except subprocess.TimeoutExpired:
+                    completed = None
+                if completed is not None and completed.returncode == 0:
                     try:
                         yield ("git_worktree", str(temp_path))
                     finally:
-                        subprocess.run(
-                            [
-                                "git",
-                                "-C",
-                                str(git_root),
-                                "worktree",
-                                "remove",
-                                "--force",
-                                str(temp_path),
-                            ],
-                            check=False,
-                            capture_output=True,
-                            text=True,
-                        )
+                        with suppress(subprocess.TimeoutExpired):
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(git_root),
+                                    "worktree",
+                                    "remove",
+                                    "--force",
+                                    str(temp_path),
+                                ],
+                                check=False,
+                                capture_output=True,
+                                text=True,
+                                timeout=git_timeout_sec(),
+                            )
                     return
 
     with tempfile.TemporaryDirectory(prefix="autoclanker-copy-") as tempdir:

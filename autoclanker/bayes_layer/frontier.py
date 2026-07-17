@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import cast
@@ -20,6 +22,22 @@ from autoclanker.bayes_layer.types import (
     RankedCandidate,
     ValidationFailure,
 )
+
+_SAFE_CANDIDATE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def require_safe_candidate_id(value: str) -> str:
+    """Require a candidate id that is a single safe path component.
+
+    Candidate ids name on-disk eval-run artifacts, so they must never contain
+    path separators or resolve to ``.``/``..``.
+    """
+    if value in {".", ".."} or _SAFE_CANDIDATE_ID_PATTERN.fullmatch(value) is None:
+        raise ValidationFailure(
+            f"candidate_id {value!r} must be a single path component matching "
+            "[A-Za-z0-9][A-Za-z0-9._-]*."
+        )
+    return value
 
 
 def _require_mapping(value: object, label: str) -> Mapping[str, object]:
@@ -70,7 +88,7 @@ def parse_frontier_payload(payload: Mapping[str, object]) -> FrontierDocument:
     candidates: list[FrontierCandidate] = []
     for index, raw_candidate in enumerate(cast(list[object], raw_candidates), start=1):
         mapping = _require_mapping(raw_candidate, f"candidates[{index - 1}]")
-        candidate_id = (
+        candidate_id = require_safe_candidate_id(
             _optional_string(mapping, "candidate_id") or f"cand_input_{index:03d}"
         )
         origin_kind = cast(

@@ -121,6 +121,10 @@ class AdapterFailure(AutoclankerError):
     """Raised when an adapter cannot satisfy a requested action."""
 
 
+class AdapterTimeout(AdapterFailure):
+    """Raised when an adapter subprocess exceeded its bounded timeout."""
+
+
 def _stringify_key(value: object) -> str:
     return str(value)
 

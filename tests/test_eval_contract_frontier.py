@@ -5,10 +5,25 @@ import json
 import subprocess
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
-from autoclanker.cli import EXIT_SESSION_ERROR, main
+import pytest
+
+from autoclanker.bayes_layer.eval_contract import (
+    capture_eval_contract,
+    isolated_execution_workspace,
+)
+from autoclanker.bayes_layer.frontier import parse_frontier_payload
+from autoclanker.bayes_layer.session_store import FilesystemSessionStore
+from autoclanker.bayes_layer.timeouts import GIT_TIMEOUT_ENV
+from autoclanker.bayes_layer.types import (
+    SessionFailure,
+    ValidAdapterConfig,
+    ValidationFailure,
+)
+from autoclanker.cli import EXIT_SESSION_ERROR, EXIT_VALIDATION_ERROR, main
 from tests.compliance import covers
 
 
@@ -752,3 +767,178 @@ def test_legacy_candidate_pool_still_normalizes_into_default_frontier_family(
     ranked_candidates = cast(list[object], suggest["ranked_candidates"])
     first = _require_mapping(ranked_candidates[0])
     assert first["family_id"] == "family_default"
+
+
+def _git_worktree_adapter_config(workspace_root: Path) -> ValidAdapterConfig:
+    return ValidAdapterConfig(
+        kind="fixture",
+        mode="fixture",
+        session_root=".autoclanker",
+        metadata={
+            "benchmark_root": str(workspace_root / "benchmarks"),
+            "eval_harness_path": str(workspace_root / "autoclanker.eval.sh"),
+            "environment_paths": [str(workspace_root / "requirements.lock")],
+            "workspace_root": str(workspace_root),
+            "workspace_snapshot_mode": "git_worktree",
+        },
+    )
+
+
+def test_git_helpers_treat_timeout_as_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    _init_git_workspace(workspace_root)
+    config = _git_worktree_adapter_config(workspace_root)
+
+    baseline = capture_eval_contract(config, kind="fixture")
+    assert baseline.workspace_snapshot_mode == "git_worktree"
+    assert (baseline.workspace_snapshot_id or "").startswith("git:")
+
+    # With an unmeetable git budget every git helper times out; capture must
+    # degrade exactly as if git were unavailable (copy mode, tree snapshot id).
+    monkeypatch.setenv(GIT_TIMEOUT_ENV, "0.000001")
+    timed_out = capture_eval_contract(config, kind="fixture")
+    assert timed_out.workspace_snapshot_mode == "copy"
+    assert (timed_out.workspace_snapshot_id or "").startswith("tree:")
+
+    # Isolation for an already-locked git_worktree contract falls back to copy
+    # mode instead of hanging or crashing.
+    with isolated_execution_workspace(baseline) as (mode, root):
+        assert mode == "copy"
+        assert root is not None
+        assert Path(root).exists()
+
+
+def test_worktree_add_and_remove_timeouts_degrade_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    _init_git_workspace(workspace_root)
+    config = _git_worktree_adapter_config(workspace_root)
+    baseline = capture_eval_contract(config, kind="fixture")
+    assert baseline.workspace_snapshot_mode == "git_worktree"
+
+    real_run = subprocess.run
+
+    def _timeout_when(fragment: str) -> Any:
+        def _fake(*args: Any, **kwargs: Any) -> Any:
+            command = args[0] if args else kwargs["args"]
+            rendered = " ".join(str(item) for item in command)
+            if fragment in rendered:
+                raise subprocess.TimeoutExpired(cmd=rendered, timeout=0.01)
+            return cast(Any, real_run)(*args, **kwargs)
+
+        return _fake
+
+    # `git worktree add` timing out falls through to copy isolation.
+    monkeypatch.setattr(subprocess, "run", _timeout_when("worktree add"))
+    with isolated_execution_workspace(baseline) as (mode, root):
+        assert mode == "copy"
+        assert root is not None
+
+    # `git worktree remove` timing out is suppressed cleanup, never an error.
+    monkeypatch.setattr(subprocess, "run", _timeout_when("worktree remove"))
+    with isolated_execution_workspace(baseline) as (mode, root):
+        assert mode == "git_worktree"
+        assert root is not None
+        assert Path(root).exists()
+
+    # `git rev-parse HEAD` timing out (no snapshot revision recorded) also
+    # falls back to copy isolation.
+    headless = replace(baseline, workspace_snapshot_id=None)
+    monkeypatch.setattr(subprocess, "run", _timeout_when("rev-parse HEAD"))
+    with isolated_execution_workspace(headless) as (mode, root):
+        assert mode == "copy"
+        assert root is not None
+
+
+def test_run_eval_rejects_path_traversal_candidate_id(tmp_path: Path) -> None:
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    _init_git_workspace(workspace_root)
+    adapter_config = tmp_path / "adapter.json"
+    session_root = tmp_path / "sessions"
+    candidate_path = tmp_path / "candidate.json"
+    _write_fixture_adapter_config(adapter_config, workspace_root=workspace_root)
+    _write_json(
+        candidate_path,
+        _candidate_payload(
+            "../../escape",
+            [{"gene_id": "parser.matcher", "state_id": "matcher_compiled"}],
+        ),
+    )
+
+    _run_cli(
+        [
+            "session",
+            "init",
+            "--session-id",
+            "traversal_demo",
+            "--era-id",
+            "era_contract_v1",
+            "--session-root",
+            str(session_root),
+            "--adapter-config",
+            str(adapter_config),
+        ]
+    )
+    exit_code, stderr = _run_cli_expect_failure(
+        [
+            "session",
+            "run-eval",
+            "--session-id",
+            "traversal_demo",
+            "--candidate-input",
+            str(candidate_path),
+            "--session-root",
+            str(session_root),
+            "--adapter-config",
+            str(adapter_config),
+        ]
+    )
+
+    assert exit_code == EXIT_VALIDATION_ERROR
+    assert "candidate_id" in stderr
+    assert "../../escape" in stderr
+    assert list(tmp_path.rglob("escape.json")) == []
+    eval_runs_dir = session_root / "traversal_demo" / "eval_runs"
+    assert not eval_runs_dir.exists() or not any(eval_runs_dir.iterdir())
+
+
+def test_frontier_payload_rejects_separator_candidate_ids() -> None:
+    genotype = [{"gene_id": "parser.matcher", "state_id": "matcher_compiled"}]
+    for bad_candidate_id in ("../../escape", "a/b", "a\\b", "..", ".", "", " "):
+        with pytest.raises(ValidationFailure):
+            parse_frontier_payload(
+                {
+                    "frontier_id": "frontier_bad",
+                    "candidates": [
+                        {"candidate_id": bad_candidate_id, "genotype": genotype}
+                    ],
+                }
+            )
+
+
+def test_write_eval_run_record_refuses_multi_component_ids(tmp_path: Path) -> None:
+    store = FilesystemSessionStore(root=tmp_path / "sessions")
+    for bad_candidate_id in ("../../escape", "nested/id", "..", ".", ""):
+        with pytest.raises(SessionFailure, match="single path component"):
+            store.write_eval_run_record(
+                "session_a",
+                candidate_id=bad_candidate_id,
+                payload={"ok": True},
+            )
+    assert list((tmp_path / "sessions").rglob("*.json")) == []
+
+    record_path = store.write_eval_run_record(
+        "session_a",
+        candidate_id="cand_ok",
+        payload={"ok": True},
+    )
+    assert record_path.name == "cand_ok.json"
+    assert record_path.parent.name == "eval_runs"
