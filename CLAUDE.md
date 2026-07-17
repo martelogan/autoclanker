@@ -93,7 +93,7 @@ The Rust crate (`crates/clankerprof-core`, binary `clankerprof-rs`) is capabilit
 
 ### goalloop
 
-Host-neutral goal loops: `goalloop/model.py` holds the file-backed state contract (charter with YAML frontmatter gates/audit policy, wave-grouped tracker rows as the single source of execution state, append-only audit log and history JSONL); `goalloop/cli.py` exposes init/status/assert/gate/goal/lock/handoff/audit. `goalloop goal` exits 0 only when all rows are `done`/`dropped`-with-reason, gates pass (exit codes propagate verbatim), and any configured adversarial audit has converged (a round confirming nothing new). Confirmed audit findings are appended to the tracker as `R<N>` waves. Everything is documented in `docs/GOALLOOP.md`; the operator workflow ships as `skills/goal-loop`.
+Host-neutral goal loops: `goalloop/model.py` holds the file-backed state contract (charter with YAML frontmatter gates/audit policy, wave-grouped tracker rows as the single source of execution state, append-only audit log and history JSONL); `goalloop/cli.py` exposes init/status/assert/gate/goal/lock/handoff/audit/repair. `goalloop goal` exits 0 only when all rows are `done`/`dropped`-with-reason, gates pass (exit codes propagate verbatim), and any configured adversarial audit has converged (a round confirming nothing new). Confirmed audit findings are appended to the tracker as `R<N>` waves. Everything is documented in `docs/GOALLOOP.md`; the operator workflow ships as `skills/goal-loop`.
 
 ### bigbets
 

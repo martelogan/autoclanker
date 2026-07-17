@@ -386,7 +386,7 @@
   {
     "requirement_id": "M10-002",
     "gate": "required",
-    "description": "goalloop supports adversarial audit convergence: an auditor charter prompt requiring reproduction, triaged findings ingestion that appends confirmed findings as new tracker waves and refutations to the audit log, a bounded round budget that escalates to a human, and goal blocking until an audit round confirms nothing new.",
+    "description": "goalloop supports adversarial audit convergence: an auditor charter prompt requiring reproduction, triaged findings ingestion that appends confirmed findings as new tracker waves and refutations to the audit log as a lock-guarded, findings-digest-idempotent, crash-recoverable transaction (with goalloop repair for torn state), a bounded round budget that escalates to a human, and goal blocking until an audit round confirms nothing new.",
     "status": "active"
   },
   {

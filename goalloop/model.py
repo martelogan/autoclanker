@@ -17,9 +17,10 @@ import re
 import tempfile
 import time
 
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -55,11 +56,23 @@ _AUDIT_KEYS: Final = frozenset({"auditor", "max_rounds", "convergence", "notes"}
 GATE_TIMEOUT_ENV: Final = "GOALLOOP_GATE_TIMEOUT_SEC"
 DEFAULT_GATE_TIMEOUT_SEC: Final = 3600.0
 GATE_TIMEOUT_EXIT_CODE: Final = 124
+# Actor attribution on history/audit events: GOALLOOP_ACTOR names the driving
+# harness or agent explicitly; USER is the ambient fallback.
+ACTOR_ENV: Final = "GOALLOOP_ACTOR"
 REQUIREMENT_ID_RE: Final = re.compile(r"^[A-Z]+\d*-\d+$")
 _TRACKER_HEADER_CELLS: Final = ("ID", "Requirement", "Verify", "Status", "Notes")
-_WAVE_RE: Final = re.compile(r"^##\s+Wave\s+(\S+)")
+WAVE_HEADER_RE: Final = re.compile(r"^##\s+Wave\s+(\S+)")
 _FRONTMATTER_RE: Final = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
-_AUDIT_ROUND_RE: Final = re.compile(r"^##\s+Round\s+(\d+)\b")
+# Round headers written since the ingest transaction landed carry a truncated
+# findings digest ("## Round 3 — findings sha256:0123456789ab — <ts> by
+# <actor>"); legacy plain "## Round 3" headers parse with digest None.
+_AUDIT_ROUND_RE: Final = re.compile(
+    r"^##\s+Round\s+(\d+)\b(?:\s+—\s+findings\s+(sha256:[0-9a-f]+)\b)?"
+)
+# 'sha256:' plus 12 hex chars — enough to distinguish rounds, short enough
+# to keep audit-log headers readable.
+_FINDINGS_DIGEST_HEADER_LEN: Final = 19
+_NOTES_SEVERITY_RE: Final = re.compile(r"audit round \d+ \((critical|major|minor)\)")
 
 
 def _string_list() -> list[str]:
@@ -107,6 +120,9 @@ class AuditRound:
     # DEFAULT_FINDING_SEVERITY so legacy logs keep their exact semantics.
     confirmed_severities: list[str] = field(default_factory=_string_list)
     refuted_titles: list[str] = field(default_factory=_string_list)
+    # Truncated findings digest from the round header; None on legacy rounds
+    # ingested before headers carried one. Idempotent re-ingest keys on this.
+    findings_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,15 +384,22 @@ def waves_summary(rows: Iterable[Requirement]) -> list[dict[str, Any]]:
     ]
 
 
-def load_audit_rounds(paths: LoopPaths) -> list[AuditRound]:
-    if not paths.audit.exists():
-        return []
+def parse_audit_rounds(text: str) -> list[AuditRound]:
+    """Tolerant audit-log parse: rounds in file order, duplicates included.
+
+    ``goalloop repair`` uses this to diagnose corrupted logs; every other
+    reader goes through :func:`load_audit_rounds`, which rejects duplicate
+    round numbers (a duplicate would silently double-count convergence).
+    """
     rounds: list[AuditRound] = []
     current: AuditRound | None = None
-    for line in paths.audit.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         round_match = _AUDIT_ROUND_RE.match(line)
         if round_match:
-            current = AuditRound(number=int(round_match.group(1)))
+            current = AuditRound(
+                number=int(round_match.group(1)),
+                findings_digest=round_match.group(2),
+            )
             rounds.append(current)
             continue
         if current is None:
@@ -395,6 +418,123 @@ def load_audit_rounds(paths: LoopPaths) -> list[AuditRound]:
         if refuted:
             current.refuted_titles.append(refuted.group(1))
     return rounds
+
+
+def load_audit_rounds(paths: LoopPaths) -> list[AuditRound]:
+    if not paths.audit.exists():
+        return []
+    rounds = parse_audit_rounds(paths.audit.read_text(encoding="utf-8"))
+    numbers = [item.number for item in rounds]
+    duplicates = sorted({n for n in numbers if numbers.count(n) > 1})
+    if duplicates:
+        raise ValueError(
+            f"{AUDIT_FILENAME} contains duplicate round sections: "
+            f"{', '.join(str(n) for n in duplicates)}. A duplicate round "
+            "would silently double-count convergence; run "
+            "goalloop repair --apply to merge them."
+        )
+    return rounds
+
+
+def event_timestamp() -> str:
+    """ISO-8601 UTC timestamp stamped on history and audit provenance."""
+    return datetime.now(tz=UTC).isoformat()
+
+
+def event_actor() -> str:
+    """Who is driving the loop: GOALLOOP_ACTOR, else USER, else 'unknown'."""
+    return os.environ.get(ACTOR_ENV) or os.environ.get("USER") or "unknown"
+
+
+def audit_findings_digest(
+    confirmed: Sequence[Mapping[str, str | None]],
+    refuted: Sequence[Mapping[str, str | None]],
+) -> str:
+    """Canonical digest of a triaged findings set (order-sensitive).
+
+    Ingesting the same findings file twice yields the same digest, which is
+    how a complete re-run (or a crash-interrupted one) is recognized instead
+    of being duplicated as a fresh round.
+    """
+    canonical = json.dumps(
+        {
+            "confirmed": [dict(item) for item in confirmed],
+            "refuted": [dict(item) for item in refuted],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def findings_digest_matches(digest: str, recorded: str | None) -> bool:
+    """Whether a full findings digest matches a recorded round-header digest.
+
+    Headers carry a truncated digest; legacy rounds carry none and never
+    match (their re-ingest semantics are unchanged).
+    """
+    if recorded is None or len(recorded) < _FINDINGS_DIGEST_HEADER_LEN:
+        return False
+    return digest.startswith(recorded)
+
+
+def audit_round_header(round_number: int, findings_digest: str) -> str:
+    """The audit-log round header: number, findings digest, ts, actor."""
+    return (
+        f"## Round {round_number} — findings "
+        f"{findings_digest[:_FINDINGS_DIGEST_HEADER_LEN]} — "
+        f"{event_timestamp()} by {event_actor()}"
+    )
+
+
+def audit_round_section(round_number: int, rows: Iterable[Requirement]) -> list[str]:
+    """Reconstruct an audit-log round section from its tracker wave rows.
+
+    Used by ``goalloop repair`` when a crash left a tracker wave without its
+    audit round: titles/evidence live on the rows, severity in their Notes.
+    Refuted lines are not recoverable (they never reach the tracker), and no
+    findings digest is synthesized — a wrong digest is worse than none.
+    """
+    lines = [f"## Round {round_number}", ""]
+    for row in rows:
+        severity_match = _NOTES_SEVERITY_RE.search(row.notes)
+        severity_note = f" ({severity_match.group(1)})" if severity_match else ""
+        lines.append(
+            f"- CONFIRMED [{row.requirement_id}]{severity_note} "
+            f"{row.requirement}: {row.verify}"
+        )
+    return lines
+
+
+def rebuild_audit_log(text: str, reconstructed: Mapping[int, list[str]]) -> str:
+    """Rebuild an audit log: merge duplicate round sections, insert missing ones.
+
+    Duplicate ``## Round N`` sections keep the first header and concatenate
+    their bodies; ``reconstructed`` sections (round number -> lines) replace or
+    add whole rounds. Sections are emitted in round order.
+    """
+    preamble: list[str] = []
+    sections: dict[int, list[str]] = {}
+    current: list[str] | None = None
+    for line in text.splitlines():
+        round_match = _AUDIT_ROUND_RE.match(line)
+        if round_match:
+            number = int(round_match.group(1))
+            if number in sections:
+                current = sections[number]  # merge: drop the duplicate header
+            else:
+                current = [line]
+                sections[number] = current
+            continue
+        (preamble if current is None else current).append(line)
+    for number, lines in reconstructed.items():
+        sections[number] = list(lines)
+    pieces = list(preamble)
+    for number in sorted(sections):
+        if pieces and pieces[-1].strip():
+            pieces.append("")
+        pieces.extend(sections[number])
+    return "\n".join(pieces) + "\n"
 
 
 def contract_digest(charter: Charter) -> str:
@@ -502,9 +642,25 @@ def audit_converged(charter: Charter, rounds: list[AuditRound]) -> bool:
     return not last.confirmed_ids
 
 
-def append_history(paths: LoopPaths, event: Mapping[str, Any]) -> None:
-    line = json.dumps(dict(event), sort_keys=True) + "\n"
-    with loop_lock(paths), paths.history.open("a", encoding="utf-8") as handle:
+def append_history(
+    paths: LoopPaths, event: Mapping[str, Any], *, lock: bool = True
+) -> None:
+    """Append one JSONL history event, stamping ``ts`` and ``actor``.
+
+    The stamps use setdefault semantics — a caller that already supplied them
+    wins. ``lock=False`` is for callers already holding the loop lock: flock
+    on a second descriptor for the same file conflicts even within one
+    process, so re-acquiring would deadlock until the bounded timeout.
+    """
+    payload = dict(event)
+    payload.setdefault("ts", event_timestamp())
+    payload.setdefault("actor", event_actor())
+    line = json.dumps(payload, sort_keys=True) + "\n"
+    if lock:
+        with loop_lock(paths), paths.history.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+        return
+    with paths.history.open("a", encoding="utf-8") as handle:
         handle.write(line)
 
 

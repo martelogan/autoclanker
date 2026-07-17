@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import threading
 
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -380,6 +382,16 @@ def test_audit_ingest_enforces_the_round_budget_and_finding_shape(
         goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
     )
     capsys.readouterr()
+    # Re-ingesting the SAME findings file is idempotent (it is still round 1);
+    # the round budget applies only to genuinely new findings.
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    assert _last_json(capsys)["already_ingested"] is True
+    findings.write_text(
+        json.dumps([{"title": "late find", "verdict": "refuted", "evidence": "proof"}]),
+        encoding="utf-8",
+    )
     assert (
         goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 2
     )
@@ -1102,3 +1114,417 @@ def test_gate_timeout_sec_validation_and_env_fallback(
     assert decoded_stream(b"partial \xff bytes") == "partial � bytes"
     assert decoded_stream("already text") == "already text"
     assert decoded_stream(None) == ""
+
+
+def _history_events(root: Path) -> list[dict[str, Any]]:
+    return [
+        json.loads(line)
+        for line in (root / HISTORY_FILENAME).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+@covers("M10-002")
+def test_audit_ingest_same_findings_file_twice_is_idempotent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "boundary math off by one",
+                    "verdict": "confirmed",
+                    "evidence": "pytest -k boundary fails",
+                },
+                {
+                    "title": "alleged race",
+                    "verdict": "refuted",
+                    "evidence": "single-threaded by construction",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    first = _last_json(capsys)
+    assert "already_ingested" not in first
+    assert first["rounds_remaining"] == 2
+
+    # The round header now carries the findings digest (provenance + the
+    # idempotency key); legacy plain '## Round N' headers still parse.
+    audit_log = (tmp_path / AUDIT_FILENAME).read_text(encoding="utf-8")
+    assert "## Round 1 — findings sha256:" in audit_log
+
+    # Re-running the exact same ingest is a verified no-op, not a new round.
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    second = _last_json(capsys)
+    assert second["already_ingested"] is True
+    assert second["round"] == 1
+    assert second["rounds_remaining"] == 2
+
+    paths = LoopPaths(root=tmp_path)
+    rows = load_requirements(paths)
+    assert [row.requirement_id for row in rows if row.wave == "R1"] == ["R1-01"]
+    assert not [row for row in rows if row.wave == "R2"]
+    assert [item.number for item in load_audit_rounds(paths)] == [1]
+    assert goalloop_main(["audit", "status", "--root", str(tmp_path)]) == 0
+    assert [item["round"] for item in _last_json(capsys)["rounds"]] == [1]
+    events = _history_events(tmp_path)
+    assert sum(1 for event in events if event["event"] == "audit_ingest") == 1
+
+
+@covers("M10-002")
+def test_audit_ingest_resumes_after_crash_between_tracker_and_audit_writes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "boundary bug",
+                    "verdict": "confirmed",
+                    "evidence": "pytest -k boundary",
+                    "severity": "minor",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    # Simulate the torn state: the tracker wave landed, the audit-log round
+    # and the history event did not (a crash between the appends).
+    with (tmp_path / TRACKER_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write(
+            "\n## Wave R1 — audit round 1 findings\n\n"
+            "| ID | Requirement | Verify | Status | Notes |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| R1-01 | boundary bug | pytest -k boundary | todo "
+            "| audit round 1 (minor) |\n"
+        )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["resumed"] is True
+    assert payload["round"] == 1
+
+    paths = LoopPaths(root=tmp_path)
+    rows = load_requirements(paths)  # duplicate IDs would raise here
+    assert [row.requirement_id for row in rows if row.wave == "R1"] == ["R1-01"]
+    rounds = load_audit_rounds(paths)
+    assert [item.number for item in rounds] == [1]
+    assert rounds[0].confirmed_ids == ["R1-01"]
+    assert rounds[0].confirmed_severities == ["minor"]
+    events = _history_events(tmp_path)
+    assert any(
+        event["event"] == "audit_ingest" and event["round"] == 1 for event in events
+    )
+    # The loop is functional again: the same file re-ingested is now a no-op.
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    assert _last_json(capsys)["already_ingested"] is True
+
+
+@covers("M10-002")
+def test_refuted_only_reingest_does_not_advance_convergence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    round_one = tmp_path / "round1.json"
+    round_one.write_text(
+        json.dumps(
+            [{"title": "real bug", "verdict": "confirmed", "evidence": "repro"}]
+        ),
+        encoding="utf-8",
+    )
+    refuted_only = tmp_path / "round2.json"
+    refuted_only.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "false alarm",
+                    "verdict": "refuted",
+                    "evidence": "cannot reproduce",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(round_one), "--root", str(tmp_path)]) == 0
+    )
+    assert _last_json(capsys)["converged"] is False
+    assert (
+        goalloop_main(["audit", "ingest", str(refuted_only), "--root", str(tmp_path)])
+        == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["round"] == 2
+    assert payload["converged"] is True
+
+    # Re-running the refuted-only file must NOT mint a fresh converging round
+    # (fabricating convergence and burning budget): it is still round 2.
+    assert (
+        goalloop_main(["audit", "ingest", str(refuted_only), "--root", str(tmp_path)])
+        == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["already_ingested"] is True
+    assert payload["round"] == 2
+    assert payload["rounds_remaining"] == 1
+    assert len(load_audit_rounds(LoopPaths(root=tmp_path))) == 2
+
+    # And re-ingesting round 1's file is an error, never a new round.
+    assert (
+        goalloop_main(["audit", "ingest", str(round_one), "--root", str(tmp_path)]) == 2
+    )
+    assert "already ingested as round 1" in capsys.readouterr().err
+
+
+@covers("M10-002")
+def test_concurrent_audit_ingest_serializes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps(
+            [{"title": "racy bug", "verdict": "confirmed", "evidence": "repro"}]
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    barrier = threading.Barrier(2)
+    codes: list[int] = []
+
+    def ingest() -> None:
+        barrier.wait()
+        codes.append(
+            goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)])
+        )
+
+    threads = [threading.Thread(target=ingest) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    capsys.readouterr()  # interleaved stdout; the state files are the oracle
+    assert sorted(codes) == [0, 0]
+    tracker = (tmp_path / TRACKER_FILENAME).read_text(encoding="utf-8")
+    assert tracker.count("## Wave R1") == 1
+    rows = load_requirements(LoopPaths(root=tmp_path))  # duplicates would raise
+    assert [row.requirement_id for row in rows if row.wave == "R1"] == ["R1-01"]
+    assert [item.number for item in load_audit_rounds(LoopPaths(root=tmp_path))] == [1]
+    events = _history_events(tmp_path)
+    assert sum(1 for event in events if event["event"] == "audit_ingest") == 1
+
+
+@covers("M10-002")
+def test_repair_reconstructs_missing_audit_round(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "boundary bug",
+                    "verdict": "confirmed",
+                    "evidence": "pytest -k boundary",
+                    "severity": "major",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    # Simulate a crash that lost the audit log and the history event.
+    (tmp_path / AUDIT_FILENAME).unlink()
+    history_path = tmp_path / HISTORY_FILENAME
+    history_path.write_text(
+        "".join(
+            line + "\n"
+            for line in history_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and json.loads(line)["event"] != "audit_ingest"
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    # Dry-run: diagnosis only, nothing changes.
+    assert goalloop_main(["repair", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    assert payload["applied"] is False
+    kinds = {issue["kind"] for issue in payload["issues"]}
+    assert "missing_audit_round" in kinds
+    assert "missing_history_event" in kinds
+    assert not (tmp_path / AUDIT_FILENAME).exists()
+
+    # Apply: the round is rebuilt from the tracker wave (severity included).
+    assert goalloop_main(["repair", "--apply", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    assert payload["applied"] is True
+    assert payload["unrepairable"] == 0
+    rounds = load_audit_rounds(LoopPaths(root=tmp_path))
+    assert [item.number for item in rounds] == [1]
+    assert rounds[0].confirmed_ids == ["R1-01"]
+    assert rounds[0].confirmed_severities == ["major"]
+    repaired = [
+        event for event in _history_events(tmp_path) if event["event"] == "audit_ingest"
+    ]
+    assert repaired[-1]["round"] == 1
+    assert repaired[-1]["repaired"] is True
+
+    # A clean loop diagnoses clean.
+    assert goalloop_main(["repair", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["issues"] == []
+
+
+@covers("M10-002")
+def test_duplicate_audit_rounds_are_rejected_and_repair_merges(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps([{"title": "bug", "verdict": "confirmed", "evidence": "repro"}]),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    with (tmp_path / AUDIT_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write("\n## Round 1\n\n- REFUTED stray duplicate: manual paste\n")
+    capsys.readouterr()
+
+    # A duplicate round would double-count convergence: hard error, not silence.
+    assert goalloop_main(["audit", "status", "--root", str(tmp_path)]) == 2
+    assert "duplicate round sections" in capsys.readouterr().err
+
+    assert goalloop_main(["repair", "--apply", "--root", str(tmp_path)]) == 0
+    capsys.readouterr()
+    rounds = load_audit_rounds(LoopPaths(root=tmp_path))
+    assert [item.number for item in rounds] == [1]
+    assert rounds[0].confirmed_ids == ["R1-01"]
+    assert rounds[0].refuted_titles == ["stray duplicate"]
+
+
+@covers("M10-002")
+def test_repair_reports_duplicate_wave_sections_as_manual(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps([{"title": "bug", "verdict": "confirmed", "evidence": "repro"}]),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    # A hand-pasted second '## Wave R1' section (distinct IDs, so the tracker
+    # still parses) cannot be merged mechanically.
+    with (tmp_path / TRACKER_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write(
+            "\n## Wave R1 — pasted twice\n\n"
+            "| ID | Requirement | Verify | Status | Notes |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| R1-02 | stray | check | todo | audit round 1 |\n"
+        )
+    capsys.readouterr()
+    assert goalloop_main(["repair", "--apply", "--root", str(tmp_path)]) == 1
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["applied"] is False
+    issues = payload["issues"]
+    assert [issue["kind"] for issue in issues] == ["duplicate_wave_sections"]
+    assert issues[0]["repairable"] is False
+    assert "merge the rows" in issues[0]["manual_fix"]
+
+
+@covers("M10-001")
+def test_history_events_carry_ts_and_actor(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOALLOOP_ACTOR", "probe")
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["lock", "--root", str(tmp_path)]) == 0
+    assert goalloop_main(["gate", "--root", str(tmp_path)]) == 0
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    capsys.readouterr()
+    events = _history_events(tmp_path)
+    assert [event["event"] for event in events] == ["init", "lock", "gate", "goal"]
+    for event in events:
+        stamp = datetime.fromisoformat(event["ts"])
+        assert stamp.tzinfo is not None
+        assert stamp.utcoffset() == timedelta(0)
+        assert event["actor"] == "probe"
+    assert events[2]["exit_code"] == 0
+    assert events[3]["reason"] == "goal met"
+
+
+@covers("M10-001")
+def test_goal_early_exits_are_recorded_in_history(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path)
+    capsys.readouterr()
+    # Pending requirements: recorded, not just printed.
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert _last_json(capsys)["reason"] == "requirements pending"
+    events = _history_events(tmp_path)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["ok"] is False
+    assert events[-1]["reason"] == "requirements pending"
+    assert events[-1]["pending"] == 1
+
+    # A drifted contract is recorded too.
+    charter_path = tmp_path / "goalloop.charter.md"
+    charter_path.write_text(
+        charter_path.read_text(encoding="utf-8").replace("- 'true'", "- 'echo drift'"),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert _last_json(capsys)["reason"] == "contract drifted"
+    events = _history_events(tmp_path)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["reason"] == "contract drifted"
+
+    # And so is an unconverged audit.
+    audit_root = tmp_path / "audited"
+    _init_loop(audit_root, auditor="codex exec")
+    _write_tracker(audit_root, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(audit_root)]) == 1
+    events = _history_events(audit_root)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["reason"] == "audit not converged"
+    assert events[-1]["rounds"] == 0

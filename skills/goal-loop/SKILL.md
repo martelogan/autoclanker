@@ -67,7 +67,12 @@ Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop �
    `audit.notes` in the charter for scope carve-outs and auditor-platform
    constraints (e.g. steering away from fuzzing-style sweeps that content
    filters kill) — notes and policy are part of the locked contract. Past
-   `max_rounds`, escalate to a human.
+   `max_rounds`, escalate to a human. Ingestion is idempotent and
+   crash-recoverable: re-running `goalloop audit ingest` with the same
+   findings file completes a torn ingest or no-ops (`already_ingested:
+   true`) instead of duplicating the round or burning budget, and
+   `goalloop repair --apply` reconstructs a missing audit round from its
+   tracker wave after a crash.
 
 ## Bayesian guidance (optional)
 
@@ -85,6 +90,8 @@ contract choice). See docs/GOALLOOP.md and
 ## Rules
 
 - Never pipe a gate into `tail`/`head` — that masks the exit code. Capture it.
+- Set `GOALLOOP_ACTOR` to name the driving harness/agent: every history and
+  audit event is stamped with a UTC timestamp and that actor.
 - Never weaken gates or audit policy to make `goal` pass — that is contract
   drift; if a change is genuinely warranted, make it and `goalloop lock` it
   as a visible, deliberate act.

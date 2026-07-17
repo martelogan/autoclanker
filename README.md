@@ -305,6 +305,7 @@ goalloop status         # per-wave progress JSON
 goalloop goal           # the deterministic completion check
 goalloop audit prompt   # charter for an independent auditor
 goalloop audit ingest triaged-findings.json
+goalloop repair --apply # heal a crash-torn audit ingest
 ```
 
 Confirmed audit findings become new tracker waves; refutations enter a log the

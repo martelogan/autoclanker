@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from goalloop.model import (
     AUDIT_PROMPT_TEMPLATE,
@@ -24,24 +25,33 @@ from goalloop.model import (
     FINDING_SEVERITIES,
     GATE_TIMEOUT_EXIT_CODE,
     HANDOFF_PROTOCOL,
+    WAVE_HEADER_RE,
     Charter,
     LoopPaths,
     Requirement,
     append_history,
     atomic_write_text,
     audit_converged,
+    audit_findings_digest,
+    audit_round_header,
+    audit_round_section,
     charter_template,
     contract_digest,
     decoded_stream,
     effective_gate_timeout_sec,
+    findings_digest_matches,
     load_audit_rounds,
     load_charter,
     load_requirements,
     locked_contract_digest,
     loop_lock,
+    parse_audit_rounds,
+    rebuild_audit_log,
     tracker_template,
     waves_summary,
 )
+
+_R_WAVE_RE: Final = re.compile(r"^R(\d+)$")
 
 EXIT_VALIDATION_ERROR = 2
 
@@ -226,6 +236,9 @@ def run_gate(args: argparse.Namespace) -> int:
     paths = _paths(args)
     charter = load_charter(paths)
     exit_code, results = _run_gates(charter, paths)
+    append_history(
+        paths, {"event": "gate", "ok": exit_code == 0, "exit_code": exit_code}
+    )
     _emit(
         {
             "ok": exit_code == 0,
@@ -240,7 +253,19 @@ def run_goal(args: argparse.Namespace) -> int:
     paths = _paths(args)
     charter = load_charter(paths)
     contract = _contract_state(charter, paths)
+    digest = cast(str, contract["digest"])
+    # Every exit path is recorded in history BEFORE printing, so a crash
+    # after the verdict is emitted can never lose the record.
     if contract["drifted"]:
+        append_history(
+            paths,
+            {
+                "event": "goal",
+                "ok": False,
+                "reason": "contract drifted",
+                "contract_digest": digest,
+            },
+        )
         _emit(
             {
                 "ok": False,
@@ -256,9 +281,29 @@ def run_goal(args: argparse.Namespace) -> int:
     rounds = load_audit_rounds(paths)
     converged = audit_converged(charter, rounds)
     if pending:
+        append_history(
+            paths,
+            {
+                "event": "goal",
+                "ok": False,
+                "reason": "requirements pending",
+                "pending": len(pending),
+                "contract_digest": digest,
+            },
+        )
         _emit({"ok": False, "reason": "requirements pending", "pending": pending})
         return 1
     if charter.audit_enabled and not converged:
+        append_history(
+            paths,
+            {
+                "event": "goal",
+                "ok": False,
+                "reason": "audit not converged",
+                "rounds": len(rounds),
+                "contract_digest": digest,
+            },
+        )
         _emit(
             {
                 "ok": False,
@@ -268,22 +313,19 @@ def run_goal(args: argparse.Namespace) -> int:
         )
         return 1
     exit_code, results = _run_gates(charter, paths)
-    payload = {
-        "ok": exit_code == 0,
-        "reason": "goal met" if exit_code == 0 else "gate failed",
-        "results": results,
-    }
-    _emit(payload)
+    reason = "goal met" if exit_code == 0 else "gate failed"
     append_history(
         paths,
         {
             "event": "goal",
             "ok": exit_code == 0,
+            "reason": reason,
             "pending": 0,
             "rounds": len(rounds),
-            "contract_digest": contract["digest"],
+            "contract_digest": digest,
         },
     )
+    _emit({"ok": exit_code == 0, "reason": reason, "results": results})
     return exit_code
 
 
@@ -336,21 +378,9 @@ def run_audit_prompt(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_audit_ingest(args: argparse.Namespace) -> int:
-    paths = _paths(args)
-    charter = load_charter(paths)
-    if not charter.audit_enabled:
-        raise ValueError("No auditor configured in the charter's audit block.")
-    rounds = load_audit_rounds(paths)
-    round_number = len(rounds) + 1
-    if round_number > charter.max_audit_rounds:
-        raise ValueError(
-            f"Audit round {round_number} exceeds max_rounds "
-            f"{charter.max_audit_rounds}; escalate to a human."
-        )
-    findings_path = Path(str(args.findings))
-    if not findings_path.exists():
-        raise ValueError(f"Triaged findings file does not exist: {findings_path}")
+def _parse_triaged_findings(
+    findings_path: Path,
+) -> tuple[list[dict[str, str | None]], list[dict[str, str | None]]]:
     raw = json.loads(findings_path.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         raise ValueError("Triaged findings must be a JSON array.")
@@ -387,69 +417,297 @@ def run_audit_ingest(args: argparse.Namespace) -> int:
         (confirmed if verdict == "confirmed" else refuted).append(
             {"title": title, "evidence": evidence, "severity": severity}
         )
+    return confirmed, refuted
 
-    wave = f"R{round_number}"
-    existing_waves = {row.wave for row in load_requirements(paths)}
-    if confirmed and wave in existing_waves:
-        raise ValueError(
-            f"Tracker already contains wave {wave}; R<N> waves are reserved "
-            "for audit ingestion and each round may only be ingested once."
-        )
-    new_rows: list[str] = []
-    audit_lines: list[str] = [f"\n## Round {round_number}\n"]
+
+def _history_has_audit_round(paths: LoopPaths, round_number: int) -> bool:
+    if not paths.history.exists():
+        return False
+    for line in paths.history.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            parsed: object = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        event = cast(dict[str, Any], parsed)
+        if event.get("event") == "audit_ingest" and event.get("round") == round_number:
+            return True
+    return False
+
+
+def _wave_rows_match_findings(
+    rows: list[Requirement],
+    confirmed: list[dict[str, str | None]],
+    round_number: int,
+) -> bool:
+    """True when wave R<N>'s rows are exactly what this findings set generates
+    (crash between the tracker append and the audit-log append)."""
+    expected: list[tuple[str, str, str, str]] = []
     for index, finding in enumerate(confirmed, start=1):
-        requirement_id = f"{wave}-{index:02d}"
         severity = finding["severity"]
         severity_note = f" ({severity})" if severity else ""
-        new_rows.append(
-            f"| {requirement_id} | {finding['title']} "
-            f"| {finding['evidence']} | todo "
-            f"| audit round {round_number}{severity_note} |"
+        expected.append(
+            (
+                f"R{round_number}-{index:02d}",
+                cast(str, finding["title"]),
+                cast(str, finding["evidence"]),
+                f"audit round {round_number}{severity_note}",
+            )
         )
-        audit_lines.append(
-            f"- CONFIRMED [{requirement_id}]{severity_note} "
-            f"{finding['title']}: {finding['evidence']}"
-        )
-    for finding in refuted:
-        audit_lines.append(f"- REFUTED {finding['title']}: {finding['evidence']}")
+    actual = [
+        (row.requirement_id, row.requirement, row.verify, row.notes) for row in rows
+    ]
+    return actual == expected
 
-    # Each append is a single write() under the bounded loop lock so a crash
-    # or a concurrent ingest can never interleave partial blocks (full
-    # transaction semantics across the three files land with goalloop repair).
-    if new_rows:
-        tracker_block = (
-            f"\n## Wave {wave} — audit round {round_number} findings\n\n"
-            "| ID | Requirement | Verify | Status | Notes |\n"
-            "| --- | --- | --- | --- | --- |\n" + "\n".join(new_rows) + "\n"
-        )
-        with loop_lock(paths), paths.tracker.open("a", encoding="utf-8") as handle:
-            handle.write(tracker_block)
-    audit_block = "\n".join(audit_lines) + "\n"
-    with loop_lock(paths), paths.audit.open("a", encoding="utf-8") as handle:
-        handle.write(audit_block)
-    append_history(
-        paths,
-        {
-            "event": "audit_ingest",
-            "round": round_number,
-            "confirmed": len(confirmed),
-            "refuted": len(refuted),
-        },
-    )
+
+def run_audit_ingest(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    charter = load_charter(paths)
+    if not charter.audit_enabled:
+        raise ValueError("No auditor configured in the charter's audit block.")
+    findings_path = Path(str(args.findings))
+    if not findings_path.exists():
+        raise ValueError(f"Triaged findings file does not exist: {findings_path}")
+    confirmed, refuted = _parse_triaged_findings(findings_path)
+    digest = audit_findings_digest(confirmed, refuted)
+
+    # The whole read-check-append sequence holds the loop lock, so two
+    # concurrent ingests serialize: the second re-reads state under the lock
+    # and lands on the idempotent path instead of writing a duplicate round.
+    with loop_lock(paths):
+        rounds = load_audit_rounds(paths)
+        already_ingested = False
+        if rounds and findings_digest_matches(digest, rounds[-1].findings_digest):
+            # Re-ingest of the last round — a complete re-run, or a crash
+            # after the audit-log write: verify-and-complete the transaction
+            # (tracker wave iff missing, history event iff missing), never a
+            # fresh round. This applies to refuted-only and empty findings
+            # too, so a re-run can never fabricate a new converging round.
+            round_number = rounds[-1].number
+            already_ingested = True
+        else:
+            for prior in rounds:
+                if findings_digest_matches(digest, prior.findings_digest):
+                    raise ValueError(
+                        f"These findings were already ingested as round "
+                        f"{prior.number}; each round may only be ingested once."
+                    )
+            round_number = len(rounds) + 1
+            if round_number > charter.max_audit_rounds:
+                raise ValueError(
+                    f"Audit round {round_number} exceeds max_rounds "
+                    f"{charter.max_audit_rounds}; escalate to a human."
+                )
+        wave = f"R{round_number}"
+        wave_rows = [row for row in load_requirements(paths) if row.wave == wave]
+        resumed = False
+        if wave_rows and not already_ingested:
+            if _wave_rows_match_findings(wave_rows, confirmed, round_number):
+                # Crash between the tracker append and the audit-log append:
+                # the wave landed, the round did not. Resume the transaction.
+                resumed = True
+            else:
+                raise ValueError(
+                    f"Tracker already contains wave {wave}; R<N> waves are "
+                    "reserved for audit ingestion and each round may only be "
+                    "ingested once."
+                )
+        new_rows: list[str] = []
+        audit_lines: list[str] = [f"\n{audit_round_header(round_number, digest)}\n"]
+        for index, finding in enumerate(confirmed, start=1):
+            requirement_id = f"{wave}-{index:02d}"
+            severity = finding["severity"]
+            severity_note = f" ({severity})" if severity else ""
+            new_rows.append(
+                f"| {requirement_id} | {finding['title']} "
+                f"| {finding['evidence']} | todo "
+                f"| audit round {round_number}{severity_note} |"
+            )
+            audit_lines.append(
+                f"- CONFIRMED [{requirement_id}]{severity_note} "
+                f"{finding['title']}: {finding['evidence']}"
+            )
+        for finding in refuted:
+            audit_lines.append(f"- REFUTED {finding['title']}: {finding['evidence']}")
+
+        # Each append is a single write() so a crash can never interleave
+        # partial blocks; the idempotency matrix above makes any torn state
+        # completable by simply re-running the same ingest.
+        if new_rows and not wave_rows:
+            tracker_block = (
+                f"\n## Wave {wave} — audit round {round_number} findings\n\n"
+                "| ID | Requirement | Verify | Status | Notes |\n"
+                "| --- | --- | --- | --- | --- |\n" + "\n".join(new_rows) + "\n"
+            )
+            with paths.tracker.open("a", encoding="utf-8") as handle:
+                handle.write(tracker_block)
+        if not already_ingested:
+            with paths.audit.open("a", encoding="utf-8") as handle:
+                handle.write("\n".join(audit_lines) + "\n")
+        if not _history_has_audit_round(paths, round_number):
+            append_history(
+                paths,
+                {
+                    "event": "audit_ingest",
+                    "round": round_number,
+                    "confirmed": len(confirmed),
+                    "refuted": len(refuted),
+                },
+                lock=False,
+            )
     # Recompute from the files so the reported convergence is exactly what
     # goal will see (policy-aware, and proof the writer/parser agree).
     converged = audit_converged(charter, load_audit_rounds(paths))
+    payload: dict[str, Any] = {
+        "ok": True,
+        "round": round_number,
+        "confirmed": len(confirmed),
+        "refuted": len(refuted),
+        "converged": converged,
+        "rounds_remaining": charter.max_audit_rounds - round_number,
+    }
+    if already_ingested:
+        payload["already_ingested"] = True
+    if resumed:
+        payload["resumed"] = True
+    _emit(payload)
+    return 0
+
+
+def run_repair(args: argparse.Namespace) -> int:
+    """Diagnose (and with --apply, fix) tracker/audit/history inconsistencies
+    left by a crash mid-ingest. Exit 0 clean/repaired, 1 when un-repairable
+    issues remain, 2 validation."""
+    paths = _paths(args)
+    load_charter(paths)  # a repair target must at least be a valid loop
+    issues: list[dict[str, Any]] = []
+
+    rows: list[Requirement] | None
+    try:
+        rows = load_requirements(paths)
+    except ValueError as exc:
+        rows = None
+        issues.append(
+            {
+                "kind": "tracker_invalid",
+                "repairable": False,
+                "detail": str(exc),
+                "manual_fix": "Fix goalloop.tracker.md by hand until goalloop "
+                "status parses it; repair never rewrites tracker content.",
+            }
+        )
+
+    tracker_text = (
+        paths.tracker.read_text(encoding="utf-8") if paths.tracker.exists() else ""
+    )
+    wave_tokens = [
+        match.group(1)
+        for line in tracker_text.splitlines()
+        if (match := WAVE_HEADER_RE.match(line))
+    ]
+    for wave in sorted({w for w in wave_tokens if wave_tokens.count(w) > 1}):
+        issues.append(
+            {
+                "kind": "duplicate_wave_sections",
+                "wave": wave,
+                "repairable": False,
+                "manual_fix": f"goalloop.tracker.md contains more than one "
+                f"'## Wave {wave}' section; merge the rows under a single "
+                "section by hand (IDs must stay unique).",
+            }
+        )
+
+    audit_text = paths.audit.read_text(encoding="utf-8") if paths.audit.exists() else ""
+    parsed_rounds = parse_audit_rounds(audit_text)
+    round_numbers = [item.number for item in parsed_rounds]
+    duplicate_rounds = sorted({n for n in round_numbers if round_numbers.count(n) > 1})
+    for number in duplicate_rounds:
+        issues.append(
+            {
+                "kind": "duplicate_round_headers",
+                "round": number,
+                "repairable": True,
+                "fix": f"merge the duplicate '## Round {number}' sections into one",
+            }
+        )
+
+    reconstructed: dict[int, list[str]] = {}
+    if rows is not None:
+        rows_by_round: dict[int, list[Requirement]] = {}
+        for row in rows:
+            match = _R_WAVE_RE.match(row.wave)
+            if match:
+                rows_by_round.setdefault(int(match.group(1)), []).append(row)
+        known_rounds = set(round_numbers)
+        for number in sorted(rows_by_round):
+            if number not in known_rounds:
+                reconstructed[number] = audit_round_section(
+                    number, rows_by_round[number]
+                )
+                issues.append(
+                    {
+                        "kind": "missing_audit_round",
+                        "round": number,
+                        "repairable": True,
+                        "fix": f"reconstruct '## Round {number}' from the "
+                        f"{len(rows_by_round[number])} wave R{number} tracker "
+                        "rows (refuted lines are not recoverable)",
+                    }
+                )
+
+    missing_history = [
+        number
+        for number in sorted(set(round_numbers) | set(reconstructed))
+        if not _history_has_audit_round(paths, number)
+    ]
+    for number in missing_history:
+        issues.append(
+            {
+                "kind": "missing_history_event",
+                "round": number,
+                "repairable": True,
+                "fix": f"append a reconstructed audit_ingest event for round "
+                f"{number} marked repaired: true",
+            }
+        )
+
+    unrepairable = sum(1 for issue in issues if not issue["repairable"])
+    repairable = len(issues) - unrepairable
+    applied = False
+    if args.apply and repairable:
+        with loop_lock(paths):
+            if duplicate_rounds or reconstructed:
+                atomic_write_text(
+                    paths.audit, rebuild_audit_log(audit_text, reconstructed)
+                )
+            repaired_rounds = {item.number: item for item in load_audit_rounds(paths)}
+            for number in missing_history:
+                item = repaired_rounds[number]
+                append_history(
+                    paths,
+                    {
+                        "event": "audit_ingest",
+                        "round": number,
+                        "confirmed": len(item.confirmed_ids),
+                        "refuted": len(item.refuted_titles),
+                        "repaired": True,
+                    },
+                    lock=False,
+                )
+        applied = True
     _emit(
         {
-            "ok": True,
-            "round": round_number,
-            "confirmed": len(confirmed),
-            "refuted": len(refuted),
-            "converged": converged,
-            "rounds_remaining": charter.max_audit_rounds - round_number,
+            "ok": unrepairable == 0,
+            "applied": applied,
+            "issues": issues,
+            "repairable": repairable,
+            "unrepairable": unrepairable,
         }
     )
-    return 0
+    return 1 if unrepairable else 0
 
 
 def run_audit_status(args: argparse.Namespace) -> int:
@@ -563,6 +821,20 @@ def register_goalloop_commands(
     handoff.add_argument("--json", action="store_true")
     _add_root(handoff)
     _set(handoff, run_handoff)
+
+    repair = subparsers.add_parser(
+        "repair",
+        help="Diagnose tracker/audit/history inconsistencies left by a crash "
+        "mid-ingest; --apply fixes what is mechanically reconstructable.",
+    )
+    repair.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute the repairs atomically under the loop lock "
+        "(default: dry-run diagnosis).",
+    )
+    _add_root(repair)
+    _set(repair, run_repair)
 
     audit = subparsers.add_parser("audit", help="Adversarial audit phase.")
     audit_sub = audit.add_subparsers(dest="audit_command", required=True)
