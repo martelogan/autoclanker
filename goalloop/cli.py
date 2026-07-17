@@ -30,11 +30,13 @@ from typing import Any, Final, cast
 
 from goalloop.model import (
     AUDIT_PROMPT_TEMPLATE,
+    COUNTERSIGN_PROMPT_TEMPLATE,
     DEFAULT_FINDING_SEVERITY,
     FINDING_SEVERITIES,
     GATE_TIMEOUT_EXIT_CODE,
     HANDOFF_PROTOCOL,
     WAVE_HEADER_RE,
+    AuditRound,
     Charter,
     LoopPaths,
     Requirement,
@@ -46,9 +48,11 @@ from goalloop.model import (
     audit_round_section,
     charter_template,
     contract_digest,
+    countersign_pending,
     decoded_stream,
     effective_gate_timeout_sec,
     findings_digest_matches,
+    last_audit_round_section,
     load_audit_rounds,
     load_charter,
     load_history_events,
@@ -59,6 +63,7 @@ from goalloop.model import (
     parse_audit_rounds,
     pin_drift,
     rebuild_audit_log,
+    round_satisfies_policy,
     tracker_template,
     waves_summary,
     write_charter_pins,
@@ -99,12 +104,14 @@ def run_init(args: argparse.Namespace) -> int:
         raise ValueError("--gate-timeout-sec must be a positive integer (seconds).")
     max_audit_rounds = cast("int | None", args.max_audit_rounds)
     audit_convergence = cast("str | None", args.audit_convergence)
+    audit_countersign = cast("bool | None", args.audit_countersign)
     if args.auditor is None:
         orphaned = [
             flag
             for flag, value in (
                 ("--max-audit-rounds", max_audit_rounds),
                 ("--audit-convergence", audit_convergence),
+                ("--audit-countersign", audit_countersign),
             )
             if value is not None
         ]
@@ -131,6 +138,7 @@ def run_init(args: argparse.Namespace) -> int:
                 audit_convergence if audit_convergence is not None else "zero"
             ),
             gate_timeout_sec=gate_timeout_sec,
+            audit_countersign=bool(audit_countersign),
         ),
     )
     atomic_write_text(paths.tracker, tracker_template(args.name))
@@ -269,6 +277,7 @@ def _status_payload(
             "rounds": len(rounds),
             "max_rounds": charter.max_audit_rounds,
             "convergence": charter.audit_convergence,
+            "countersign_required": charter.audit_countersign,
             "converged": audit_converged(charter, rounds),
         },
     }
@@ -456,23 +465,25 @@ def run_goal(args: argparse.Namespace) -> int:
         _emit({"ok": False, "reason": "requirements pending", "pending": pending})
         return EXIT_GOAL_BLOCKED
     if charter.audit_enabled and not converged:
-        append_history(
-            paths,
-            {
-                "event": "goal",
-                "ok": False,
-                "reason": "audit not converged",
-                "rounds": len(rounds),
-                "contract_digest": digest,
-            },
-        )
-        _emit(
-            {
-                "ok": False,
-                "reason": "audit not converged",
-                "audit_rounds": len(rounds),
-            }
-        )
+        event: dict[str, Any] = {
+            "event": "goal",
+            "ok": False,
+            "reason": "audit not converged",
+            "rounds": len(rounds),
+            "contract_digest": digest,
+        }
+        unconverged_payload: dict[str, Any] = {
+            "ok": False,
+            "reason": "audit not converged",
+            "audit_rounds": len(rounds),
+        }
+        if countersign_pending(charter, rounds):
+            # The only remaining blocker is the auditor's countersign: the
+            # last round would converge under the policy but is unsigned.
+            event["countersign_pending"] = True
+            unconverged_payload["countersign_pending"] = True
+        append_history(paths, event)
+        _emit(unconverged_payload)
         return EXIT_GOAL_BLOCKED
     exit_code, results = _run_gates(charter, paths)
     reason = "goal met" if exit_code == 0 else "gate failed"
@@ -526,11 +537,61 @@ def run_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _require_countersign_enabled(charter: Charter) -> None:
+    if not charter.audit_countersign:
+        raise ValueError(
+            "countersign is not enabled in the audit policy; set "
+            "audit.countersign: true in the charter (and re-lock) to require "
+            "countersigned convergence."
+        )
+
+
+def _countersignable_round(charter: Charter, rounds: list[AuditRound]) -> AuditRound:
+    """The round awaiting a countersign, or a named validation error.
+
+    Only a would-converge round can be countersigned: the last round must
+    satisfy the convergence policy and not already carry a verdict.
+    """
+    if not rounds:
+        raise ValueError(
+            "No audit rounds to countersign; run the audit "
+            "(goalloop audit prompt / goalloop audit ingest) first."
+        )
+    last = rounds[-1]
+    if not round_satisfies_policy(charter, last):
+        raise ValueError(
+            f"Round {last.number} does not satisfy the "
+            f"{charter.audit_convergence!r} convergence policy; only a "
+            "would-converge round can be countersigned. Fix the confirmed "
+            "findings and run the next round."
+        )
+    if last.countersigned or last.contested:
+        state = "countersigned" if last.countersigned else "contested"
+        raise ValueError(
+            f"Round {last.number} is already {state}; each round accepts "
+            "exactly one countersign verdict."
+        )
+    return last
+
+
 def run_audit_prompt(args: argparse.Namespace) -> int:
     paths = _paths(args)
     charter = load_charter(paths)
     if not charter.audit_enabled:
         raise ValueError("No auditor configured in the charter's audit block.")
+    if bool(args.countersign):
+        _require_countersign_enabled(charter)
+        last = _countersignable_round(charter, load_audit_rounds(paths))
+        print(
+            COUNTERSIGN_PROMPT_TEMPLATE.format(
+                name=charter.name,
+                round=last.number,
+                round_section=last_audit_round_section(
+                    paths.audit.read_text(encoding="utf-8")
+                ),
+            )
+        )
+        return 0
     refutations = (
         paths.audit.read_text(encoding="utf-8")
         if paths.audit.exists()
@@ -747,7 +808,8 @@ def run_audit_ingest(args: argparse.Namespace) -> int:
             )
     # Recompute from the files so the reported convergence is exactly what
     # goal will see (policy-aware, and proof the writer/parser agree).
-    converged = audit_converged(charter, load_audit_rounds(paths))
+    final_rounds = load_audit_rounds(paths)
+    converged = audit_converged(charter, final_rounds)
     payload: dict[str, Any] = {
         "ok": True,
         "round": round_number,
@@ -756,11 +818,94 @@ def run_audit_ingest(args: argparse.Namespace) -> int:
         "converged": converged,
         "rounds_remaining": charter.max_audit_rounds - round_number,
     }
+    if countersign_pending(charter, final_rounds):
+        # Only when the charter requires countersign and this round would
+        # otherwise converge — non-countersign loops keep exact payloads.
+        payload["countersign_pending"] = True
     if already_ingested:
         payload["already_ingested"] = True
     if resumed:
         payload["resumed"] = True
     _emit(payload)
+    return 0
+
+
+def _parse_countersign_verdict(raw: bytes) -> tuple[str, str]:
+    """Parse the auditor's strict-JSON countersign verdict file."""
+    try:
+        parsed: object = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Countersign verdict must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            "Countersign verdict must be a JSON object like "
+            '{"verdict": "countersign", "statement": "..."}.'
+        )
+    payload = cast(dict[str, Any], parsed)
+    verdict = str(payload.get("verdict", ""))
+    if verdict not in {"countersign", "contest"}:
+        raise ValueError(
+            f'Countersign verdict must be "countersign" or "contest"; got {verdict!r}.'
+        )
+    statement = str(payload.get("statement", "")).strip()
+    if not statement:
+        raise ValueError(
+            "Countersign statement must be a non-empty string (the auditor's "
+            "acceptance of the refutations, or the grounds for the contest)."
+        )
+    if "|" in statement or "\n" in statement or "\r" in statement:
+        raise ValueError(
+            "Countersign statement must not contain '|' or newlines "
+            f"(the audit-log line is single-line): {statement!r}"
+        )
+    return verdict, statement
+
+
+def run_audit_countersign(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    charter = load_charter(paths)
+    if not charter.audit_enabled:
+        raise ValueError("No auditor configured in the charter's audit block.")
+    _require_countersign_enabled(charter)
+    verdict_path = Path(str(args.verdict))
+    if not verdict_path.exists():
+        raise ValueError(f"Countersign verdict file does not exist: {verdict_path}")
+    raw = verdict_path.read_bytes()
+    verdict, statement = _parse_countersign_verdict(raw)
+    # The file hash gives the record provenance without goalloop ever
+    # executing the auditor (preserving the never-spawns-auditor design).
+    verdict_sha256 = hashlib.sha256(raw).hexdigest()
+
+    # Read-check-append under the loop lock, like ingest: a racing second
+    # countersign re-reads under the lock and hits the already-signed error.
+    with loop_lock(paths):
+        rounds = load_audit_rounds(paths)
+        last = _countersignable_round(charter, rounds)
+        line = "COUNTERSIGNED" if verdict == "countersign" else "CONTESTED"
+        with paths.audit.open("a", encoding="utf-8") as handle:
+            handle.write(f"- {line} {statement}\n")
+        append_history(
+            paths,
+            {
+                "event": "audit_countersign",
+                "round": last.number,
+                "verdict": verdict,
+                "verdict_sha256": verdict_sha256,
+            },
+            lock=False,
+        )
+    # Recompute from the files: countersign flips converged; a contest kills
+    # the round for convergence (the loop proceeds via a new audit round).
+    converged = audit_converged(charter, load_audit_rounds(paths))
+    _emit(
+        {
+            "ok": True,
+            "round": last.number,
+            "verdict": verdict,
+            "verdict_sha256": verdict_sha256,
+            "converged": converged,
+        }
+    )
     return 0
 
 
@@ -905,11 +1050,14 @@ def run_audit_status(args: argparse.Namespace) -> int:
         {
             "enabled": charter.audit_enabled,
             "auditor": charter.auditor,
+            "countersign_required": charter.audit_countersign,
             "rounds": [
                 {
                     "round": item.number,
                     "confirmed": len(item.confirmed_ids),
                     "refuted": len(item.refuted_titles),
+                    "countersigned": item.countersigned,
+                    "contested": item.contested,
                 }
                 for item in rounds
             ],
@@ -976,6 +1124,17 @@ def register_goalloop_commands(
         "critical/major (large surfaces where esoteric minor findings "
         "never dry up). Requires --auditor — passing it without one is "
         "a validation error, never a silently dropped flag.",
+    )
+    init.add_argument(
+        "--audit-countersign",
+        action="store_true",
+        default=None,
+        help="Require countersigned convergence (charter audit.countersign: "
+        "true): a policy-satisfying round flips converged only after the "
+        "auditor countersigns its refutations via goalloop audit "
+        "countersign; a contested round forces a new round. Joins the "
+        "contract digest only when set. Requires --auditor — passing it "
+        "without one is a validation error, never a silently dropped flag.",
     )
     _add_root(init)
     _set(init, run_init)
@@ -1054,6 +1213,13 @@ def register_goalloop_commands(
     prompt = audit_sub.add_parser(
         "prompt", help="Emit the auditor charter prompt (feed to the auditor)."
     )
+    prompt.add_argument(
+        "--countersign",
+        action="store_true",
+        help="Emit the countersign prompt for the would-converge round "
+        "instead: the auditor reviews the round's refutations and answers "
+        'strict JSON {"verdict": "countersign"|"contest", "statement": ...}.',
+    )
     _add_root(prompt)
     _set(prompt, run_audit_prompt)
     ingest = audit_sub.add_parser(
@@ -1064,6 +1230,17 @@ def register_goalloop_commands(
     ingest.add_argument("findings", help="Path to triaged findings JSON array.")
     _add_root(ingest)
     _set(ingest, run_audit_ingest)
+    countersign = audit_sub.add_parser(
+        "countersign",
+        help="Record the auditor's countersign/contest verdict on the "
+        "would-converge round; countersign flips converged, contest forces "
+        "a new round.",
+    )
+    countersign.add_argument(
+        "verdict", help="Path to the auditor's strict-JSON verdict file."
+    )
+    _add_root(countersign)
+    _set(countersign, run_audit_countersign)
     audit_status = audit_sub.add_parser("status", help="Audit convergence state.")
     _add_root(audit_status)
     _set(audit_status, run_audit_status)

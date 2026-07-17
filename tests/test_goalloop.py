@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 
 from datetime import datetime, timedelta
@@ -65,6 +66,7 @@ def _init_loop(
     max_rounds: int = 3,
     convergence: str | None = None,
     gate_timeout_sec: int | None = None,
+    countersign: bool = False,
 ) -> None:
     argv = ["init", "--name", "demo", "--root", str(root)]
     for gate in gates:
@@ -75,6 +77,8 @@ def _init_loop(
         argv.extend(["--audit-convergence", convergence])
     if gate_timeout_sec is not None:
         argv.extend(["--gate-timeout-sec", str(gate_timeout_sec)])
+    if countersign:
+        argv.append("--audit-countersign")
     assert goalloop_main(argv) == 0
 
 
@@ -156,6 +160,7 @@ def test_status_reports_waves_gates_and_audit_state(
         "rounds": 0,
         "max_rounds": 3,
         "convergence": "zero",
+        "countersign_required": False,
         "converged": False,
     }
 
@@ -367,7 +372,16 @@ def test_audit_converges_on_an_empty_round_and_unblocks_goal(
     assert goalloop_main(["audit", "status", "--root", str(tmp_path)]) == 0
     payload = _last_json(capsys)
     assert payload["converged"] is True
-    assert payload["rounds"] == [{"round": 1, "confirmed": 0, "refuted": 0}]
+    assert payload["countersign_required"] is False
+    assert payload["rounds"] == [
+        {
+            "round": 1,
+            "confirmed": 0,
+            "refuted": 0,
+            "countersigned": False,
+            "contested": False,
+        }
+    ]
 
 
 @covers("M10-002")
@@ -588,6 +602,8 @@ def test_goal_loop_skill_documents_the_portable_workflow() -> None:
         "--pin-files",
         "goalloop audit prompt",
         "goalloop audit ingest",
+        "goalloop audit countersign",
+        "--audit-countersign",
         "docs/GOALLOOP.md",
         "goalloop.tracker.md",
         "Claude Code",
@@ -2060,3 +2076,357 @@ def test_audit_log_rejects_noncontiguous_or_duplicate_rounds(
     assert _last_json(capsys)["converged"] is True
     assert goalloop_main(["goal", "--root", str(clean_root)]) == 0
     assert _last_json(capsys)["reason"] == "goal met"
+
+
+@covers("M10-006")
+def test_countersign_gates_convergence_until_the_auditor_signs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec", countersign=True)
+    assert "countersign: true" in (tmp_path / "goalloop.charter.md").read_text(
+        encoding="utf-8"
+    )
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text("[]", encoding="utf-8")
+    capsys.readouterr()
+
+    # A policy-satisfying round no longer converges by itself: the auditor
+    # must countersign the refutations first.
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["converged"] is False
+    assert payload["countersign_pending"] is True
+
+    # goal blocks awaiting the countersign, naming the pending step.
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "audit not converged"
+    assert payload["countersign_pending"] is True
+    events = _history_events(tmp_path)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["countersign_pending"] is True
+
+    # audit status reports the required countersign and the unsigned round.
+    assert goalloop_main(["audit", "status", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    assert payload["countersign_required"] is True
+    assert payload["converged"] is False
+    assert payload["rounds"] == [
+        {
+            "round": 1,
+            "confirmed": 0,
+            "refuted": 0,
+            "countersigned": False,
+            "contested": False,
+        }
+    ]
+
+    # The countersign prompt is addressed to the auditor and embeds the
+    # would-converge round for review.
+    assert (
+        goalloop_main(["audit", "prompt", "--countersign", "--root", str(tmp_path)])
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "requires your countersign" in out
+    assert '"verdict": "countersign"|"contest"' in out
+    assert "## Round 1" in out
+
+    verdict = tmp_path / "verdict.json"
+    verdict.write_text(
+        json.dumps({"verdict": "countersign", "statement": "refutations verified"}),
+        encoding="utf-8",
+    )
+    assert (
+        goalloop_main(["audit", "countersign", str(verdict), "--root", str(tmp_path)])
+        == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["round"] == 1
+    assert payload["converged"] is True
+    audit_log = (tmp_path / AUDIT_FILENAME).read_text(encoding="utf-8")
+    assert "- COUNTERSIGNED refutations verified" in audit_log
+
+    # History provenance: the countersign event records the round, verdict,
+    # and the sha256 of the raw verdict file bytes.
+    events = _history_events(tmp_path)
+    assert events[-1]["event"] == "audit_countersign"
+    assert events[-1]["round"] == 1
+    assert events[-1]["verdict"] == "countersign"
+    sha = events[-1]["verdict_sha256"]
+    assert re.fullmatch(r"[0-9a-f]{64}", sha)
+    assert sha == hashlib.sha256(verdict.read_bytes()).hexdigest()
+
+    assert goalloop_main(["audit", "status", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    assert payload["converged"] is True
+    assert payload["rounds"][-1]["countersigned"] is True
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+
+
+@covers("M10-006")
+def test_contest_blocks_convergence_and_forces_a_new_round(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec", countersign=True)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    round_one = tmp_path / "round1.json"
+    round_one.write_text("[]", encoding="utf-8")
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(round_one), "--root", str(tmp_path)]) == 0
+    )
+    assert _last_json(capsys)["countersign_pending"] is True
+    contest = tmp_path / "contest.json"
+    contest.write_text(
+        json.dumps(
+            {
+                "verdict": "contest",
+                "statement": "the race refutation misses the unlocked reader path",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        goalloop_main(["audit", "countersign", str(contest), "--root", str(tmp_path)])
+        == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["verdict"] == "contest"
+    assert payload["converged"] is False
+    audit_log = (tmp_path / AUDIT_FILENAME).read_text(encoding="utf-8")
+    assert "- CONTESTED the race refutation misses the unlocked reader path" in (
+        audit_log
+    )
+
+    # A contested round is dead for convergence: goal still blocks, and the
+    # pending flag is gone — the next step is a new round, not a countersign.
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "audit not converged"
+    assert "countersign_pending" not in payload
+
+    # Countersigning (or re-contesting) the contested round is exit 2.
+    sign = tmp_path / "sign.json"
+    sign.write_text(
+        json.dumps({"verdict": "countersign", "statement": "accepted"}),
+        encoding="utf-8",
+    )
+    assert (
+        goalloop_main(["audit", "countersign", str(sign), "--root", str(tmp_path)]) == 2
+    )
+    assert "already contested" in capsys.readouterr().err
+    assert (
+        goalloop_main(["audit", "prompt", "--countersign", "--root", str(tmp_path)])
+        == 2
+    )
+    assert "already contested" in capsys.readouterr().err
+
+    # The contest's new evidence enters the normal next-round cycle: the
+    # countersign step consumed no budget (only ingest advances the round
+    # counter), and a new policy-satisfying round + countersign converges.
+    round_two = tmp_path / "round2.json"
+    round_two.write_text(
+        json.dumps(
+            [
+                {
+                    "title": "unlocked reader path",
+                    "verdict": "refuted",
+                    "evidence": "the reader takes the loop lock at entry",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        goalloop_main(["audit", "ingest", str(round_two), "--root", str(tmp_path)]) == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["round"] == 2
+    assert payload["converged"] is False
+    assert payload["countersign_pending"] is True
+    assert (
+        goalloop_main(["audit", "countersign", str(sign), "--root", str(tmp_path)]) == 0
+    )
+    assert _last_json(capsys)["converged"] is True
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+
+    # Double-countersign of the signed round is exit 2 as well.
+    assert (
+        goalloop_main(["audit", "countersign", str(sign), "--root", str(tmp_path)]) == 2
+    )
+    assert "already countersigned" in capsys.readouterr().err
+
+
+@covers("M10-006")
+def test_countersign_verbs_reject_invalid_states(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    verdict = tmp_path / "verdict.json"
+    verdict.write_text(
+        json.dumps({"verdict": "countersign", "statement": "ok"}), encoding="utf-8"
+    )
+
+    # --audit-countersign without --auditor: rejected, nothing written
+    # (the same orphaned-flag rule as the other audit flags).
+    orphan_root = tmp_path / "orphan"
+    assert (
+        goalloop_main(
+            [
+                "init",
+                "--name",
+                "demo",
+                "--root",
+                str(orphan_root),
+                "--audit-countersign",
+            ]
+        )
+        == 2
+    )
+    error = capsys.readouterr().err
+    assert "--audit-countersign" in error
+    assert "require --auditor" in error
+    assert not orphan_root.exists()
+
+    # Countersign policy disabled: both verbs refuse, and ingest payloads
+    # never carry countersign_pending.
+    plain = tmp_path / "plain"
+    _init_loop(plain, auditor="codex exec")
+    _write_tracker(plain, ["| A-01 | first | check | done | |"])
+    empty = tmp_path / "empty.json"
+    empty.write_text("[]", encoding="utf-8")
+    capsys.readouterr()
+    assert goalloop_main(["audit", "ingest", str(empty), "--root", str(plain)]) == 0
+    assert "countersign_pending" not in _last_json(capsys)
+    assert (
+        goalloop_main(["audit", "countersign", str(verdict), "--root", str(plain)]) == 2
+    )
+    assert "not enabled in the audit policy" in capsys.readouterr().err
+    assert (
+        goalloop_main(["audit", "prompt", "--countersign", "--root", str(plain)]) == 2
+    )
+    assert "not enabled in the audit policy" in capsys.readouterr().err
+
+    # Countersign enabled but no rounds yet.
+    root = tmp_path / "signed"
+    _init_loop(root, auditor="codex exec", countersign=True)
+    _write_tracker(root, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "countersign", str(verdict), "--root", str(root)]) == 2
+    )
+    assert "No audit rounds" in capsys.readouterr().err
+    assert goalloop_main(["audit", "prompt", "--countersign", "--root", str(root)]) == 2
+    assert "No audit rounds" in capsys.readouterr().err
+
+    # The last round confirmed a (major-by-default) finding: not a
+    # would-converge round, so neither verb applies.
+    confirmed = tmp_path / "confirmed.json"
+    confirmed.write_text(
+        json.dumps(
+            [{"title": "real bug", "verdict": "confirmed", "evidence": "repro"}]
+        ),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["audit", "ingest", str(confirmed), "--root", str(root)]) == 0
+    assert "countersign_pending" not in _last_json(capsys)
+    assert (
+        goalloop_main(["audit", "countersign", str(verdict), "--root", str(root)]) == 2
+    )
+    assert "does not satisfy" in capsys.readouterr().err
+    assert goalloop_main(["audit", "prompt", "--countersign", "--root", str(root)]) == 2
+    assert "does not satisfy" in capsys.readouterr().err
+
+    # Malformed verdict files are validation errors, and no rejected verb
+    # wrote anything to the audit log.
+    audit_before = (root / AUDIT_FILENAME).read_bytes()
+    bad_path = tmp_path / "bad.json"
+    for bad, message in [
+        ("{not json", "valid JSON"),
+        ("[]", "JSON object"),
+        (json.dumps({"verdict": "maybe", "statement": "x"}), "got 'maybe'"),
+        (json.dumps({"verdict": "countersign", "statement": "  "}), "non-empty"),
+        (
+            json.dumps({"verdict": "countersign", "statement": "a|b"}),
+            "'|' or newlines",
+        ),
+    ]:
+        bad_path.write_text(bad, encoding="utf-8")
+        assert (
+            goalloop_main(["audit", "countersign", str(bad_path), "--root", str(root)])
+            == 2
+        )
+        assert message in capsys.readouterr().err
+    assert (
+        goalloop_main(
+            ["audit", "countersign", str(tmp_path / "nope.json"), "--root", str(root)]
+        )
+        == 2
+    )
+    assert "does not exist" in capsys.readouterr().err
+    assert (root / AUDIT_FILENAME).read_bytes() == audit_before
+
+
+@covers("M10-004")
+def test_countersign_joins_the_contract_digest_only_when_set(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    capsys.readouterr()
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    # Digest vector: without a countersign key, the digest is bit-identical
+    # to what goalloop computed before countersigned convergence existed
+    # (the same frozen vector that guards referent pinning).
+    assert contract["digest"] == PRE_PINS_AUDITED_DIGEST
+    assert contract["drifted"] is False
+
+    # Hand-enabling countersign on a locked charter is ordinary recorded
+    # drift: goal refuses until an explicit re-lock.
+    charter_path = tmp_path / "goalloop.charter.md"
+    original = charter_path.read_text(encoding="utf-8")
+    charter_path.write_text(
+        original.replace("  max_rounds: 3\n", "  max_rounds: 3\n  countersign: true\n"),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    assert contract["digest"] != PRE_PINS_AUDITED_DIGEST
+    assert contract["drifted"] is True
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    assert _last_json(capsys)["reason"] == "contract drifted"
+    assert goalloop_main(["lock", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["changed"] is True
+
+    # Removing the key restores the pre-feature digest bit-for-bit (drifted
+    # again until re-locked — disabling countersign is goalpost-moving too).
+    charter_path.write_text(original, encoding="utf-8")
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    assert contract["digest"] == PRE_PINS_AUDITED_DIGEST
+    assert contract["drifted"] is True
+
+    # countersign: false is digest-equivalent to absent (only-when-set).
+    charter_path.write_text(
+        original.replace(
+            "  max_rounds: 3\n", "  max_rounds: 3\n  countersign: false\n"
+        ),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["contract"]["digest"] == PRE_PINS_AUDITED_DIGEST
+
+    # A non-boolean countersign fails closed, like every other audit key.
+    charter_path.write_text(
+        original.replace(
+            "  max_rounds: 3\n", "  max_rounds: 3\n  countersign: always\n"
+        ),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 2
+    assert "audit.countersign must be a boolean" in capsys.readouterr().err

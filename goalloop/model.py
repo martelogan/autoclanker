@@ -47,7 +47,9 @@ FINDING_SEVERITIES: Final = frozenset({"critical", "major", "minor"})
 # an unlabeled finding must never be what lets the audit converge.
 DEFAULT_FINDING_SEVERITY: Final = "major"
 BLOCKING_SEVERITIES: Final = frozenset({"critical", "major"})
-_AUDIT_KEYS: Final = frozenset({"auditor", "max_rounds", "convergence", "notes"})
+_AUDIT_KEYS: Final = frozenset(
+    {"auditor", "max_rounds", "convergence", "countersign", "notes"}
+)
 # Per-gate wall-clock budget. The charter-carried gate_timeout_sec wins when
 # set (part of the locked contract); otherwise the environment applies,
 # digest-neutral. Exit 124 mirrors the coreutils timeout convention — a killed
@@ -95,6 +97,14 @@ class Charter:
     # sorted by path. Empty means no pins declared — and only-when-set digest
     # semantics keep pin-less charters at their pre-pinning digests.
     pins: tuple[tuple[str, str], ...] = ()
+    # Opt-in countersigned convergence (audit.countersign: true): a
+    # policy-satisfying round flips converged only after the auditor
+    # countersigns its refutations via `goalloop audit countersign`. False —
+    # the default, and every pre-countersign charter — keeps convergence
+    # self-certified by the ingesting party (see "Trust boundary" in
+    # docs/GOALLOOP.md), with only-when-set digest semantics preserving
+    # existing locked digests.
+    audit_countersign: bool = False
 
     @property
     def audit_enabled(self) -> bool:
@@ -129,6 +139,13 @@ class AuditRound:
     # Truncated findings digest from the round header; None on legacy rounds
     # ingested before headers carried one. Idempotent re-ingest keys on this.
     findings_digest: str | None = None
+    # Countersign state, parsed from `- COUNTERSIGNED <statement>` /
+    # `- CONTESTED <statement>` lines in the round's section. Legacy logs
+    # never contain them, so both default False — and since a countersign is
+    # only REQUIRED when the charter says so, every existing loop's
+    # convergence semantics are unchanged by construction.
+    countersigned: bool = False
+    contested: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +290,7 @@ def load_charter(paths: LoopPaths) -> Charter:
     auditor: str | None = None
     max_rounds = 10
     convergence = "zero"
+    countersign = False
     notes: str | None = None
     if raw_audit is not None:
         if not isinstance(raw_audit, dict):
@@ -302,6 +320,13 @@ def load_charter(paths: LoopPaths) -> Charter:
                 f"{sorted(CONVERGENCE_POLICIES)}."
             )
         convergence = str(raw_convergence)
+        raw_countersign = audit_payload.get("countersign", False)
+        if not isinstance(raw_countersign, bool):
+            raise ValueError(
+                f"{CHARTER_FILENAME} audit.countersign must be a boolean, "
+                f"got {raw_countersign!r}."
+            )
+        countersign = raw_countersign
         raw_notes = audit_payload.get("notes")
         if raw_notes is not None:
             if not isinstance(raw_notes, str) or not raw_notes.strip():
@@ -319,6 +344,7 @@ def load_charter(paths: LoopPaths) -> Charter:
         audit_notes=notes,
         body=text[match.end() :],
         pins=pins,
+        audit_countersign=countersign,
     )
 
 
@@ -510,6 +536,12 @@ def parse_audit_rounds(text: str) -> list[AuditRound]:
         refuted = re.match(r"^- REFUTED (.+?):", line)
         if refuted:
             current.refuted_titles.append(refuted.group(1))
+            continue
+        if re.match(r"^- COUNTERSIGNED (.+)", line):
+            current.countersigned = True
+            continue
+        if re.match(r"^- CONTESTED (.+)", line):
+            current.contested = True
     return rounds
 
 
@@ -663,6 +695,8 @@ def contract_digest(charter: Charter) -> str:
         # policy is still always a recorded drift + re-lock.
         if charter.audit_convergence != "zero":
             audit_payload["convergence"] = charter.audit_convergence
+        if charter.audit_countersign:
+            audit_payload["countersign"] = True
         if charter.audit_notes is not None:
             audit_payload["notes"] = charter.audit_notes
     payload: dict[str, Any] = {
@@ -779,8 +813,8 @@ def locked_contract_digest(paths: LoopPaths) -> str | None:
     return locked_digest_from_events(events)
 
 
-def audit_converged(charter: Charter, rounds: list[AuditRound]) -> bool:
-    """Whether the last completed round satisfies the convergence policy.
+def round_satisfies_policy(charter: Charter, audit_round: AuditRound) -> bool:
+    """Whether one completed round satisfies the convergence policy.
 
     Policy "zero" (default): the round confirmed nothing new. Policy
     "no_major": the round confirmed nothing of blocking severity — a
@@ -788,16 +822,63 @@ def audit_converged(charter: Charter, rounds: list[AuditRound]) -> bool:
     max-effort auditor can surface esoteric minor findings indefinitely).
     Unlabeled findings count as DEFAULT_FINDING_SEVERITY (major).
     """
+    if charter.audit_convergence == "no_major":
+        return not any(
+            severity in BLOCKING_SEVERITIES
+            for severity in audit_round.confirmed_severities
+        )
+    return not audit_round.confirmed_ids
+
+
+def audit_converged(charter: Charter, rounds: list[AuditRound]) -> bool:
+    """Whether the audit has converged: the last completed round satisfies
+    the convergence policy — and, when the charter requires countersigned
+    convergence, the auditor has countersigned that round's refutations
+    (a contested round can never converge; the auditor's new evidence
+    enters the normal next-round cycle instead).
+    """
     if not charter.audit_enabled:
         return True
     if not rounds:
         return False
     last = rounds[-1]
-    if charter.audit_convergence == "no_major":
-        return not any(
-            severity in BLOCKING_SEVERITIES for severity in last.confirmed_severities
-        )
-    return not last.confirmed_ids
+    if not round_satisfies_policy(charter, last):
+        return False
+    if charter.audit_countersign:
+        return last.countersigned and not last.contested
+    return True
+
+
+def countersign_pending(charter: Charter, rounds: list[AuditRound]) -> bool:
+    """Whether the loop is waiting on the auditor's countersign: countersign
+    is required, the last round would converge under the policy, and the
+    auditor has neither countersigned nor contested it yet.
+    """
+    if not (charter.audit_enabled and charter.audit_countersign) or not rounds:
+        return False
+    last = rounds[-1]
+    return (
+        round_satisfies_policy(charter, last)
+        and not last.countersigned
+        and not last.contested
+    )
+
+
+def last_audit_round_section(text: str) -> str:
+    """The last ``## Round N`` section of an audit log, header included.
+
+    Used by the countersign prompt to embed the would-converge round —
+    its refutations and any minor-only confirmations — for the auditor's
+    review. Empty when the log contains no round headers.
+    """
+    lines = text.splitlines()
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if _AUDIT_ROUND_RE.match(line):
+            start = index
+    if start is None:
+        return ""
+    return "\n".join(lines[start:]).strip()
 
 
 def append_history(
@@ -836,6 +917,7 @@ def charter_template(
     max_audit_rounds: int,
     audit_convergence: str = "zero",
     gate_timeout_sec: int | None = None,
+    audit_countersign: bool = False,
 ) -> str:
     frontmatter: dict[str, Any] = {
         "name": name,
@@ -850,6 +932,8 @@ def charter_template(
         }
         if audit_convergence != "zero":
             audit_block["convergence"] = audit_convergence
+        if audit_countersign:
+            audit_block["countersign"] = True
         frontmatter["audit"] = audit_block
     rendered = yaml.safe_dump(frontmatter, sort_keys=False).strip()
     return f"""---
@@ -945,4 +1029,28 @@ An empty findings list is a valid and welcome answer if the work holds up.
 
 --- PRIOR REFUTATIONS ---
 {refutations}
+"""
+
+
+COUNTERSIGN_PROMPT_TEMPLATE: Final = """\
+You are the independent auditor for the goal loop "{name}". Round {round}
+of the adversarial audit satisfies the convergence policy, but this loop's
+charter requires your countersign before the audit converges.
+
+Review the round below — every REFUTED line is the implementor's triage
+verdict on a finding you raised, and any CONFIRMED lines are non-blocking
+under the policy — then answer STRICT JSON only, matching:
+{{"verdict": "countersign"|"contest", "statement": str}}
+
+- "countersign" means you accept the refutations and have nothing new to
+  raise: the audit converges.
+- "contest" means you reject at least one refutation or hold NEW evidence.
+  State why here; the evidence itself then enters the normal next audit
+  round (goalloop audit prompt / goalloop audit ingest). A contested round
+  can never converge.
+
+The statement must be a non-empty single line without '|' characters.
+
+--- ROUND {round} ---
+{round_section}
 """

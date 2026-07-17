@@ -310,7 +310,8 @@ goalloop repair --apply # heal a crash-torn audit ingest
 
 Confirmed audit findings become new tracker waves; refutations enter a log the
 auditor must not re-litigate; a round confirming nothing new converges the
-loop. Goal loops also plug into the Bayesian layer: the `goalloop` adapter
+loop (with `audit.countersign: true` in the charter, only after the auditor
+countersigns that round via `goalloop audit countersign`). Goal loops also plug into the Bayesian layer: the `goalloop` adapter
 kind lets a session evaluate suggested candidates against the loop's own
 locked gates (see `docs/INTEGRATIONS.md`). The full contract is in
 [`docs/GOALLOOP.md`](docs/GOALLOOP.md), and

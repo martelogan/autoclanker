@@ -136,12 +136,13 @@ def test_all_subprocess_call_sites_declare_timeouts() -> None:
 
 # Raw write sites permitted per state-writer module, keyed by the enclosing
 # function. goalloop's lock/append primitives and its lock-guarded audit
-# ingest transaction are the only legitimate raw writers, and they may only
-# append; everything else must call atomic_write_text / locked_append_line.
+# ingest/countersign transactions are the only legitimate raw writers, and
+# they may only append; everything else must call atomic_write_text /
+# locked_append_line.
 _STATE_WRITER_ALLOWED_SCOPES: dict[str, frozenset[str]] = {
     "autoclanker/bayes_layer/session_store.py": frozenset(),
     "autoclanker/bayes_layer/reporting.py": frozenset(),
-    "goalloop/cli.py": frozenset({"run_audit_ingest"}),
+    "goalloop/cli.py": frozenset({"run_audit_ingest", "run_audit_countersign"}),
     "goalloop/model.py": frozenset({"loop_lock", "append_history"}),
 }
 _REQUIRED_PRIMITIVE_CALLS: dict[str, frozenset[str]] = {

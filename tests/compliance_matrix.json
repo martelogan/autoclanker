@@ -426,6 +426,12 @@
     "status": "active"
   },
   {
+    "requirement_id": "M10-006",
+    "gate": "required",
+    "description": "goalloop supports opt-in countersigned convergence: with audit.countersign enabled, a policy-satisfying round flips converged only after the auditor countersigns the refutations via goalloop audit countersign, contests force a new round, and the self-certification boundary of the default mode is documented.",
+    "status": "active"
+  },
+  {
     "requirement_id": "M11-001",
     "gate": "required",
     "description": "Every subprocess execution in shipped packages runs under a bounded timeout; expiry maps to eval status timeout or goalloop's documented exit-124 convention, never an unbounded hang.",

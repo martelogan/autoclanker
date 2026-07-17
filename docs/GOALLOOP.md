@@ -15,10 +15,10 @@ are commodity; the contract below is the durable part.
 
 | File | Role |
 | --- | --- |
-| `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional top-level `gate_timeout_sec` — a positive integer per-gate wall-clock budget in seconds — optional top-level `pins` — a mapping of loop-root-relative POSIX path → 64-char lowercase sha256 hex of the file bytes, normally written by `goalloop lock --pin-files` — and optional `audit: {auditor, max_rounds, convergence, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy — and malformed pins (non-mapping, empty mapping, absolute or `..` paths, non-hex values) fail closed the same way. |
+| `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional top-level `gate_timeout_sec` — a positive integer per-gate wall-clock budget in seconds — optional top-level `pins` — a mapping of loop-root-relative POSIX path → 64-char lowercase sha256 hex of the file bytes, normally written by `goalloop lock --pin-files` — and optional `audit: {auditor, max_rounds, convergence, countersign, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy — and malformed pins (non-mapping, empty mapping, absolute or `..` paths, non-hex values) fail closed the same way. |
 | `goalloop.tracker.md` | Single source of execution state: wave-grouped requirement rows `| ID | Requirement | Verify | Status | Notes |`. IDs must match `<WAVE>-<NUMBER>` (uppercase wave token with optional trailing digits, dash, digits — e.g. `A-01`, `B2-03`, `R1-02`); malformed IDs are a hard error, never silently skipped, and `R<N>` waves are reserved for audit ingestion. Status vocabulary: `todo`, `doing`, `done`, `blocked`, `dropped` (dropped requires a reason in Notes). Duplicate IDs are rejected. |
-| `goalloop.audit.md` | Append-only adversarial audit log: `## Round N` sections with `- CONFIRMED [R<N>-XX] …` and `- REFUTED <title>: <proof>` lines. Headers written by `audit ingest` carry provenance — `## Round N — findings sha256:<12 hex> — <ts> by <actor>` — where the truncated findings digest is the idempotency key; legacy plain `## Round N` headers still parse. Duplicate round numbers are a hard error (they would double-count convergence); `goalloop repair --apply` merges them. Round sections must be contiguous from 1 (`1, 2, 3, …` in file order); violations are validation errors — convergence reads only the last round, so a hand-appended out-of-sequence section (e.g. an empty `## Round 99`) would otherwise silently converge any policy. Every log the CLI ever wrote is contiguous by construction, so no legitimate legacy log can fail this check. Residual, stated honestly: a *contiguous* forged round (a hand-written `## Round N+1`) is not detectable by parsing alone. |
-| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `pinned file drifted` \| `tracker has no requirements` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. Malformed lines (unparseable JSON, or valid JSON that is not an object) are quarantined and reported in every status/gate/goal payload (`contract.history_quarantined`, 1-indexed line numbers), never fatal — the tracker, not history, is the execution source of truth, and the surviving init/lock events still enforce contract drift. |
+| `goalloop.audit.md` | Append-only adversarial audit log: `## Round N` sections with `- CONFIRMED [R<N>-XX] …` and `- REFUTED <title>: <proof>` lines. Headers written by `audit ingest` carry provenance — `## Round N — findings sha256:<12 hex> — <ts> by <actor>` — where the truncated findings digest is the idempotency key; legacy plain `## Round N` headers still parse. Duplicate round numbers are a hard error (they would double-count convergence); `goalloop repair --apply` merges them. Round sections must be contiguous from 1 (`1, 2, 3, …` in file order); violations are validation errors — convergence reads only the last round, so a hand-appended out-of-sequence section (e.g. an empty `## Round 99`) would otherwise silently converge any policy. Every log the CLI ever wrote is contiguous by construction, so no legitimate legacy log can fail this check. Residual, stated honestly: a *contiguous* forged round (a hand-written `## Round N+1`) is not detectable by parsing alone. When the charter sets `audit.countersign: true`, a would-converge round's section additionally carries the auditor's verdict as a `- COUNTERSIGNED <statement>` or `- CONTESTED <statement>` line (written by `goalloop audit countersign`); legacy logs never contain these lines and parse unchanged — and since a countersign is only required when the charter says so, every existing loop's convergence semantics are untouched. |
+| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`, `audit_countersign`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `pinned file drifted` \| `tracker has no requirements` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. Malformed lines (unparseable JSON, or valid JSON that is not an object) are quarantined and reported in every status/gate/goal payload (`contract.history_quarantined`, 1-indexed line numbers), never fatal — the tracker, not history, is the execution source of truth, and the surviving init/lock events still enforce contract drift. |
 | `goalloop.lock` | Advisory lock file (`flock`, bounded 10s wait) serializing concurrent loop writers — e.g. two audit ingests racing. Created on demand; add it to `.gitignore`; safe to delete when no goalloop process is running. |
 
 ## Commands
@@ -38,14 +38,18 @@ with a reason other than `gate failed`; gate failures emit reason
 harness drivers rely on. Also available as `autoclanker goalloop …`.
 
 - `goalloop init --name N [--gate CMD]... [--gate-timeout-sec S] [--auditor CMD]
-  [--max-audit-rounds K] [--audit-convergence zero|no_major]`
+  [--max-audit-rounds K] [--audit-convergence zero|no_major]
+  [--audit-countersign]`
   — scaffold the charter and tracker; refuses to overwrite an existing loop.
   `K` defaults to 10: audits should run as long as needed for convergence,
   with the cap as a runaway backstop rather than an expected stop.
-  `--max-audit-rounds` and `--audit-convergence` require `--auditor`: passing
-  either without one is a validation error (exit 2, nothing written) — the
+  `--max-audit-rounds`, `--audit-convergence`, and `--audit-countersign`
+  require `--auditor`: passing
+  any without one is a validation error (exit 2, nothing written) — the
   audit block exists only when an auditor is configured, so the flags would
   otherwise be silently dropped and the audit left vacuously converged.
+  `--audit-countersign` writes `audit.countersign: true`, enabling
+  countersigned convergence (below).
 - `goalloop status` — progress summary: per-wave done/total with pending rows,
   gates, audit state.
 - `goalloop assert ID_OR_WAVE...` — exit 1 unless the named rows/waves are
@@ -93,13 +97,20 @@ harness drivers rely on. Also available as `autoclanker goalloop …`.
   (small clusters, real exit codes, tracker-flip-in-same-commit, stop
   conditions), current progress, pending rows, and the charter body. Feed this
   to whatever continues the loop.
-- `goalloop audit prompt` — the auditor charter: an independent, read-only
+- `goalloop audit prompt [--countersign]` — the auditor charter: an
+  independent, read-only
   auditor is told to refute completion, must attempt reproduction for every
   finding, must not re-raise refuted findings without new evidence, and must
   answer in strict JSON. When the charter carries `audit.notes`, the prompt
   ends with an `--- OPERATOR NOTES ---` section — the place for scope
   carve-outs and auditor-platform constraints (see "at scale" below); notes
-  are part of the locked audit policy.
+  are part of the locked audit policy. With `--countersign` it instead emits
+  the countersign prompt for the would-converge round: the auditor reviews
+  the round's refutations and any non-blocking confirmations (embedded) and
+  must answer strict JSON `{"verdict": "countersign"|"contest",
+  "statement": str}`. Valid only when countersign is enabled and the last
+  round satisfies the policy and carries no verdict yet — every other state
+  is a validation error.
 - `goalloop audit ingest FINDINGS.json` — ingest **triaged** findings (the
   implementor attempts reproduction first): a JSON array of
   `{"title", "verdict": "confirmed"|"refuted", "evidence"}` with an optional
@@ -125,8 +136,27 @@ harness drivers rely on. Also available as `autoclanker goalloop …`.
   ingested as round K"); a crash between the tracker append and the
   audit-log append is resumed on re-run (`resumed: true`); and a pre-existing
   `R<N>` wave with **different** content stays a hard error.
-- `goalloop audit status` — per-round confirmed/refuted counts, the
-  convergence policy, and convergence state.
+- `goalloop audit countersign VERDICT.json` — record the auditor's verdict
+  on the would-converge round. The verdict file is strict JSON
+  `{"verdict": "countersign"|"contest", "statement": str}` with a non-empty
+  single-line statement (no `|` or newlines). Validation is fail-closed:
+  countersign must be enabled in the audit policy, at least one round must
+  exist, the last round must satisfy the convergence policy (only a
+  would-converge round can be countersigned), and a round already
+  countersigned or contested rejects any further verdict (exit 2, nothing
+  written). The verdict appends a `- COUNTERSIGNED <statement>` or
+  `- CONTESTED <statement>` line to the round's audit-log section — under
+  the loop lock, so racing countersigns serialize — followed by an
+  `audit_countersign` history event carrying the round number, the verdict,
+  and `verdict_sha256` (the sha256 of the raw verdict file bytes) as
+  provenance: goalloop still never executes the auditor. A countersign flips
+  `converged`; a contest kills the round for convergence permanently — the
+  auditor's new evidence enters the normal next-round `audit prompt` /
+  `audit ingest` cycle (the countersign step never consumes `max_rounds`;
+  only ingest advances the round counter).
+- `goalloop audit status` — per-round confirmed/refuted counts (plus each
+  round's `countersigned`/`contested` state and a top-level
+  `countersign_required`), the convergence policy, and convergence state.
 - `goalloop repair [--apply]` — diagnose tracker/audit/history
   inconsistencies left by a crash mid-ingest, as JSON. Repairable
   mechanically: an `R<N>` tracker wave without its audit round (the round is
@@ -148,10 +178,22 @@ converge), and confirmed titles that would impersonate the severity notation
 — a leading `(critical)`/`(major)`/`(minor)` with no structured field — are
 rejected at ingest rather than reinterpreted. With no auditor configured,
 the audit phase is vacuously converged (which is why `init` refuses audit
-flags without `--auditor`). The convergence policy and notes join the
+flags without `--auditor`). When the charter sets `audit.countersign: true`,
+a policy-satisfying round is necessary but no longer sufficient: `converged`
+flips only after the auditor countersigns the round's refutations via
+`goalloop audit countersign`, and a contested round can never converge — the
+contest forces a new round through the normal prompt/ingest cycle. While the
+countersign is the only remaining blocker, `audit ingest` and `goal` payloads
+carry `countersign_pending: true` (the flag appears only in countersign
+loops, so existing payloads are byte-stable). The convergence policy, notes,
+and countersign key join the
 contract digest, so
-changing either mid-loop is goalpost-moving: `goal` blocks until an explicit
-re-lock.
+changing any mid-loop is goalpost-moving: `goal` blocks until an explicit
+re-lock. `countersign` follows the same only-when-set digest rule as the
+other policy fields — charters without it (or with an explicit `false`) keep
+their pre-countersign digests bit-for-bit, and version skew is fail-closed:
+an old goalloop binary reading a countersign charter rejects the unknown
+audit key with a validation error, never a silently weaker audit.
 
 **Digest migration (`gate_timeout_sec`):** the gate timeout joins the
 contract digest **only when set** — the same only-when-set rule as
@@ -231,9 +273,55 @@ The audit phase pits two independent agents against each other:
 4. `goalloop audit ingest` turns confirmed findings into a new tracker wave;
    the ordinary loop fixes them; the next round's auditor sees the refutation
    log and cannot re-raise dead findings without new evidence.
-5. A round satisfying the convergence policy converges the audit;
-   `goalloop goal` can now pass. Past `max_rounds`, the loop refuses to
-   continue and escalates.
+5. A round satisfying the convergence policy converges the audit — after the
+   auditor countersigns it, when the charter requires countersigned
+   convergence (`goalloop audit prompt --countersign` →
+   `goalloop audit countersign verdict.json`); `goalloop goal` can now pass.
+   Past `max_rounds`, the loop refuses to continue and escalates.
+
+## Trust boundary
+
+Stated plainly: **goalloop never executes the auditor.** `audit.auditor` is a
+command string the operator runs; `goalloop audit prompt` only prints text,
+and the only subprocess goalloop ever spawns is a charter gate. The
+confirmed/refuted verdicts that `goalloop audit ingest` consumes are authored
+by the implementor — that is the documented triage design, chosen because
+reproduction-first triage catches real auditor false alarms. The consequence
+is equally plain: in non-countersign mode, convergence is **self-certified**
+by whoever runs the CLI — nothing prevents an implementor from ingesting an
+empty findings array and converging round 1 with no auditor process ever
+having existed. The trust boundary is the filesystem: every artifact
+(tracker rows, audit rounds, history events) is a plain local file, and any
+local actor can forge any of them.
+
+`audit.countersign: true` raises the bar from one recorded role-assertion to
+two: the auditor role must explicitly accept the round's refutations before
+`converged` flips, and the `audit_countersign` history event records the
+sha256 of the raw verdict file as provenance. This is an audit-trail
+strengthening, not a cryptographic guarantee — the countersign is written by
+the same local CLI and remains forgeable by the same local actor. What it
+buys: an honest-but-hasty implementor can no longer converge a loop
+unilaterally by omission, and a dishonest convergence now requires actively
+forging a second, hash-recorded role artifact instead of merely skipping a
+step.
+
+### Future convergence policies
+
+Two charter-selectable candidates recorded for `CONVERGENCE_POLICIES`
+(design sketches only — not implemented):
+
+- `ks_stability` — KS-stability stopping (arXiv 2510.12697): track the
+  per-round distribution of finding counts and severities and converge when
+  a Kolmogorov–Smirnov-style stability test over a sliding window of rounds
+  shows the finding stream has gone stationary — replacing the single-round
+  zero/no_major predicate with a sequence-level stopping rule.
+- `cross_vendor_panel` (arXiv 2606.19826): the charter carries
+  `audit.panel: [{auditor, …}]` — independent auditors from different
+  vendors — and convergence requires K-of-N panel members to each produce a
+  policy-satisfying round.
+
+Both would slot into the `audit_converged` dispatch and join the contract
+digest only when set, like every policy field before them.
 
 ## Adversarial audits at scale
 

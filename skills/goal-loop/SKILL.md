@@ -77,7 +77,18 @@ Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop �
    `audit.notes` in the charter for scope carve-outs and auditor-platform
    constraints (e.g. steering away from fuzzing-style sweeps that content
    filters kill) — notes and policy are part of the locked contract. Past
-   `max_rounds`, escalate to a human. Ingestion is idempotent and
+   `max_rounds`, escalate to a human. Without countersign, convergence is
+   self-certified by whoever runs the CLI (the trust boundary is the
+   filesystem — see docs/GOALLOOP.md "Trust boundary"); init with
+   `--audit-countersign` (charter `audit.countersign: true`, digest-joined
+   only when set) to require the auditor's sign-off: a policy-satisfying
+   round then leaves `countersign_pending: true` instead of converging — run
+   `goalloop audit prompt --countersign`, feed it to the auditor, and record
+   its strict-JSON verdict with `goalloop audit countersign verdict.json`.
+   A countersign converges the audit (the history event carries the verdict
+   file's sha256 as provenance); a contest kills the round for convergence
+   and its new evidence enters the next normal audit round — the countersign
+   step never consumes `max_rounds`. Ingestion is idempotent and
    crash-recoverable: re-running `goalloop audit ingest` with the same
    findings file completes a torn ingest or no-ops (`already_ingested:
    true`) instead of duplicating the round or burning budget, and

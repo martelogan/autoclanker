@@ -11,10 +11,12 @@ from goalloop.model import (
     Requirement,
     audit_converged,
     contract_digest,
+    countersign_pending,
     load_audit_rounds,
     load_charter,
     load_requirements,
     locked_contract_digest,
+    round_satisfies_policy,
     waves_summary,
 )
 
@@ -29,9 +31,11 @@ __all__ = [
     "Requirement",
     "audit_converged",
     "contract_digest",
+    "countersign_pending",
     "load_audit_rounds",
     "load_charter",
     "load_requirements",
     "locked_contract_digest",
+    "round_satisfies_policy",
     "waves_summary",
 ]
