@@ -1,0 +1,3 @@
+{"contract_digest": "dd1e8f68a1d45ca9fe6913d0b38055f9655eecd096214a595e17920154b6dce6", "event": "init", "gates": ["./bin/dev check"], "name": "autoclanker-sota-followup"}
+{"contract_digest": "003eaf6f3a8e257fc5ec4faf94cf72fab01ea6a2fc841e38ec62504b0a9b8fc7", "event": "lock"}
+{"contract_digest": "ba2c367fbb0c8a36a2cacc4606a07dc3972faeef4e1e9196e2301cf4e801b56e", "event": "lock"}
