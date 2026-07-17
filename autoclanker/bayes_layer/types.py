@@ -595,6 +595,12 @@ class ObjectivePosterior:
     # (an eval-observation count); their precisions do enter
     # effective_observation_count, which is a sum of row precisions.
     preference_row_count: int = 0
+    # Mean recorded utility across failed (non-"valid") evaluations, None when
+    # the session has observed no failures. Acquisition folds it into expected
+    # utility as the failure branch of ``p * u + (1 - p) * u_fail`` — capped at
+    # acquisition time so a failed gate printing an inflated utility can never
+    # make failure look attractive.
+    failure_utility: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -361,6 +361,24 @@ cold starts and numerically unsafe sampling paths must fall back automatically
 to the deterministic optimistic scorer and surface that backend choice in
 machine-readable outputs.
 
+Thompson sampling itself must honor three requirements:
+- sampling seeds are salted with the posterior state (era, backend,
+  observation count, and the rounded posterior mean and covariance) in
+  addition to the candidate pool, so the same (posterior, pool) always yields
+  the same ranking while any new observation re-rolls the draws — the
+  exploration pick must never freeze for the lifetime of a fixed pool;
+- each suggestion slot is decided by its own independent posterior draw
+  (slot `j` takes the argmax of draw column `j mod K` over the still-unranked
+  candidates), so a batch of N suggestions reflects N independent draws
+  instead of one draw's total order;
+- the constrained score is the expected-utility fold
+  `p_valid * u + (1 - p_valid) * u_fail`, where `u_fail` is the mean recorded
+  utility of observed failed evaluations capped at the configured pessimistic
+  default (`baseline_utility + acquisition.failure_utility_delta`) — observed
+  failures may deepen the failure penalty but can never lift it, so a failed
+  run reporting an inflated utility cannot make failure attractive. The
+  deterministic optimistic fallback applies the same fold.
+
 ### 3.8 Generic adapter protocol
 
 Implement a typed adapter protocol that can support:

@@ -4,6 +4,7 @@ import hashlib
 import itertools
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy
 
@@ -279,12 +280,49 @@ def _thompson_seed(
     objective_posterior: ObjectivePosterior,
     candidate_ids: Sequence[str],
 ) -> int:
+    """Deterministic sampling seed salted with the posterior state.
+
+    Hashes the era, backend, observation count, the rounded posterior mean
+    vector and covariance rows, and the candidate ids in order. The same
+    (posterior, pool) therefore always produces the same ranking — the
+    required-gate determinism contract — while any new observation changes the
+    posterior and re-rolls the draws, so the exploration pick can never freeze
+    for the lifetime of a fixed pool.
+    """
+
     digest = hashlib.sha256()
     digest.update(objective_posterior.era_id.encode("utf-8"))
     digest.update(objective_posterior.backend.encode("utf-8"))
+    digest.update(str(objective_posterior.observation_count).encode("utf-8"))
+    digest.update(
+        repr(
+            tuple(
+                round(value, 12) for value in objective_posterior.posterior_mean_vector
+            )
+        ).encode("utf-8")
+    )
+    for row in objective_posterior.posterior_covariance:
+        digest.update(repr(tuple(round(value, 12) for value in row)).encode("utf-8"))
     for candidate_id in candidate_ids:
         digest.update(candidate_id.encode("utf-8"))
     return int.from_bytes(digest.digest()[:8], byteorder="big", signed=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ThompsonDraws:
+    """Full folded Thompson score matrix plus per-candidate diagnostics.
+
+    ``folded_scores[c][k]`` is the expected-utility fold of draw ``k`` for
+    candidate ``c``: ``p_c * u_{c,k} + (1 - p_c) * u_fail``.
+    ``sampled_utilities`` holds the unfolded ``u_{c,k}`` draws. The mean/std
+    diagnostics and ``posterior_win_rate`` are computed over folded scores.
+    """
+
+    folded_scores: tuple[tuple[float, ...], ...]
+    sampled_utilities: tuple[tuple[float, ...], ...]
+    sampled_score_mean: tuple[float, ...]
+    sampled_score_std: tuple[float, ...]
+    posterior_win_rate: tuple[float, ...]
 
 
 def _thompson_scores(
@@ -292,13 +330,8 @@ def _thompson_scores(
     *,
     objective_posterior: ObjectivePosterior,
     valid_probabilities: Sequence[float],
-) -> tuple[
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-]:
+    failure_utility: float,
+) -> ThompsonDraws | None:
     if (
         objective_posterior.backend != "exact_joint_linear"
         or not objective_posterior.sampleable
@@ -306,13 +339,13 @@ def _thompson_scores(
         or not objective_posterior.posterior_mean_vector
         or not objective_posterior.feature_order
     ):
-        return (None, None, None, None, None)
+        return None
 
     covariance = numpy.asarray(objective_posterior.posterior_covariance, dtype=float)
     mean_vector = numpy.asarray(objective_posterior.posterior_mean_vector, dtype=float)
     factor = _sample_factor(covariance)
     if factor is None:
-        return (None, None, None, None, None)
+        return None
 
     candidate_matrix = numpy.vstack(
         [
@@ -335,26 +368,64 @@ def _thompson_scores(
         candidate_matrix @ sampled_coefficients
     )
     valid_probability_vector = numpy.asarray(valid_probabilities, dtype=float)[:, None]
-    sampled_scores = valid_probability_vector * sampled_utilities
-    sampled_score_mean = sampled_scores.mean(axis=1)
-    sampled_score_std = sampled_scores.std(axis=1)
-    primary_scores = sampled_scores[:, 0]
-    winner_indices = sampled_scores.argmax(axis=0)
+    # Expected-utility fold: failure is priced at its actual cost, not at an
+    # implicit utility of zero.
+    folded_scores = (valid_probability_vector * sampled_utilities) + (
+        (1.0 - valid_probability_vector) * failure_utility
+    )
+    sampled_score_mean = folded_scores.mean(axis=1)
+    sampled_score_std = folded_scores.std(axis=1)
+    winner_indices = folded_scores.argmax(axis=0)
     posterior_win_rate = numpy.array(
         [
-            float((winner_indices == index).sum()) / float(_THOMPSON_DRAW_COUNT)
-            for index in range(sampled_scores.shape[0])
+            float((winner_indices == index).sum()) / float(folded_scores.shape[1])
+            for index in range(folded_scores.shape[0])
         ],
         dtype=float,
     )
-    sampled_utility = sampled_utilities[:, 0]
-    return (
-        tuple(float(item) for item in primary_scores),
-        tuple(float(item) for item in sampled_utility),
-        tuple(float(item) for item in sampled_score_mean),
-        tuple(float(item) for item in sampled_score_std),
-        tuple(float(item) for item in posterior_win_rate),
+    return ThompsonDraws(
+        folded_scores=tuple(
+            tuple(float(value) for value in row) for row in folded_scores
+        ),
+        sampled_utilities=tuple(
+            tuple(float(value) for value in row) for row in sampled_utilities
+        ),
+        sampled_score_mean=tuple(float(item) for item in sampled_score_mean),
+        sampled_score_std=tuple(float(item) for item in sampled_score_std),
+        posterior_win_rate=tuple(float(item) for item in posterior_win_rate),
     )
+
+
+def _thompson_slot_selection(
+    folded_scores: Sequence[Sequence[float]],
+    candidate_ids: Sequence[str],
+) -> tuple[tuple[int, int], ...]:
+    """Assign each ranking slot one independent posterior draw.
+
+    Slot ``j`` consumes draw column ``j mod K`` and takes the argmax of that
+    column over the still-unranked candidates (ties break on ascending
+    candidate id), so a batch consumer reading the top N gets N independent
+    draws instead of a single draw's total order. Returns
+    ``((candidate_index, draw_column), ...)`` in slot order.
+    """
+
+    if not folded_scores:
+        return ()
+    draw_count = len(folded_scores[0])
+    remaining = list(range(len(candidate_ids)))
+    selection: list[tuple[int, int]] = []
+    for slot in range(len(candidate_ids)):
+        column = slot % draw_count
+        best_index = remaining[0]
+        best_key = (-folded_scores[best_index][column], candidate_ids[best_index])
+        for index in remaining[1:]:
+            key = (-folded_scores[index][column], candidate_ids[index])
+            if key < best_key:
+                best_index = index
+                best_key = key
+        remaining.remove(best_index)
+        selection.append((best_index, column))
+    return tuple(selection)
 
 
 def _thompson_fallback_reason(
@@ -381,9 +452,14 @@ def _optimistic_scores(
     predicted_utilities: Sequence[float],
     uncertainties: Sequence[float],
     valid_probabilities: Sequence[float],
+    *,
+    failure_utility: float,
 ) -> tuple[float, ...]:
     return tuple(
-        float(valid_probability * (predicted + (_OPTIMISM_WEIGHT * uncertainty)))
+        float(
+            (valid_probability * (predicted + (_OPTIMISM_WEIGHT * uncertainty)))
+            + ((1.0 - valid_probability) * failure_utility)
+        )
         for predicted, uncertainty, valid_probability in zip(
             predicted_utilities,
             uncertainties,
@@ -391,6 +467,26 @@ def _optimistic_scores(
             strict=True,
         )
     )
+
+
+def _effective_failure_utility(
+    objective_posterior: ObjectivePosterior,
+    *,
+    failure_utility_delta: float,
+) -> float:
+    """Utility assigned to the failure branch of the expected-utility fold.
+
+    Uses the mean recorded utility of observed failures when one exists,
+    capped at the configured pessimistic default
+    (``baseline_utility + failure_utility_delta``): observed evidence can only
+    deepen the failure penalty, never lift it, so a failed gate that printed
+    an inflated utility cannot make failing look attractive.
+    """
+
+    default = objective_posterior.baseline_utility + failure_utility_delta
+    if objective_posterior.failure_utility is None:
+        return default
+    return min(objective_posterior.failure_utility, default)
 
 
 def rank_candidates(
@@ -445,22 +541,21 @@ def rank_candidates(
             predict_valid_probability(encoded, posterior=feasibility_posterior)
         )
 
-    sampled_payload = _thompson_scores(
+    failure_utility = _effective_failure_utility(
+        objective_posterior,
+        failure_utility_delta=active_config.acquisition.failure_utility_delta,
+    )
+    draws = _thompson_scores(
         encoded_candidates,
         objective_posterior=objective_posterior,
         valid_probabilities=valid_probabilities,
+        failure_utility=failure_utility,
     )
-    (
-        sampled_scores,
-        sampled_utilities,
-        sampled_score_mean,
-        sampled_score_std,
-        win_rates,
-    ) = sampled_payload
     optimistic_scores = _optimistic_scores(
         predicted_utilities,
         uncertainties,
         valid_probabilities,
+        failure_utility=failure_utility,
     )
     requested_thompson = (
         active_config.acquisition.kind == "constrained_thompson_sampling"
@@ -468,17 +563,23 @@ def rank_candidates(
     use_thompson = (
         requested_thompson
         and objective_posterior.observation_count > 0
-        and sampled_scores is not None
-        and sampled_utilities is not None
-        and sampled_score_mean is not None
-        and sampled_score_std is not None
-        and win_rates is not None
+        and draws is not None
     )
     acquisition_fallback_reason = (
         None
         if use_thompson or not requested_thompson
         else _thompson_fallback_reason(objective_posterior)
     )
+    # One independent posterior draw per ranking slot: slot j is decided by
+    # draw column j mod K over the not-yet-ranked candidates.
+    slot_selection: tuple[tuple[int, int], ...] = ()
+    column_by_index: dict[int, int] = {}
+    if use_thompson and draws is not None:
+        slot_selection = _thompson_slot_selection(
+            draws.folded_scores,
+            [encoded.candidate_id for encoded in encoded_candidates],
+        )
+        column_by_index = {index: column for index, column in slot_selection}
 
     ranked: list[RankedCandidate] = []
     for index, encoded in enumerate(encoded_candidates):
@@ -491,8 +592,8 @@ def rank_candidates(
         uncertainty = uncertainties[index]
         valid_probability = valid_probabilities[index]
         acquisition_score = (
-            sampled_scores[index]
-            if use_thompson and sampled_scores is not None
+            draws.folded_scores[index][column_by_index[index]]
+            if use_thompson and draws is not None
             else optimistic_scores[index]
         )
         rationale: list[str] = []
@@ -528,21 +629,23 @@ def rank_candidates(
                 acquisition_fallback_reason=acquisition_fallback_reason,
                 sampled_utility=(
                     None
-                    if sampled_utilities is None or not use_thompson
-                    else sampled_utilities[index]
+                    if draws is None or not use_thompson
+                    else draws.sampled_utilities[index][column_by_index[index]]
                 ),
                 sampled_score_mean=(
                     None
-                    if sampled_score_mean is None or not use_thompson
-                    else sampled_score_mean[index]
+                    if draws is None or not use_thompson
+                    else draws.sampled_score_mean[index]
                 ),
                 sampled_score_std=(
                     None
-                    if sampled_score_std is None or not use_thompson
-                    else sampled_score_std[index]
+                    if draws is None or not use_thompson
+                    else draws.sampled_score_std[index]
                 ),
                 posterior_win_rate=(
-                    None if win_rates is None or not use_thompson else win_rates[index]
+                    None
+                    if draws is None or not use_thompson
+                    else draws.posterior_win_rate[index]
                 ),
                 rationale=tuple(rationale),
                 influence_summary=_candidate_influence_summary(
@@ -583,6 +686,10 @@ def rank_candidates(
             )
         )
 
+    if use_thompson and slot_selection:
+        # Slot order IS the ranking under Thompson selection: each position
+        # was already decided by its own independent draw.
+        return tuple(ranked[index] for index, _column in slot_selection)
     return tuple(
         sorted(
             ranked,

@@ -132,6 +132,10 @@ class CandidatePoolConfig:
 class AcquisitionConfig:
     kind: str
     score_formula: str
+    # Fallback failure utility offset: when no failed observation has been
+    # recorded, the expected-utility fold prices a failure at
+    # ``baseline_utility + failure_utility_delta``.
+    failure_utility_delta: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,6 +353,10 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
         acquisition=AcquisitionConfig(
             kind=_require_str(acquisition_mapping, "kind"),
             score_formula=_require_str(acquisition_mapping, "score_formula"),
+            failure_utility_delta=_require_float(
+                acquisition_mapping,
+                "failure_utility_delta",
+            ),
         ),
         query_policy=QueryPolicyConfig(
             enabled=_require_bool(query_policy_mapping, "enabled"),

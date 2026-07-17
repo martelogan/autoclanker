@@ -370,6 +370,27 @@ def _observation_precision(
     return effective_count / variance
 
 
+def _failure_utility(observations: Sequence[ValidEvalResult]) -> float | None:
+    """Mean recorded utility across failed evaluations; None when all passed.
+
+    Failed rows never inform the objective posterior (their metrics are
+    candidate-controllable, see ``objective_eligible``), but the utilities the
+    harness recorded for them honestly price what a failure costs on this
+    surface. Acquisition folds this into expected utility as
+    ``p * u + (1 - p) * u_fail``, capping the value there so an inflated
+    failed-row utility can never make failure attractive.
+    """
+
+    failed = [
+        float(observation.utility)
+        for observation in observations
+        if observation.status != "valid"
+    ]
+    if not failed:
+        return None
+    return fmean(failed)
+
+
 def _heuristic_fit_objective_surrogate(
     observations: Sequence[ValidEvalResult],
     *,
@@ -484,6 +505,7 @@ def _heuristic_fit_objective_surrogate(
         aggregate_count=len(aggregates),
         effective_observation_count=float(sum(item.count for item in aggregates)),
         fallback_reason=fallback_reason,
+        failure_utility=_failure_utility(observations),
     )
 
 
@@ -733,6 +755,7 @@ def fit_objective_surrogate(
             sigma2_pool,
         ),
         preference_row_count=preference_row_count,
+        failure_utility=_failure_utility(observations),
     )
 
 

@@ -60,7 +60,8 @@ candidate_pool:
     min_hamming_distance: 1
 acquisition:
   kind: constrained_thompson_sampling
-  score_formula: p_valid_times_sampled_utility
+  score_formula: p_valid_times_sampled_utility_plus_failure_term
+  failure_utility_delta: -0.25
 query_policy:
   enabled: true
   max_queries_per_era: 5

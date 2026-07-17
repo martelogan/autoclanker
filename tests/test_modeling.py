@@ -36,6 +36,7 @@ from autoclanker.bayes_layer.types import (
     CandidatePattern,
     CompiledPriorBundle,
     CompiledPriorItem,
+    EncodedCandidate,
     FeasibilityPosterior,
     GeneStateRef,
     ObjectivePosterior,
@@ -970,20 +971,15 @@ def _sampled_draw_best_scores(
     *,
     objective_posterior: object,
     valid_probabilities: object,
-) -> tuple[
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-]:
-    del encoded_candidates, objective_posterior, valid_probabilities
-    return (
-        (0.25, 0.9),
-        (0.25, 0.9),
-        (0.95, 0.1),
-        (0.05, 0.05),
-        (0.05, 0.95),
+    failure_utility: object,
+) -> acquisition_module.ThompsonDraws:
+    del encoded_candidates, objective_posterior, valid_probabilities, failure_utility
+    return acquisition_module.ThompsonDraws(
+        folded_scores=((0.25, 0.4), (0.9, 0.2)),
+        sampled_utilities=((0.3, 0.5), (1.0, 0.25)),
+        sampled_score_mean=(0.95, 0.1),
+        sampled_score_std=(0.05, 0.05),
+        posterior_win_rate=(0.05, 0.95),
     )
 
 
@@ -1299,6 +1295,11 @@ def test_rank_candidates_uses_sampled_draw_order_for_thompson_selection(
     assert ranked[0].candidate_id == "cand_draw_best"
     assert ranked[0].acquisition_score == 0.9
     assert ranked[0].sampled_score_mean == 0.1
+    # sampled_utility is the winner's own selection column, unfolded.
+    assert ranked[0].sampled_utility == 1.0
+    # Slot 1 is decided by draw column 1 over the remaining candidates.
+    assert ranked[1].candidate_id == "cand_mean_best"
+    assert ranked[1].acquisition_score == 0.4
 
 
 def test_acquisition_falls_back_when_sampling_is_unavailable(
@@ -1369,6 +1370,249 @@ def test_acquisition_falls_back_when_sampling_is_unavailable(
     assert ranked[0].acquisition_backend == "optimistic_upper_confidence"
     assert ranked[0].acquisition_fallback_reason == "sampling_factorization_failed"
     assert ranked[0].sampled_utility is None
+
+
+def test_thompson_seed_rerolls_when_posterior_changes() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    compiled = _empty_bundle()
+    pool = generate_candidate_pool(registry, compiled_priors=compiled)
+    observations = tuple(
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id=candidate_id,
+            genotype=genotype,
+            seed=index + 1,
+        )
+        for index, (candidate_id, genotype) in enumerate(pool.candidates[:3])
+    )
+
+    def _ranking(count: int) -> tuple[tuple[str, float], ...]:
+        subset = observations[:count]
+        era_state = EraState(era_id="era_003", observation_count=count)
+        objective = fit_objective_surrogate(
+            subset,
+            registry=registry,
+            compiled_priors=compiled,
+            era_state=era_state,
+        )
+        feasibility = fit_feasibility_surrogate(
+            subset,
+            registry=registry,
+            compiled_priors=compiled,
+            era_state=era_state,
+        )
+        ranked = rank_candidates(
+            pool.candidates,
+            registry=registry,
+            objective_posterior=objective,
+            feasibility_posterior=feasibility,
+            compiled_priors=compiled,
+        )
+        assert ranked[0].acquisition_backend == "constrained_thompson_sampling"
+        return tuple((item.candidate_id, item.acquisition_score) for item in ranked)
+
+    two_observation_ranking = _ranking(2)
+    three_observation_ranking = _ranking(3)
+    # A new observation re-rolls the draws: the frozen-exploration-pick
+    # pathology is gone.
+    assert two_observation_ranking != three_observation_ranking
+    # Determinism contract: identical observations, byte-identical ranking.
+    assert two_observation_ranking == _ranking(2)
+
+    # Isolate the seed salt itself: an observation-count bump with an
+    # unchanged mean/covariance must already re-roll the draws.
+    era_state = EraState(era_id="era_003", observation_count=2)
+    objective = fit_objective_surrogate(
+        observations[:2],
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    feasibility = fit_feasibility_surrogate(
+        observations[:2],
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+
+    def _scores(posterior: ObjectivePosterior) -> tuple[float, ...]:
+        return tuple(
+            item.acquisition_score
+            for item in rank_candidates(
+                pool.candidates,
+                registry=registry,
+                objective_posterior=posterior,
+                feasibility_posterior=feasibility,
+                compiled_priors=compiled,
+            )
+        )
+
+    assert _scores(objective) != _scores(
+        replace(objective, observation_count=objective.observation_count + 1)
+    )
+
+
+def test_batch_slots_use_independent_draws(monkeypatch: MonkeyPatch) -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    genotype = registry.default_genotype()
+    candidate_pool = (
+        ("cand_a", genotype),
+        ("cand_b", genotype),
+        ("cand_c", genotype),
+    )
+    objective = ObjectivePosterior(
+        era_id="era_slots",
+        baseline_utility=0.0,
+        features=(),
+        observation_count=3,
+        backend="exact_joint_linear",
+        sampleable=True,
+        feature_order=("main:capture.window=window_default",),
+        posterior_mean_vector=(0.0,),
+        posterior_covariance=((1.0,),),
+    )
+    feasibility = FeasibilityPosterior(
+        era_id="era_slots",
+        baseline_valid_probability=1.0,
+        features=(),
+        failure_mode_biases={},
+        observation_count=3,
+    )
+
+    def _two_column_matrix(
+        encoded_candidates: object,
+        *,
+        objective_posterior: object,
+        valid_probabilities: object,
+        failure_utility: object,
+    ) -> acquisition_module.ThompsonDraws:
+        del (
+            encoded_candidates,
+            objective_posterior,
+            valid_probabilities,
+            failure_utility,
+        )
+        # Column 0 argmax = cand_a; column 1 argmax excluding cand_a = cand_c.
+        return acquisition_module.ThompsonDraws(
+            folded_scores=((0.9, 0.8), (0.5, 0.3), (0.7, 0.85)),
+            sampled_utilities=((0.9, 0.8), (0.5, 0.3), (0.7, 0.85)),
+            sampled_score_mean=(0.85, 0.4, 0.775),
+            sampled_score_std=(0.05, 0.1, 0.075),
+            posterior_win_rate=(0.5, 0.0, 0.5),
+        )
+
+    monkeypatch.setattr(acquisition_module, "_thompson_scores", _two_column_matrix)
+
+    ranked = rank_candidates(
+        candidate_pool,
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+    )
+
+    assert [item.candidate_id for item in ranked] == ["cand_a", "cand_c", "cand_b"]
+    # Each slot's score comes from its own draw column.
+    assert ranked[0].acquisition_score == 0.9
+    assert ranked[1].acquisition_score == 0.85
+    # Slot 2 wraps back to column 0 (2 mod 2 draws).
+    assert ranked[2].acquisition_score == 0.5
+
+
+def test_feasibility_folding_penalizes_costly_failures(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    registry = _two_gene_registry()
+    default_genotype = registry.default_genotype()
+    risky_genotype = (
+        GeneStateRef(gene_id="gene_a", state_id="a1"),
+        GeneStateRef(gene_id="gene_b", state_id="b0"),
+    )
+    candidate_pool = (
+        ("cand_safe", default_genotype),
+        ("cand_risky", risky_genotype),
+    )
+    # Neither candidate carries the modeled feature, so every posterior draw
+    # prices both at exactly the baseline utility: only the feasibility fold
+    # can separate them.
+    objective = ObjectivePosterior(
+        era_id="era_fold",
+        baseline_utility=0.5,
+        features=(),
+        observation_count=2,
+        backend="exact_joint_linear",
+        sampleable=True,
+        feature_order=("main:gene_b=b1",),
+        posterior_mean_vector=(0.0,),
+        posterior_covariance=((1.0e-6,),),
+        failure_utility=-1.0,
+    )
+    feasibility = FeasibilityPosterior(
+        era_id="era_fold",
+        baseline_valid_probability=1.0,
+        features=(),
+        failure_mode_biases={},
+        observation_count=2,
+    )
+    probabilities = {"cand_safe": 0.9, "cand_risky": 0.5}
+
+    def _probability_by_candidate(
+        candidate: EncodedCandidate,
+        *,
+        posterior: FeasibilityPosterior,
+    ) -> float:
+        del posterior
+        return probabilities[candidate.candidate_id]
+
+    monkeypatch.setattr(
+        acquisition_module,
+        "predict_valid_probability",
+        _probability_by_candidate,
+    )
+
+    ranked = rank_candidates(
+        candidate_pool,
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+    )
+
+    assert ranked[0].acquisition_backend == "constrained_thompson_sampling"
+    assert ranked[0].candidate_id == "cand_safe"
+    # Equal sampled utility (both candidates encode to the zero vector), so
+    # the score is exactly p * u + (1 - p) * u_fail with u = baseline.
+    assert abs(ranked[0].acquisition_score - ((0.9 * 0.5) + (0.1 * -1.0))) < 1.0e-12
+    assert abs(ranked[1].acquisition_score - ((0.5 * 0.5) + (0.5 * -1.0))) < 1.0e-12
+
+    # Without an observed failure utility the fold prices failure at the
+    # configured pessimistic default: baseline + failure_utility_delta.
+    config = load_bayes_layer_config()
+    default_fail = 0.5 + config.acquisition.failure_utility_delta
+    ranked_default = rank_candidates(
+        candidate_pool,
+        registry=registry,
+        objective_posterior=replace(objective, failure_utility=None),
+        feasibility_posterior=feasibility,
+    )
+    assert (
+        abs(ranked_default[0].acquisition_score - ((0.9 * 0.5) + (0.1 * default_fail)))
+        < 1.0e-12
+    )
+
+    # An inflated failed-row utility is capped at the pessimistic default: a
+    # crashed gate printing utility 10.0 can never make failure attractive.
+    ranked_inflated = rank_candidates(
+        candidate_pool,
+        registry=registry,
+        objective_posterior=replace(objective, failure_utility=10.0),
+        feasibility_posterior=feasibility,
+    )
+    assert ranked_inflated[0].candidate_id == "cand_safe"
+    assert (
+        abs(ranked_inflated[0].acquisition_score - ((0.9 * 0.5) + (0.1 * default_fail)))
+        < 1.0e-12
+    )
 
 
 def test_query_policy_prefers_candidate_scope_when_uncertainty_is_local_within_family() -> (
