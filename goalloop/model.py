@@ -105,6 +105,13 @@ class Charter:
     # docs/GOALLOOP.md), with only-when-set digest semantics preserving
     # existing locked digests.
     audit_countersign: bool = False
+    # Opt-in tracker lock (top-level tracker_locked: true): `goal` blocks
+    # when the tracker's bytes no longer match the baseline digest recorded
+    # on the most recent tracker_digest-carrying history event, so a tracker
+    # changed outside the CLI is named drift instead of a silent rewrite.
+    # False — the default, and every pre-lock charter — keeps hand edits
+    # legal, with only-when-set digest semantics preserving locked digests.
+    tracker_locked: bool = False
 
     @property
     def audit_enabled(self) -> bool:
@@ -286,6 +293,12 @@ def load_charter(paths: LoopPaths) -> Charter:
             )
         gate_timeout_sec = raw_timeout
     pins = _parse_charter_pins(payload.get("pins"))
+    raw_tracker_locked = payload.get("tracker_locked", False)
+    if not isinstance(raw_tracker_locked, bool):
+        raise ValueError(
+            f"{CHARTER_FILENAME} tracker_locked must be a boolean, "
+            f"got {raw_tracker_locked!r}."
+        )
     raw_audit = payload.get("audit")
     auditor: str | None = None
     max_rounds = 10
@@ -345,6 +358,7 @@ def load_charter(paths: LoopPaths) -> Charter:
         body=text[match.end() :],
         pins=pins,
         audit_countersign=countersign,
+        tracker_locked=raw_tracker_locked,
     )
 
 
@@ -715,6 +729,12 @@ def contract_digest(charter: Charter) -> str:
     # recorded drift + re-lock, never a silent change.
     if charter.pins:
         payload["pins"] = {path: sha for path, sha in charter.pins}
+    # Same only-when-set rule: the tracker-lock FLAG joins the digest only
+    # when enabled (toggling it is recorded drift + re-lock). The tracker
+    # CONTENT never enters the digest — the baseline lives in history — so
+    # legitimate CLI row flips and audit R-waves never drift the contract.
+    if charter.tracker_locked:
+        payload["tracker_locked"] = True
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -811,6 +831,26 @@ def locked_contract_digest(paths: LoopPaths) -> str | None:
     """
     events, _ = load_history_events(paths)
     return locked_digest_from_events(events)
+
+
+def tracker_file_digest(paths: LoopPaths) -> str:
+    """sha256 hex of the tracker file bytes — the tracker-lock baseline unit."""
+    return hashlib.sha256(paths.tracker.read_bytes()).hexdigest()
+
+
+def last_tracker_digest(events: Iterable[Mapping[str, Any]]) -> str | None:
+    """The most recent ``tracker_digest`` recorded among history events.
+
+    Every CLI tracker mutation (init scaffold, audit ingest, the row verbs)
+    and the explicit ``tracker_accept`` act record one, so under the opt-in
+    tracker lock only out-of-band edits diverge from this baseline. ``None``
+    on legacy loops whose history predates tracker digests.
+    """
+    digest: str | None = None
+    for event in events:
+        if "tracker_digest" in event:
+            digest = str(event["tracker_digest"])
+    return digest
 
 
 def round_satisfies_policy(charter: Charter, audit_round: AuditRound) -> bool:

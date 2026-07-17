@@ -432,6 +432,18 @@
     "status": "active"
   },
   {
+    "requirement_id": "M10-007",
+    "gate": "required",
+    "description": "goalloop provides tracker row mutation verbs (row add, row edit, row drop) with validated cells, reserved R-wave protection, and stamped provenance history events carrying timestamps, actor attribution, and post-mutation tracker digests.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M10-008",
+    "gate": "required",
+    "description": "goalloop supports an opt-in tracker lock: with tracker_locked in the charter, the goal check blocks with a named reason when the tracker changed outside the CLI, and goalloop lock --accept-tracker re-baselines the tracker digest as an explicit, history-recorded act.",
+    "status": "active"
+  },
+  {
     "requirement_id": "M11-001",
     "gate": "required",
     "description": "Every subprocess execution in shipped packages runs under a bounded timeout; expiry maps to eval status timeout or goalloop's documented exit-124 convention, never an unbounded hang.",

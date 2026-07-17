@@ -4,8 +4,8 @@ Every command is non-interactive and prints JSON to stdout (except `handoff`
 and `audit prompt`, whose text output IS the artifact). Exit codes: 0 success,
 1 assert not met or gate failure (gate exit codes propagate verbatim),
 2 validation error, 3 `goal` blocked by loop state before any gate ran
-(contract drift, a drifted pinned file, an empty tracker, pending rows, an
-unconverged audit). A
+(contract drift, a drifted pinned file, a locked tracker changed outside the
+CLI, an empty tracker, pending rows, an unconverged audit). A
 timed-out gate reports 124 (the coreutils timeout convention): a killed gate
 has no exit code of its own, the single exception to verbatim propagation.
 Because gates may themselves exit 2 or 3, the exit code is a best-effort
@@ -35,6 +35,8 @@ from goalloop.model import (
     FINDING_SEVERITIES,
     GATE_TIMEOUT_EXIT_CODE,
     HANDOFF_PROTOCOL,
+    REQUIREMENT_ID_RE,
+    VALID_STATUSES,
     WAVE_HEADER_RE,
     AuditRound,
     Charter,
@@ -53,6 +55,7 @@ from goalloop.model import (
     effective_gate_timeout_sec,
     findings_digest_matches,
     last_audit_round_section,
+    last_tracker_digest,
     load_audit_rounds,
     load_charter,
     load_history_events,
@@ -63,7 +66,9 @@ from goalloop.model import (
     parse_audit_rounds,
     pin_drift,
     rebuild_audit_log,
+    render_tracker_row,
     round_satisfies_policy,
+    tracker_file_digest,
     tracker_template,
     waves_summary,
     write_charter_pins,
@@ -150,6 +155,9 @@ def run_init(args: argparse.Namespace) -> int:
             "name": args.name,
             "gates": gates,
             "contract_digest": digest,
+            # The scaffolded tracker's digest: the first tracker-lock
+            # baseline, advanced by every later CLI tracker mutation.
+            "tracker_digest": tracker_file_digest(paths),
         },
     )
     _emit(
@@ -216,10 +224,27 @@ def _hashed_pins(paths: LoopPaths, pin_files: list[str]) -> dict[str, str]:
     return pins
 
 
+def _accept_tracker_event(paths: LoopPaths) -> str:
+    """Record the current tracker digest as the accepted tracker-lock baseline.
+
+    Appends the stamped ``tracker_accept`` history event — the explicit,
+    recorded act of accepting a hand edit. The tracker must parse first: a
+    baseline that ``load_requirements`` rejects could never be driven green.
+    Callers hold the loop lock.
+    """
+    load_requirements(paths)
+    digest = tracker_file_digest(paths)
+    append_history(
+        paths, {"event": "tracker_accept", "tracker_digest": digest}, lock=False
+    )
+    return digest
+
+
 def run_lock(args: argparse.Namespace) -> int:
     paths = _paths(args)
     pin_files = cast("list[str] | None", args.pin_files)
     clear_pins = bool(args.clear_pins)
+    accept_tracker = bool(args.accept_tracker)
     if pin_files is not None or clear_pins:
         pins = _hashed_pins(paths, pin_files) if pin_files is not None else None
         load_charter(paths)  # never rewrite a charter that does not parse
@@ -227,13 +252,37 @@ def run_lock(args: argparse.Namespace) -> int:
         # under the loop lock; the lock event carries the pins as provenance
         # (locked_contract_digest still reads only event/contract_digest).
         with loop_lock(paths):
+            if accept_tracker:
+                load_requirements(paths)  # fail before the charter rewrite
             write_charter_pins(paths, pins)
             digest = contract_digest(load_charter(paths))
             previous = locked_contract_digest(paths)
+            accepted = _accept_tracker_event(paths) if accept_tracker else None
             append_history(
                 paths,
                 {"event": "lock", "contract_digest": digest, "pins": pins or {}},
                 lock=False,
+            )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "contract_digest": digest,
+            "previous": previous,
+            "changed": previous != digest,
+            "pins": pins or {},
+        }
+        if accepted is not None:
+            payload["tracker_digest"] = accepted
+        _emit(payload)
+        return 0
+    if accept_tracker:
+        # tracker_accept lands before the lock event, one transaction under
+        # the loop lock, so the baseline and the re-lock are inseparable.
+        with loop_lock(paths):
+            digest = contract_digest(load_charter(paths))
+            previous = locked_contract_digest(paths)
+            accepted_digest = _accept_tracker_event(paths)
+            append_history(
+                paths, {"event": "lock", "contract_digest": digest}, lock=False
             )
         _emit(
             {
@@ -241,7 +290,7 @@ def run_lock(args: argparse.Namespace) -> int:
                 "contract_digest": digest,
                 "previous": previous,
                 "changed": previous != digest,
-                "pins": pins or {},
+                "tracker_digest": accepted_digest,
             }
         )
         return 0
@@ -259,6 +308,22 @@ def run_lock(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tracker_lock_state(charter: Charter, paths: LoopPaths) -> dict[str, Any]:
+    """Tracker-lock report for status payloads (reported, never blocking).
+
+    ``clean`` is ``None`` when the lock is off — or on with no recorded
+    baseline yet (a legacy history without tracker digests): unknown is
+    reported as unknown, never as clean.
+    """
+    if not charter.tracker_locked:
+        return {"enabled": False, "clean": None}
+    events, _ = load_history_events(paths)
+    baseline = last_tracker_digest(events)
+    if baseline is None:
+        return {"enabled": True, "clean": None}
+    return {"enabled": True, "clean": baseline == tracker_file_digest(paths)}
+
+
 def _status_payload(
     charter: Charter,
     rows: list[Requirement],
@@ -272,6 +337,7 @@ def _status_payload(
         "total": len(rows),
         "gates": list(charter.gates),
         "contract": _contract_state(charter, paths),
+        "tracker_lock": _tracker_lock_state(charter, paths),
         "audit": {
             "enabled": charter.audit_enabled,
             "rounds": len(rounds),
@@ -424,6 +490,42 @@ def run_goal(args: argparse.Namespace) -> int:
             }
         )
         return EXIT_GOAL_BLOCKED
+    if charter.tracker_locked:
+        # Opt-in tracker lock: the tracker's bytes must match the baseline
+        # digest of the last tracker_digest-carrying history event. CLI
+        # mutations (init, audit ingest, row verbs, an explicit accept)
+        # advance the baseline automatically, so only out-of-band edits — the
+        # emptied/rewritten-to-fake-done class — trip this block.
+        events, _ = load_history_events(paths)
+        baseline = last_tracker_digest(events)
+        actual = tracker_file_digest(paths)
+        if baseline != actual:
+            append_history(
+                paths,
+                {
+                    "event": "goal",
+                    "ok": False,
+                    "reason": "tracker hand-edited while locked",
+                    "contract_digest": digest,
+                },
+            )
+            next_step = (
+                "run goalloop lock --accept-tracker to record the current "
+                "tracker as the baseline."
+                if baseline is None
+                else "Use goalloop row verbs, or accept the hand edit "
+                "explicitly with goalloop lock --accept-tracker."
+            )
+            _emit(
+                {
+                    "ok": False,
+                    "reason": "tracker hand-edited while locked",
+                    "expected": baseline,
+                    "actual": actual,
+                    "next": next_step,
+                }
+            )
+            return EXIT_GOAL_BLOCKED
     rows = load_requirements(paths)
     if not rows:
         # Vacuous-pass floor: a tracker emptied of all rows must never read
@@ -533,6 +635,247 @@ def run_handoff(args: argparse.Namespace) -> int:
         f"Charter gates: {', '.join(charter.gates)}\n"
         f"Pending rows:\n{pending_text}\n\n"
         f"Charter body follows.\n{charter.body}"
+    )
+    return 0
+
+
+def _row_cell(label: str, value: str, *, allow_empty: bool = False) -> str:
+    """Validate one tracker cell value: single-line, pipe-free, stripped."""
+    text = value.strip()
+    if "|" in text or "\n" in text or "\r" in text:
+        raise ValueError(
+            f"Row {label} must not contain '|' or newlines (they would "
+            f"corrupt the tracker table): {value!r}"
+        )
+    if not text and not allow_empty:
+        raise ValueError(f"Row {label} must be a non-empty string.")
+    return text
+
+
+def _row_payload(row: Requirement) -> dict[str, str]:
+    return {
+        "id": row.requirement_id,
+        "requirement": row.requirement,
+        "verify": row.verify,
+        "status": row.status,
+        "notes": row.notes,
+    }
+
+
+def _tracker_row_cells(line: str) -> list[str] | None:
+    """The cells of a tracker table line, or None for non-table lines."""
+    if not line.lstrip().startswith("|"):
+        return None
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _row_line_index(lines: list[str], requirement_id: str) -> int | None:
+    """Index of the unique tracker line whose first cell is the ID."""
+    for index, line in enumerate(lines):
+        cells = _tracker_row_cells(line)
+        if cells and cells[0] == requirement_id:
+            return index
+    return None
+
+
+def _last_wave_row_index(lines: list[str], wave: str) -> int | None:
+    """Index of the wave's last requirement row line, or None for a new wave."""
+    last: int | None = None
+    for index, line in enumerate(lines):
+        cells = _tracker_row_cells(line)
+        if (
+            cells
+            and REQUIREMENT_ID_RE.match(cells[0])
+            and cells[0].rsplit("-", 1)[0] == wave
+        ):
+            last = index
+    return last
+
+
+def run_row_add(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    load_charter(paths)  # a row target must at least be a valid loop
+    requirement_id = str(args.id)
+    if not REQUIREMENT_ID_RE.match(requirement_id):
+        raise ValueError(
+            f"Invalid requirement ID {requirement_id!r}: IDs must match "
+            "<WAVE>-<NUMBER> like A-01 or B2-03 (uppercase wave token with "
+            "optional trailing digits, a dash, then digits)."
+        )
+    wave = requirement_id.rsplit("-", 1)[0]
+    if _R_WAVE_RE.match(wave):
+        raise ValueError(
+            f"Wave {wave} is reserved for audit ingestion; R<N> rows are "
+            "written only by goalloop audit ingest."
+        )
+    row = Requirement(
+        requirement_id=requirement_id,
+        requirement=_row_cell("requirement", str(args.requirement)),
+        verify=_row_cell("verify", str(args.verify)),
+        status=str(args.status),
+        notes=_row_cell("notes", str(args.notes), allow_empty=True),
+    )
+    if row.status == "dropped" and not row.notes:
+        raise ValueError(
+            f"{requirement_id} is dropped without a reason in Notes; "
+            "pass --notes with the reason."
+        )
+    with loop_lock(paths):
+        rows = load_requirements(paths)
+        if any(existing.requirement_id == requirement_id for existing in rows):
+            raise ValueError(
+                f"Requirement ID {requirement_id} already exists in the tracker."
+            )
+        # Surgical text edit, never a full-file rewrite: the tracker holds
+        # operator prose that load_requirements does not model, and every
+        # byte outside the inserted row must survive verbatim.
+        text = paths.tracker.read_text(encoding="utf-8")
+        rendered = render_tracker_row(row)
+        lines = text.split("\n")
+        anchor = _last_wave_row_index(lines, wave)
+        if anchor is not None:
+            lines.insert(anchor + 1, rendered)
+            new_text = "\n".join(lines)
+        else:
+            block = (
+                f"\n## Wave {wave} — added via goalloop row\n\n"
+                "| ID | Requirement | Verify | Status | Notes |\n"
+                "| --- | --- | --- | --- | --- |\n" + rendered + "\n"
+            )
+            new_text = text + ("" if text.endswith("\n") else "\n") + block
+        atomic_write_text(paths.tracker, new_text)
+        load_requirements(paths)  # prove the tracker still parses
+        digest = tracker_file_digest(paths)
+        append_history(
+            paths,
+            {
+                "event": "row_add",
+                "id": requirement_id,
+                "changes": {
+                    "requirement": row.requirement,
+                    "verify": row.verify,
+                    "status": row.status,
+                    "notes": row.notes,
+                },
+                "tracker_digest": digest,
+            },
+            lock=False,
+        )
+    _emit(
+        {
+            "ok": True,
+            "id": requirement_id,
+            "row": _row_payload(row),
+            "tracker_digest": digest,
+        }
+    )
+    return 0
+
+
+def _edit_row(
+    paths: LoopPaths,
+    requirement_id: str,
+    changes: dict[str, str],
+    event_name: str,
+) -> tuple[Requirement, str]:
+    """Apply validated field changes to one tracker row under the loop lock.
+
+    Locates the unique line whose first cell is the ID, replaces exactly that
+    line with the re-rendered row (all other bytes preserved), re-runs
+    ``load_requirements`` to prove the file still parses, and appends the
+    stamped history event with the post-mutation tracker digest.
+    """
+    with loop_lock(paths):
+        rows = load_requirements(paths)
+        current = next(
+            (row for row in rows if row.requirement_id == requirement_id), None
+        )
+        if current is None:
+            raise ValueError(
+                f"Unknown requirement ID {requirement_id!r}; row edit/drop "
+                "only mutate existing tracker rows (use row add for new ones)."
+            )
+        updated = Requirement(
+            requirement_id=requirement_id,
+            requirement=changes.get("requirement", current.requirement),
+            verify=changes.get("verify", current.verify),
+            status=changes.get("status", current.status),
+            notes=changes.get("notes", current.notes),
+        )
+        if updated.status == "dropped" and not updated.notes:
+            raise ValueError(
+                f"{requirement_id} is dropped without a reason in Notes; "
+                "pass --notes (or use row drop --reason) with the reason."
+            )
+        text = paths.tracker.read_text(encoding="utf-8")
+        lines = text.split("\n")
+        index = _row_line_index(lines, requirement_id)
+        if index is None:  # pragma: no cover - load_requirements found it above
+            raise ValueError(f"Tracker row {requirement_id} not found.")
+        lines[index] = render_tracker_row(updated)
+        atomic_write_text(paths.tracker, "\n".join(lines))
+        load_requirements(paths)  # prove the tracker still parses
+        digest = tracker_file_digest(paths)
+        append_history(
+            paths,
+            {
+                "event": event_name,
+                "id": requirement_id,
+                "changes": changes,
+                "tracker_digest": digest,
+            },
+            lock=False,
+        )
+    return updated, digest
+
+
+def run_row_edit(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    load_charter(paths)  # a row target must at least be a valid loop
+    requirement_id = str(args.id)
+    changes: dict[str, str] = {}
+    for field_name in ("requirement", "verify", "status", "notes"):
+        value = cast("str | None", getattr(args, field_name))
+        if value is None:
+            continue
+        if field_name == "status":
+            changes[field_name] = value  # argparse choices validated it
+        else:
+            changes[field_name] = _row_cell(
+                field_name, value, allow_empty=field_name == "notes"
+            )
+    if not changes:
+        raise ValueError(
+            "row edit requires at least one field flag "
+            "(--status, --requirement, --verify, --notes)."
+        )
+    updated, digest = _edit_row(paths, requirement_id, changes, "row_edit")
+    _emit(
+        {
+            "ok": True,
+            "id": requirement_id,
+            "row": _row_payload(updated),
+            "tracker_digest": digest,
+        }
+    )
+    return 0
+
+
+def run_row_drop(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    load_charter(paths)  # a row target must at least be a valid loop
+    requirement_id = str(args.id)
+    reason = _row_cell("drop reason", str(args.reason))
+    updated, digest = _edit_row(
+        paths, requirement_id, {"status": "dropped", "notes": reason}, "row_drop"
+    )
+    _emit(
+        {
+            "ok": True,
+            "id": requirement_id,
+            "row": _row_payload(updated),
+            "tracker_digest": digest,
+        }
     )
     return 0
 
@@ -803,6 +1146,10 @@ def run_audit_ingest(args: argparse.Namespace) -> int:
                     "round": round_number,
                     "confirmed": len(confirmed),
                     "refuted": len(refuted),
+                    # Post-ingest tracker digest: a legitimately appended
+                    # R-wave advances the tracker-lock baseline, so audit
+                    # ingestion never trips the opt-in tracker lock.
+                    "tracker_digest": tracker_file_digest(paths),
                 },
                 lock=False,
             )
@@ -1176,8 +1523,58 @@ def register_goalloop_commands(
         action="store_true",
         help="Remove the charter's pinned-file manifest before locking.",
     )
+    lock.add_argument(
+        "--accept-tracker",
+        action="store_true",
+        help="Record the current tracker digest as the accepted tracker-lock "
+        "baseline (a tracker_accept history event) before the lock event — "
+        "the explicit act that accepts a hand edit under "
+        "tracker_locked: true. Combinable with --pin-files/--clear-pins.",
+    )
     _add_root(lock)
     _set(lock, run_lock)
+
+    row = subparsers.add_parser(
+        "row",
+        help="Tracker row mutation verbs: validated, history-recorded row "
+        "changes so the tracker file is not the only mutation surface.",
+    )
+    row_sub = row.add_subparsers(dest="row_command", required=True)
+    row_add = row_sub.add_parser(
+        "add",
+        help="Insert a new requirement row (explicit full ID; R<N> waves are "
+        "reserved for audit ingestion).",
+    )
+    row_add.add_argument("id", help="Full requirement ID, e.g. A-02.")
+    row_add.add_argument("--requirement", required=True)
+    row_add.add_argument("--verify", required=True)
+    row_add.add_argument("--status", choices=sorted(VALID_STATUSES), default="todo")
+    row_add.add_argument("--notes", default="")
+    _add_root(row_add)
+    _set(row_add, run_row_add)
+    row_edit = row_sub.add_parser(
+        "edit",
+        help="Rewrite one existing row's fields (at least one field flag "
+        "required); all other tracker bytes are preserved.",
+    )
+    row_edit.add_argument("id", help="Requirement ID of the row to edit.")
+    row_edit.add_argument("--status", choices=sorted(VALID_STATUSES), default=None)
+    row_edit.add_argument("--requirement", default=None)
+    row_edit.add_argument("--verify", default=None)
+    row_edit.add_argument("--notes", default=None)
+    _add_root(row_edit)
+    _set(row_edit, run_row_edit)
+    row_drop = row_sub.add_parser(
+        "drop",
+        help="Drop a row with a recorded reason (sugar for row edit "
+        "--status dropped --notes REASON).",
+    )
+    row_drop.add_argument("id", help="Requirement ID of the row to drop.")
+    row_drop.add_argument(
+        "--reason", required=True, help="Non-empty drop reason for Notes."
+    )
+    _add_root(row_drop)
+    _set(row_drop, run_row_drop)
 
     goal = subparsers.add_parser(
         "goal",

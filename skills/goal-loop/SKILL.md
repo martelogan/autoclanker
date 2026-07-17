@@ -49,7 +49,12 @@ Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop �
    get the next-iteration prompt (protocol + pending rows + charter), pick one
    small cluster, implement, run each row's Verify plus the charter gates with
    REAL exit codes, and commit with the rows flipped to `done` in the same
-   commit. An interruption should never lose more than one cluster.
+   commit. Prefer the row verbs for tracker mutations — `goalloop row add`,
+   `goalloop row edit ID --status done`, `goalloop row drop ID --reason …` —
+   each validates the cells and records a stamped history event with the
+   post-mutation tracker digest; hand edits remain legal unless the charter
+   sets `tracker_locked: true`. An interruption should never lose more than
+   one cluster.
 4. **Drive the loop from your harness.** Claude Code: schedule a wakeup (or a
    stop-hook loop such as ralph-loop) whose prompt is the `goalloop handoff`
    output, with completion promise `goalloop goal` exit 0. Codex: run
@@ -121,6 +126,10 @@ contract choice). See docs/GOALLOOP.md and
   drift; if a change is genuinely warranted, make it and `goalloop lock` it
   as a visible, deliberate act. The same goes for pinned files: restore the
   bytes or re-lock with `--pin-files`, never delete the pin to get green.
+- Under `tracker_locked: true`, mutate rows only via `goalloop row`; accept
+  intentional hand edits with `goalloop lock --accept-tracker` — any other
+  tracker change blocks `goal` as `tracker hand-edited while locked`. Never
+  disable the lock to get green: toggling the key is recorded contract drift.
 - Flip tracker rows and land the code in the SAME commit.
 - `dropped` requires a reason in Notes; duplicate IDs are rejected.
 - Stop conditions from the charter override everything else.

@@ -600,6 +600,9 @@ def test_goal_loop_skill_documents_the_portable_workflow() -> None:
         "goalloop goal",
         "goalloop lock",
         "--pin-files",
+        "goalloop row",
+        "--accept-tracker",
+        "tracker_locked",
         "goalloop audit prompt",
         "goalloop audit ingest",
         "goalloop audit countersign",
@@ -2430,3 +2433,491 @@ def test_countersign_joins_the_contract_digest_only_when_set(
     )
     assert goalloop_main(["status", "--root", str(tmp_path)]) == 2
     assert "audit.countersign must be a boolean" in capsys.readouterr().err
+
+
+def _tracker_sha(root: Path) -> str:
+    return hashlib.sha256((root / TRACKER_FILENAME).read_bytes()).hexdigest()
+
+
+@covers("M10-007")
+def test_row_verbs_add_edit_and_drop_with_recorded_provenance(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOALLOOP_ACTOR", "ci")
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | todo | |"])
+    capsys.readouterr()
+
+    assert (
+        goalloop_main(
+            [
+                "row",
+                "add",
+                "A-02",
+                "--requirement",
+                "wire it",
+                "--verify",
+                "pytest -k wire",
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["ok"] is True
+    assert payload["row"] == {
+        "id": "A-02",
+        "requirement": "wire it",
+        "verify": "pytest -k wire",
+        "status": "todo",
+        "notes": "",
+    }
+    add_digest = _tracker_sha(tmp_path)
+    assert payload["tracker_digest"] == add_digest
+    rows = {
+        row.requirement_id: row for row in load_requirements(LoopPaths(root=tmp_path))
+    }
+    assert rows["A-02"].status == "todo"
+
+    # Edit rewrites exactly one line; every other byte survives verbatim.
+    before = (tmp_path / TRACKER_FILENAME).read_text(encoding="utf-8")
+    assert (
+        goalloop_main(
+            ["row", "edit", "A-02", "--status", "done", "--root", str(tmp_path)]
+        )
+        == 0
+    )
+    after = (tmp_path / TRACKER_FILENAME).read_text(encoding="utf-8")
+    before_lines = before.split("\n")
+    after_lines = after.split("\n")
+    assert len(before_lines) == len(after_lines)
+    changed = [
+        index
+        for index, (old, new) in enumerate(zip(before_lines, after_lines, strict=True))
+        if old != new
+    ]
+    assert len(changed) == 1
+    assert after_lines[changed[0]] == "| A-02 | wire it | pytest -k wire | done |  |"
+    edit_digest = _tracker_sha(tmp_path)
+
+    assert (
+        goalloop_main(
+            ["row", "drop", "A-01", "--reason", "superseded", "--root", str(tmp_path)]
+        )
+        == 0
+    )
+    rows = {
+        row.requirement_id: row for row in load_requirements(LoopPaths(root=tmp_path))
+    }
+    assert rows["A-01"].status == "dropped"
+    assert rows["A-01"].notes == "superseded"
+    drop_digest = _tracker_sha(tmp_path)
+
+    # Stamped provenance: each mutation appended one event carrying ts (UTC),
+    # actor, the field changes, and the post-mutation tracker digest.
+    events = _history_events(tmp_path)
+    tail = [event for event in events if event["event"].startswith("row_")]
+    assert [event["event"] for event in tail] == ["row_add", "row_edit", "row_drop"]
+    for event in tail:
+        stamp = datetime.fromisoformat(event["ts"])
+        assert stamp.utcoffset() == timedelta(0)
+        assert event["actor"] == "ci"
+    assert tail[0]["tracker_digest"] == add_digest
+    assert tail[1]["tracker_digest"] == edit_digest
+    assert tail[2]["tracker_digest"] == drop_digest
+    assert tail[1]["changes"] == {"status": "done"}
+    assert tail[2]["changes"] == {"notes": "superseded", "status": "dropped"}
+    # The init event carries the scaffolded tracker's digest (the first
+    # tracker-lock baseline).
+    assert re.fullmatch(r"[0-9a-f]{64}", events[0]["tracker_digest"])
+
+    # Without GOALLOOP_ACTOR the ambient fallback applies (USER or
+    # "unknown") — the stamp is always present, never the harness name.
+    monkeypatch.delenv("GOALLOOP_ACTOR")
+    capsys.readouterr()
+    assert (
+        goalloop_main(
+            ["row", "edit", "A-02", "--notes", "landed", "--root", str(tmp_path)]
+        )
+        == 0
+    )
+    events = _history_events(tmp_path)
+    assert events[-1]["actor"] != "ci"
+    assert events[-1]["actor"]
+
+
+@covers("M10-007")
+def test_row_verbs_reject_reserved_waves_duplicates_and_corruption(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | todo | |"])
+    tracker_before = (tmp_path / TRACKER_FILENAME).read_bytes()
+    history_before = (tmp_path / HISTORY_FILENAME).read_bytes()
+    capsys.readouterr()
+
+    def _add(row_id: str, *extra: str) -> int:
+        argv = [
+            "row",
+            "add",
+            row_id,
+            "--requirement",
+            "req",
+            "--verify",
+            "check",
+            "--root",
+            str(tmp_path),
+        ]
+        argv.extend(extra)
+        return goalloop_main(argv)
+
+    # R<N> waves are reserved for audit ingestion.
+    assert _add("R1-01") == 2
+    assert "reserved for audit ingestion" in capsys.readouterr().err
+
+    # Duplicate IDs are rejected before any write.
+    assert _add("A-01") == 2
+    assert "already exists" in capsys.readouterr().err
+
+    # A pipe in any cell would corrupt the table: rejected, tracker unchanged.
+    assert (
+        goalloop_main(
+            [
+                "row",
+                "add",
+                "A-03",
+                "--requirement",
+                "has | pipe",
+                "--verify",
+                "check",
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 2
+    )
+    assert "corrupt the tracker" in capsys.readouterr().err
+
+    # Malformed IDs and empty required cells are validation errors.
+    assert _add("a-03") == 2
+    assert "Invalid requirement ID" in capsys.readouterr().err
+    assert (
+        goalloop_main(
+            [
+                "row",
+                "add",
+                "A-03",
+                "--requirement",
+                "  ",
+                "--verify",
+                "check",
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 2
+    )
+    assert "non-empty" in capsys.readouterr().err
+    # Adding a row as dropped still demands a reason in Notes.
+    assert _add("A-03", "--status", "dropped") == 2
+    assert "dropped without a reason" in capsys.readouterr().err
+
+    # Unknown IDs, empty edits, and reason-less drops are rejected too.
+    assert (
+        goalloop_main(
+            ["row", "edit", "NOPE-99", "--status", "done", "--root", str(tmp_path)]
+        )
+        == 2
+    )
+    assert "Unknown requirement ID" in capsys.readouterr().err
+    assert goalloop_main(["row", "edit", "A-01", "--root", str(tmp_path)]) == 2
+    assert "at least one field flag" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as excinfo:
+        goalloop_main(["row", "drop", "A-01", "--root", str(tmp_path)])
+    assert excinfo.value.code == 2
+    capsys.readouterr()
+    assert (
+        goalloop_main(
+            ["row", "drop", "A-01", "--reason", "  ", "--root", str(tmp_path)]
+        )
+        == 2
+    )
+    assert "non-empty" in capsys.readouterr().err
+    assert (
+        goalloop_main(
+            ["row", "edit", "A-01", "--status", "dropped", "--root", str(tmp_path)]
+        )
+        == 2
+    )
+    assert "dropped without a reason" in capsys.readouterr().err
+
+    # No rejected verb wrote anything.
+    assert (tmp_path / TRACKER_FILENAME).read_bytes() == tracker_before
+    assert (tmp_path / HISTORY_FILENAME).read_bytes() == history_before
+
+
+@covers("M10-007")
+def test_row_add_creates_a_new_wave_section_in_ingest_style(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    original = (tmp_path / TRACKER_FILENAME).read_text(encoding="utf-8")
+    capsys.readouterr()
+    assert (
+        goalloop_main(
+            [
+                "row",
+                "add",
+                "B-01",
+                "--requirement",
+                "follow-up",
+                "--verify",
+                "pytest -k b",
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    text = (tmp_path / TRACKER_FILENAME).read_text(encoding="utf-8")
+    # Everything before the new section is byte-identical prose + rows.
+    assert text.startswith(original)
+    assert (
+        "\n## Wave B — added via goalloop row\n\n"
+        "| ID | Requirement | Verify | Status | Notes |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| B-01 | follow-up | pytest -k b | todo |  |\n"
+    ) in text
+
+    # A second row in the same wave lands directly after the wave's last row.
+    assert (
+        goalloop_main(
+            [
+                "row",
+                "add",
+                "B-02",
+                "--requirement",
+                "second",
+                "--verify",
+                "pytest -k b2",
+                "--status",
+                "doing",
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    text = (tmp_path / TRACKER_FILENAME).read_text(encoding="utf-8")
+    assert (
+        "| B-01 | follow-up | pytest -k b | todo |  |\n"
+        "| B-02 | second | pytest -k b2 | doing |  |\n"
+    ) in text
+    assert [
+        row.requirement_id for row in load_requirements(LoopPaths(root=tmp_path))
+    ] == ["A-01", "B-01", "B-02"]
+
+
+@covers("M10-008")
+def test_tracker_lock_blocks_hand_edits_until_accepted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | todo | |"])
+    charter_path = tmp_path / "goalloop.charter.md"
+    charter_path.write_text(
+        charter_path.read_text(encoding="utf-8").replace(
+            "name: demo\n", "name: demo\ntracker_locked: true\n"
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    # Enabling the lock drifted the contract; --accept-tracker re-locks and
+    # records the baseline in one act.
+    assert goalloop_main(["lock", "--accept-tracker", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    assert payload["changed"] is True
+    assert payload["tracker_digest"] == _tracker_sha(tmp_path)
+    events = _history_events(tmp_path)
+    assert [event["event"] for event in events[-2:]] == ["tracker_accept", "lock"]
+
+    # CLI mutations advance the baseline: a row flip through the verbs keeps
+    # goal green with no further ceremony.
+    assert (
+        goalloop_main(
+            ["row", "edit", "A-01", "--status", "done", "--root", str(tmp_path)]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["tracker_lock"] == {"enabled": True, "clean": True}
+
+    # An out-of-band edit (a single appended space) trips the lock.
+    expected = _tracker_sha(tmp_path)
+    with (tmp_path / TRACKER_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write(" ")
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["reason"] == "tracker hand-edited while locked"
+    assert payload["expected"] == expected
+    assert payload["actual"] == _tracker_sha(tmp_path)
+    assert "--accept-tracker" in payload["next"]
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["tracker_lock"] == {"enabled": True, "clean": False}
+    events = _history_events(tmp_path)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["reason"] == "tracker hand-edited while locked"
+
+    # Accepting the hand edit explicitly restores green.
+    assert goalloop_main(["lock", "--accept-tracker", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["changed"] is False
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+
+    # --accept-tracker combines with --pin-files in one lock transaction.
+    pinned = tmp_path / "pinned.txt"
+    pinned.write_text("payload\n", encoding="utf-8")
+    assert (
+        goalloop_main(
+            [
+                "lock",
+                "--pin-files",
+                "pinned.txt",
+                "--accept-tracker",
+                "--root",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    payload = _last_json(capsys)
+    assert payload["pins"] == {"pinned.txt": hashlib.sha256(b"payload\n").hexdigest()}
+    assert payload["tracker_digest"] == _tracker_sha(tmp_path)
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+
+    # Legacy loop: lock enabled with no recorded baseline blocks with the
+    # bootstrap instruction (unknown is never treated as clean).
+    legacy = tmp_path / "legacy"
+    _init_loop(legacy)
+    _write_tracker(legacy, ["| A-01 | first | check | done | |"])
+    (legacy / HISTORY_FILENAME).unlink()
+    legacy_charter = legacy / "goalloop.charter.md"
+    legacy_charter.write_text(
+        legacy_charter.read_text(encoding="utf-8").replace(
+            "name: demo\n", "name: demo\ntracker_locked: true\n"
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert goalloop_main(["status", "--root", str(legacy)]) == 0
+    assert _last_json(capsys)["tracker_lock"] == {"enabled": True, "clean": None}
+    assert goalloop_main(["goal", "--root", str(legacy)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "tracker hand-edited while locked"
+    assert payload["expected"] is None
+    assert "record the current tracker as the baseline" in payload["next"]
+    assert goalloop_main(["lock", "--accept-tracker", "--root", str(legacy)]) == 0
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(legacy)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+
+
+@covers("M10-008")
+def test_tracker_lock_catches_the_emptied_tracker_attack(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    charter_path = tmp_path / "goalloop.charter.md"
+    charter_path.write_text(
+        charter_path.read_text(encoding="utf-8").replace(
+            "name: demo\n", "name: demo\ntracker_locked: true\n"
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert goalloop_main(["lock", "--accept-tracker", "--root", str(tmp_path)]) == 0
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+
+    # The CL-11b attack: overwrite the tracker with a rowless file. The lock
+    # names it as a hand edit — not the vacuous-pass hole, and not exit 0.
+    (tmp_path / TRACKER_FILENAME).write_text(
+        "# demo — requirements tracker\n\nAll rows were removed by hand.\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    assert _last_json(capsys)["reason"] == "tracker hand-edited while locked"
+
+    # Even after an explicit accept, the empty-tracker floor still blocks:
+    # the two defenses compose instead of shadowing each other.
+    assert goalloop_main(["lock", "--accept-tracker", "--root", str(tmp_path)]) == 0
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    assert _last_json(capsys)["reason"] == "tracker has no requirements"
+
+
+@covers("M10-004")
+def test_tracker_locked_joins_the_digest_only_when_set(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    capsys.readouterr()
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    # Digest vector: without a tracker_locked key, the digest is bit-identical
+    # to what goalloop computed before the tracker lock existed (the same
+    # frozen vector that guards pins and countersign), and the lock is off.
+    assert payload["contract"]["digest"] == PRE_PINS_AUDITED_DIGEST
+    assert payload["contract"]["drifted"] is False
+    assert payload["tracker_lock"] == {"enabled": False, "clean": None}
+
+    # Hand-enabling the lock on a locked charter is ordinary recorded drift.
+    charter_path = tmp_path / "goalloop.charter.md"
+    original = charter_path.read_text(encoding="utf-8")
+    charter_path.write_text(
+        original.replace("name: demo\n", "name: demo\ntracker_locked: true\n"),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    assert contract["digest"] != PRE_PINS_AUDITED_DIGEST
+    assert contract["drifted"] is True
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    assert _last_json(capsys)["reason"] == "contract drifted"
+    assert goalloop_main(["lock", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["changed"] is True
+
+    # Removing the key restores the pre-feature digest bit-for-bit (drifted
+    # again until re-locked — disabling the tracker lock is goalpost-moving).
+    charter_path.write_text(original, encoding="utf-8")
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    assert contract["digest"] == PRE_PINS_AUDITED_DIGEST
+    assert contract["drifted"] is True
+
+    # tracker_locked: false is digest-equivalent to absent (only-when-set).
+    charter_path.write_text(
+        original.replace("name: demo\n", "name: demo\ntracker_locked: false\n"),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["contract"]["digest"] == PRE_PINS_AUDITED_DIGEST
+
+    # A non-boolean value fails closed, like every other charter key.
+    charter_path.write_text(
+        original.replace("name: demo\n", "name: demo\ntracker_locked: maybe\n"),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 2
+    assert "tracker_locked must be a boolean" in capsys.readouterr().err
