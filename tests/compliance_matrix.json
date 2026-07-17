@@ -72,6 +72,12 @@
     "status": "active"
   },
   {
+    "requirement_id": "M2-006",
+    "gate": "required",
+    "description": "The commit gate evaluates the posterior-best candidate against the incumbent policy under the joint posterior and recommends commit on a solved fixture surface within 30 evaluations.",
+    "status": "active"
+  },
+  {
     "requirement_id": "M3-001",
     "gate": "required",
     "description": "Session artifacts live under a configurable filesystem root.",

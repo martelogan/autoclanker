@@ -854,6 +854,81 @@ def predict_utility(
     return mean, math.sqrt(max(variance, 0.0))
 
 
+def _unmodeled_contrast_variance(
+    left: EncodedCandidate,
+    right: EncodedCandidate,
+    known_features: set[str],
+) -> float:
+    """A-priori variance of ``u(left) - u(right)`` from unmodeled mains.
+
+    Only concrete gene-state mains present in exactly one of the two genotypes
+    contribute: a main shared by both sides is the SAME coefficient on both,
+    so it cancels exactly in the difference and carries no contrast variance
+    (summing per-candidate unmodeled variances would double-count shared
+    ignorance that the contrast never sees). Each differing unmodeled main is
+    an a-priori-independent coefficient with the default prior variance.
+    """
+
+    left_refs = {f"main:{ref.gene_id}={ref.state_id}" for ref in left.genotype}
+    right_refs = {f"main:{ref.gene_id}={ref.state_id}" for ref in right.genotype}
+    differing = left_refs.symmetric_difference(right_refs)
+    unmodeled_count = sum(1 for name in differing if name not in known_features)
+    return _DEFAULT_PRIOR_VARIANCE * float(unmodeled_count)
+
+
+def predict_utility_contrast(
+    left: EncodedCandidate,
+    right: EncodedCandidate,
+    *,
+    posterior: ObjectivePosterior,
+) -> tuple[float, float, str]:
+    """Predict ``u(left) - u(right)`` with its honest posterior std.
+
+    Returns ``(gain, contrast_std, backend)``. On the exact backend the
+    contrast is evaluated under the JOINT posterior: ``gain = d^T mu`` and
+    ``variance = d^T Sigma d`` with ``d = x_left - x_right`` (the baseline
+    cancels exactly), plus the unmodeled-main contrast variance. When only
+    marginal predictions exist (heuristic backend), the fallback treats the
+    two predictions as independent — conservative, since it ignores their
+    positive correlation — and the returned backend string records that the
+    joint contrast was unavailable, never silently.
+    """
+
+    if (
+        posterior.backend == "exact_joint_linear"
+        and posterior.sampleable
+        and posterior.feature_order
+        and posterior.posterior_covariance
+    ):
+        feature_index = {
+            feature_name: index
+            for index, feature_name in enumerate(posterior.feature_order)
+        }
+        difference = _build_feature_vector(
+            left,
+            feature_index=feature_index,
+        ) - _build_feature_vector(right, feature_index=feature_index)
+        mean_vector = numpy.asarray(posterior.posterior_mean_vector, dtype=float)
+        covariance = numpy.asarray(posterior.posterior_covariance, dtype=float)
+        gain = float(difference @ mean_vector)
+        variance = float(difference @ covariance @ difference)
+        variance += _unmodeled_contrast_variance(
+            left,
+            right,
+            set(posterior.feature_order),
+        )
+        return gain, math.sqrt(max(variance, 0.0)), "joint_contrast"
+
+    left_mean, left_std = predict_utility(left, posterior=posterior)
+    right_mean, right_std = predict_utility(right, posterior=posterior)
+    variance = (left_std**2) + (right_std**2)
+    return (
+        left_mean - right_mean,
+        math.sqrt(max(variance, 0.0)),
+        "independent_marginals",
+    )
+
+
 def score_encoded_candidate(
     candidate: EncodedCandidate,
     *,

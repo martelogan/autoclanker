@@ -889,6 +889,21 @@ class FilesystemSessionStore:
             reason=str(raw["reason"]),
             thresholds=thresholds,
             influence_summary=(),
+            # Additive contrast fields: pre-existing artifacts predate them,
+            # so absent keys load as the dataclass defaults.
+            incumbent_candidate_id=cast(str | None, raw.get("incumbent_candidate_id")),
+            incumbent_utility=_require_number(
+                raw.get("incumbent_utility", 0.0), label="incumbent_utility"
+            ),
+            contrast_std=_require_number(
+                raw.get("contrast_std", 0.0), label="contrast_std"
+            ),
+            epsilon_effective=_require_number(
+                raw.get("epsilon_effective", 0.0), label="epsilon_effective"
+            ),
+            gain_probability_backend=str(
+                raw.get("gain_probability_backend", "joint_contrast")
+            ),
         )
 
     def write_proposal_ledger(self, session_id: str, ledger: ProposalLedger) -> Path:

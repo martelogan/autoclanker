@@ -150,7 +150,15 @@ class QueryPolicyConfig:
 class CommitPolicyConfig:
     posterior_gain_probability_threshold: float
     min_valid_probability: float
-    epsilon_commit_floor: float
+    # Effective epsilon = max(epsilon_commit_floor_min,
+    # epsilon_commit_spread_fraction * observed valid utility spread): the
+    # minimum-gain threshold recalibrates to the surface instead of demanding
+    # a fixed absolute gain.
+    epsilon_commit_floor_min: float
+    epsilon_commit_spread_fraction: float
+    # Numerical guard on the contrast std divisor inside the Phi gain
+    # probability; never a modeling floor.
+    min_contrast_std: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,7 +387,13 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
             min_valid_probability=_require_float(
                 commit_mapping, "min_valid_probability"
             ),
-            epsilon_commit_floor=_require_float(commit_mapping, "epsilon_commit_floor"),
+            epsilon_commit_floor_min=_require_float(
+                commit_mapping, "epsilon_commit_floor_min"
+            ),
+            epsilon_commit_spread_fraction=_require_float(
+                commit_mapping, "epsilon_commit_spread_fraction"
+            ),
+            min_contrast_std=_require_float(commit_mapping, "min_contrast_std"),
         ),
         session_store=SessionStoreConfig(
             default_root=_require_str(session_store_mapping, "default_root"),

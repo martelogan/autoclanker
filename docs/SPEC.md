@@ -53,7 +53,7 @@ At minimum, expose commands or functionally equivalent entry points for:
 - ingesting new eval results,
 - fitting / refreshing the posterior state,
 - suggesting next actions or next candidates,
-- recommending commit / no-commit decisions,
+- recommending commit / no-commit decisions against the incumbent policy,
 - reading session status.
 
 Suggested shape:
@@ -445,6 +445,40 @@ utility = delta_perf - lambda_sparsity * complexity - lambda_vram * soft_vram_ov
   valid-rate, status counts, runtime, and VRAM statistics keep covering every
   row so failures continue to train feasibility;
 - reserve replication for baseline, incumbent, near-commit, and high-value uncertain candidates.
+
+### 4.5 Commit policy
+
+The commit gate must be able to fire from accumulating evidence alone.
+
+- Judged candidate: the argmax of posterior-mean predicted utility among
+  ranked candidates meeting the feasibility threshold (never the Thompson
+  exploration pick); when none qualify, the global posterior-best is judged
+  and the gate fails on the feasibility conjunct with a reason that says so.
+- Incumbent: the CURRENT policy — the registry default genotype, i.e. the
+  deployed configuration the adapter surfaced — never the best-observed
+  utility, so observing the winner arms the gate instead of erasing its own
+  gain.
+- Gain probability: `Phi(d^T mu / max(sqrt(d^T Sigma d + v_unmodeled),
+  min_contrast_std))` under the joint posterior, where `d` is the encoded
+  feature difference between the judged candidate and the incumbent (the
+  baseline cancels exactly) and `v_unmodeled` covers concrete gene-state
+  mains present in exactly one of the two genotypes and absent from the
+  fitted feature set (shared unmodeled mains cancel in the contrast). When
+  only marginal predictions exist (heuristic backend), the contrast
+  conservatively sums the two marginal variances and the decision records
+  `gain_probability_backend: independent_marginals` — recorded, never silent.
+- Effective epsilon: `max(epsilon_commit_floor_min,
+  epsilon_commit_spread_fraction * spread)` with spread = max minus min
+  aggregate utility mean over aggregates carrying at least one valid row —
+  the minimum gain recalibrates to the surface's observed utility scale
+  instead of demanding a fixed absolute gain.
+- Gate: recommend commit iff predicted gain >= effective epsilon AND gain
+  probability >= the posterior gain probability threshold AND the judged
+  candidate's valid probability >= the feasibility threshold. When the
+  posterior-best IS the incumbent policy the decision declines with gain 0,
+  gain probability 0.5, and an equals-incumbent reason.
+- Acceptance bar: on a solved fixture surface, evidence alone (no beliefs)
+  must reach `recommended: true` within 30 evaluations.
 
 ## 5. User-lane rules
 

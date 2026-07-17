@@ -788,6 +788,20 @@ class CommitDecision:
     reason: str
     thresholds: dict[str, float]
     influence_summary: tuple[InfluenceSummary, ...] = ()
+    # The policy the judged candidate is contrasted against: the registry
+    # default genotype (the deployed configuration), recorded as
+    # "registry_default". None only for the no-candidates decision.
+    incumbent_candidate_id: str | None = None
+    # Posterior-mean utility predicted for the incumbent policy.
+    incumbent_utility: float = 0.0
+    # Std of the joint-posterior contrast u(best) - u(incumbent).
+    contrast_std: float = 0.0
+    # max(epsilon_commit_floor_min, epsilon_commit_spread_fraction * observed
+    # valid utility spread) — the effective minimum gain for this decision.
+    epsilon_effective: float = 0.0
+    # "joint_contrast" (exact backend, d^T Sigma d) or
+    # "independent_marginals" (heuristic fallback, sums marginal variances).
+    gain_probability_backend: str = "joint_contrast"
 
 
 @dataclass(frozen=True, slots=True)

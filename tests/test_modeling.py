@@ -199,6 +199,7 @@ def test_modeling_stack_scores_candidates_and_recommends_commit() -> None:
         ranked_candidates=ranked,
         observations=observations,
         registry=registry,
+        objective_posterior=objective,
     )
     graph = build_posterior_graph(objective, compiled)
 
@@ -1613,6 +1614,297 @@ def test_feasibility_folding_penalizes_costly_failures(
         abs(ranked_inflated[0].acquisition_score - ((0.9 * 0.5) + (0.1 * default_fail)))
         < 1.0e-12
     )
+
+
+@covers("M2-006")
+def test_commit_gate_fires_on_solved_fixture_within_30_evals() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    compiled = _empty_bundle(era_id="era_001")
+    pool = generate_candidate_pool(registry, compiled_priors=compiled, limit=24)
+    observations = [
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id=candidate_id,
+            genotype=genotype,
+            seed=index + 1,
+        )
+        for index, (candidate_id, genotype) in enumerate(pool.candidates)
+    ]
+    best_observed = max(observations, key=lambda observation: observation.utility)
+    for replicate_seed in (25, 26, 27):
+        observations.append(
+            adapter.evaluate_candidate(
+                era_id="era_001",
+                candidate_id=best_observed.candidate_id,
+                genotype=best_observed.realized_genotype,
+                seed=replicate_seed,
+            )
+        )
+    assert len(observations) <= 30
+
+    era_state = EraState(era_id="era_001", observation_count=len(observations))
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    feasibility = fit_feasibility_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    ranked = rank_candidates(
+        pool.candidates,
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+        compiled_priors=compiled,
+    )
+    decision = recommend_commit(
+        session_id="s",
+        era_id="era_001",
+        ranked_candidates=ranked,
+        observations=tuple(observations),
+        registry=registry,
+        objective_posterior=objective,
+    )
+
+    # The first in-repo assertion of recommended=True: evidence alone (no
+    # beliefs) arms and fires the gate on a solved surface within 30 evals.
+    assert decision.recommended is True
+    judged = next(
+        candidate
+        for candidate in ranked
+        if candidate.candidate_id == decision.candidate_id
+    )
+    judged_members = _genotype_members(judged.genotype)
+    assert ("parser.matcher", "matcher_compiled") in judged_members
+    assert ("parser.plan", "plan_context_pair") in judged_members
+    assert decision.gain_probability >= 0.9
+    assert decision.predicted_gain >= decision.epsilon_effective
+    assert decision.incumbent_candidate_id == "registry_default"
+    assert decision.gain_probability_backend == "joint_contrast"
+
+
+def test_commit_gate_judges_posterior_best_not_thompson_pick(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    compiled = _empty_bundle()
+    pair_genotype = _candidate_with_overrides(
+        adapter,
+        optim_lr="matcher_compiled",
+        model_depth="plan_context_pair",
+    )
+    single_flip_genotype = _candidate_with_overrides(
+        adapter,
+        optim_lr="matcher_compiled",
+    )
+    observations = (
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="single_flip",
+            genotype=single_flip_genotype,
+            seed=1,
+        ),
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="pair_a",
+            genotype=pair_genotype,
+            seed=2,
+        ),
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="pair_b",
+            genotype=pair_genotype,
+            seed=3,
+        ),
+    )
+    era_state = EraState(era_id="era_003", observation_count=len(observations))
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    feasibility = fit_feasibility_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    assert objective.backend == "exact_joint_linear"
+
+    def _single_flip_draw_wins(
+        encoded_candidates: object,
+        *,
+        objective_posterior: object,
+        valid_probabilities: object,
+        failure_utility: object,
+    ) -> acquisition_module.ThompsonDraws:
+        del (
+            encoded_candidates,
+            objective_posterior,
+            valid_probabilities,
+            failure_utility,
+        )
+        return acquisition_module.ThompsonDraws(
+            folded_scores=((0.1,), (0.9,)),
+            sampled_utilities=((0.1,), (0.9,)),
+            sampled_score_mean=(0.1, 0.9),
+            sampled_score_std=(0.05, 0.05),
+            posterior_win_rate=(0.0, 1.0),
+        )
+
+    monkeypatch.setattr(acquisition_module, "_thompson_scores", _single_flip_draw_wins)
+    ranked = rank_candidates(
+        (
+            ("cand_pair", pair_genotype),
+            ("cand_single_flip", single_flip_genotype),
+        ),
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+        compiled_priors=compiled,
+    )
+    # The Thompson exploration pick and the posterior-best diverge here.
+    assert ranked[0].candidate_id == "cand_single_flip"
+
+    decision = recommend_commit(
+        session_id="s",
+        era_id="era_003",
+        ranked_candidates=ranked,
+        observations=observations,
+        registry=registry,
+        objective_posterior=objective,
+    )
+
+    # The gate judges the posterior-mean argmax, never ranked[0].
+    assert decision.candidate_id == "cand_pair"
+    assert decision.candidate_id != ranked[0].candidate_id
+
+
+def test_commit_gate_declines_when_posterior_best_is_incumbent() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    compiled = _empty_bundle()
+    observations = tuple(
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id=f"baseline_{seed}",
+            genotype=registry.default_genotype(),
+            seed=seed,
+        )
+        for seed in (1, 2, 3)
+    )
+    era_state = EraState(era_id="era_003", observation_count=len(observations))
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    feasibility = fit_feasibility_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    ranked = rank_candidates(
+        (("cand_default", registry.default_genotype()),),
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+        compiled_priors=compiled,
+    )
+
+    decision = recommend_commit(
+        session_id="s",
+        era_id="era_003",
+        ranked_candidates=ranked,
+        observations=observations,
+        registry=registry,
+        objective_posterior=objective,
+    )
+
+    assert decision.recommended is False
+    assert decision.predicted_gain == 0.0
+    assert decision.gain_probability == 0.5
+    assert "equals the incumbent policy" in decision.reason
+    assert decision.incumbent_candidate_id == "registry_default"
+
+
+def test_commit_gate_contrast_falls_back_to_independent_marginals() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+
+    # Empty ranked candidates: the decision declines with the new thresholds.
+    empty_decision = recommend_commit(
+        session_id="s",
+        era_id="era_003",
+        ranked_candidates=(),
+        observations=(),
+        registry=registry,
+        objective_posterior=ObjectivePosterior(
+            era_id="era_003",
+            baseline_utility=0.0,
+            features=(),
+            observation_count=0,
+        ),
+    )
+    assert empty_decision.recommended is False
+    assert empty_decision.candidate_id is None
+    assert "epsilon_commit_floor_min" in empty_decision.thresholds
+
+    heuristic_posterior = ObjectivePosterior(
+        era_id="era_003",
+        baseline_utility=0.2,
+        features=(
+            PosteriorFeature(
+                feature_name="main:parser.matcher=matcher_compiled",
+                target_kind="main_effect",
+                posterior_mean=0.4,
+                posterior_variance=0.01,
+                support=3,
+                prior_mean=0.0,
+                prior_variance=2.25,
+            ),
+        ),
+        observation_count=3,
+        backend="heuristic_independent_normal",
+        sampleable=False,
+    )
+    ranked = (
+        RankedCandidate(
+            candidate_id="cand_compiled",
+            genotype=_candidate_with_overrides(adapter, optim_lr="matcher_compiled"),
+            predicted_utility=0.6,
+            uncertainty=0.1,
+            valid_probability=0.95,
+            acquisition_score=0.6,
+        ),
+    )
+
+    decision = recommend_commit(
+        session_id="s",
+        era_id="era_003",
+        ranked_candidates=ranked,
+        observations=(),
+        registry=registry,
+        objective_posterior=heuristic_posterior,
+    )
+
+    # Without a joint covariance the contrast conservatively sums the two
+    # marginal variances and records the fallback, never silently.
+    assert decision.gain_probability_backend == "independent_marginals"
+    assert decision.contrast_std > 0.0
+    assert decision.candidate_id == "cand_compiled"
+    # No observations: the spread is zero, so the epsilon floor applies.
+    assert decision.epsilon_effective == 0.02
 
 
 def test_query_policy_prefers_candidate_scope_when_uncertainty_is_local_within_family() -> (

@@ -74,7 +74,9 @@ query_policy:
 commit:
   posterior_gain_probability_threshold: 0.9
   min_valid_probability: 0.8
-  epsilon_commit_floor: 0.25
+  epsilon_commit_floor_min: 0.02
+  epsilon_commit_spread_fraction: 0.1
+  min_contrast_std: 1.0e-6
 replication:
   enabled: true
   fraction: 0.1

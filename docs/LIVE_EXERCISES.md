@@ -264,7 +264,10 @@ What it shows:
 - cold-start priors that move suggestion order before any evals exist,
 - decayed expert priors that still influence unseen pair structure after observations,
 - feasibility priors and graph directives on risky branches,
-- a commit recommendation that flips to `true` only in the Bayes-guided session.
+- a commit gate that judges the posterior-best candidate against the incumbent
+  policy: the Bayes-guided session surfaces a materially larger predicted gain
+  than control, and both sessions honestly decline to commit until the winning
+  candidate itself has been observed.
 
 Suggested run:
 

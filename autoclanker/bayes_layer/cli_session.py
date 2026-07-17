@@ -1207,6 +1207,8 @@ def handle_recommend_commit(args: argparse.Namespace) -> dict[str, JsonValue]:
         ranked_candidates=ranked,
         observations=observations,
         registry=registry,
+        objective_posterior=objective,
+        config=active_config,
     )
     store.write_commit_decision(args.session_id, decision)
     frontier_summary = store.load_frontier_status(args.session_id)
