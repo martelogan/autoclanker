@@ -191,7 +191,7 @@ def test_goal_blocks_while_requirements_are_pending(
 ) -> None:
     _init_loop(tmp_path)
     capsys.readouterr()
-    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     payload = _last_json(capsys)
     assert payload["reason"] == "requirements pending"
     assert payload["pending"] == ["A-01"]
@@ -204,6 +204,8 @@ def test_goal_passes_only_when_rows_finish_and_gates_succeed(
     _init_loop(tmp_path, gates=("exit 3",))
     _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
     capsys.readouterr()
+    # A gate exiting 3 propagates verbatim — deliberately the same number as
+    # EXIT_GOAL_BLOCKED, demonstrating why the JSON reason is authoritative.
     assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     assert _last_json(capsys)["reason"] == "gate failed"
 
@@ -213,7 +215,7 @@ def test_goal_passes_only_when_rows_finish_and_gates_succeed(
         encoding="utf-8",
     )
     # Changing the gates changes the contract: goal refuses until re-locked.
-    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     assert _last_json(capsys)["reason"] == "contract drifted"
     assert goalloop_main(["lock", "--root", str(tmp_path)]) == 0
     assert _last_json(capsys)["changed"] is True
@@ -326,7 +328,7 @@ def test_audit_ingest_appends_confirmed_waves_and_refutation_log(
     assert rounds[0].refuted_titles == ["alleged race"]
 
     # Goal stays blocked: the confirmed finding is now a pending requirement.
-    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     assert _last_json(capsys)["pending"] == ["R1-01"]
 
 
@@ -339,7 +341,7 @@ def test_audit_converges_on_an_empty_round_and_unblocks_goal(
     capsys.readouterr()
 
     # Audit enabled but no rounds yet: goal must block on convergence.
-    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     assert _last_json(capsys)["reason"] == "audit not converged"
 
     findings = tmp_path / "findings.json"
@@ -554,7 +556,7 @@ def test_umbrella_alias_dispatches_goalloop_with_the_real_exit_code(
 
     with pytest.raises(SystemExit) as excinfo:
         autoclanker_main(["goalloop", "goal", "--root", str(tmp_path)])
-    assert excinfo.value.code == 1
+    assert excinfo.value.code == 3
 
 
 @covers("M10-003")
@@ -810,7 +812,7 @@ def test_audit_no_major_policy_converges_on_minor_only_rounds(
     payload = _last_json(capsys)
     assert payload["confirmed"] == 1
     assert payload["converged"] is True
-    assert goalloop_main(["goal", "--root", str(root)]) == 1
+    assert goalloop_main(["goal", "--root", str(root)]) == 3
     assert _last_json(capsys)["reason"] == "requirements pending"
 
     # The severity travels to the audit log and the tracker Notes.
@@ -1222,7 +1224,7 @@ def test_gate_timeout_sec_joins_contract_digest_only_when_set(
 
     # Adopting a timeout on a locked charter is a recorded contract change:
     # goal refuses until an explicit re-lock.
-    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     assert _last_json(capsys)["reason"] == "contract drifted"
     assert goalloop_main(["lock", "--root", str(tmp_path)]) == 0
     assert _last_json(capsys)["changed"] is True
@@ -1685,7 +1687,7 @@ def test_goal_early_exits_are_recorded_in_history(
     _init_loop(tmp_path)
     capsys.readouterr()
     # Pending requirements: recorded, not just printed.
-    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     assert _last_json(capsys)["reason"] == "requirements pending"
     events = _history_events(tmp_path)
     assert events[-1]["event"] == "goal"
@@ -1699,7 +1701,7 @@ def test_goal_early_exits_are_recorded_in_history(
         charter_path.read_text(encoding="utf-8").replace("- 'true'", "- 'echo drift'"),
         encoding="utf-8",
     )
-    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
     assert _last_json(capsys)["reason"] == "contract drifted"
     events = _history_events(tmp_path)
     assert events[-1]["event"] == "goal"
@@ -1710,8 +1712,151 @@ def test_goal_early_exits_are_recorded_in_history(
     _init_loop(audit_root, auditor="codex exec")
     _write_tracker(audit_root, ["| A-01 | first | check | done | |"])
     capsys.readouterr()
-    assert goalloop_main(["goal", "--root", str(audit_root)]) == 1
+    assert goalloop_main(["goal", "--root", str(audit_root)]) == 3
     events = _history_events(audit_root)
     assert events[-1]["event"] == "goal"
     assert events[-1]["reason"] == "audit not converged"
     assert events[-1]["rounds"] == 0
+
+
+@covers("M10-001")
+def test_goal_blocks_on_an_empty_tracker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Vacuous-pass floor: a tracker emptied of all rows must never read as
+    # "goal met" (zero rows -> zero pending -> exit 0 would let a deleted
+    # tracker pass any loop).
+    _init_loop(tmp_path)
+    (tmp_path / TRACKER_FILENAME).write_text(
+        "# demo — requirements tracker\n\nAll rows were removed by hand.\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["reason"] == "tracker has no requirements"
+    assert "at least one tracker row" in payload["next"]
+    events = _history_events(tmp_path)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["reason"] == "tracker has no requirements"
+
+    # status still works, truthfully reporting 0/0.
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    status = _last_json(capsys)
+    assert status["done"] == 0
+    assert status["total"] == 0
+
+
+@covers("M10-001")
+def test_goal_exit_codes_separate_blocks_from_gate_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Gate failures propagate the gate's exit code verbatim (here 1);
+    # structural blocks use EXIT_GOAL_BLOCKED=3. The JSON reason field is
+    # the authoritative discriminator in either case.
+    _init_loop(tmp_path, gates=("exit 1",))
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert _last_json(capsys)["reason"] == "gate failed"
+
+    _write_tracker(tmp_path, ["| A-01 | first | check | todo | |"])
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    assert _last_json(capsys)["reason"] == "requirements pending"
+
+
+@covers("M10-004")
+def test_corrupt_history_lines_quarantine_instead_of_bricking(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+
+    # A fully-valid history reports an empty quarantine.
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["contract"]["history_quarantined"] == []
+
+    # One garbage line and one valid-JSON-non-dict line (int 5): both are
+    # quarantined by 1-indexed line number instead of bricking every command
+    # that reads contract state.
+    with (tmp_path / HISTORY_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write("not json {\n5\n")
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    assert contract["history_quarantined"] == [2, 3]
+    assert contract["locked"] is True  # the init event survived
+    assert contract["drifted"] is False
+
+    # The loop stays drivable: lock works, and goal passes with the
+    # quarantine count recorded in the verdict payload.
+    assert goalloop_main(["lock", "--root", str(tmp_path)]) == 0
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    assert payload["reason"] == "goal met"
+    assert payload["history_quarantined"] == 2
+
+
+@covers("M10-002")
+def test_audit_log_rejects_noncontiguous_or_duplicate_rounds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps([{"title": "bug", "verdict": "confirmed", "evidence": "repro"}]),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    audit_path = tmp_path / AUDIT_FILENAME
+    legitimate_log = audit_path.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    # The forgery: an empty out-of-sequence section. Convergence reads only
+    # the last round, so before this check "## Round 99" converged ANY
+    # policy; now every reader hard-errors instead.
+    with audit_path.open("a", encoding="utf-8") as handle:
+        handle.write("\n## Round 99\n")
+    assert goalloop_main(["audit", "status", "--root", str(tmp_path)]) == 2
+    assert "must be contiguous" in capsys.readouterr().err
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 2
+    assert "must be contiguous" in capsys.readouterr().err
+    empty = tmp_path / "empty.json"
+    empty.write_text("[]", encoding="utf-8")
+    assert goalloop_main(["audit", "ingest", str(empty), "--root", str(tmp_path)]) == 2
+    assert "must be contiguous" in capsys.readouterr().err
+
+    # A hand-pasted duplicate "## Round 1" is rejected too (duplicate check).
+    audit_path.write_text(legitimate_log + "\n## Round 1\n", encoding="utf-8")
+    assert goalloop_main(["audit", "status", "--root", str(tmp_path)]) == 2
+    assert "duplicate round sections" in capsys.readouterr().err
+
+    # A normal two-round log still parses and converges.
+    clean_root = tmp_path / "clean"
+    _init_loop(clean_root, auditor="codex exec")
+    _write_tracker(clean_root, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(clean_root)])
+        == 0
+    )
+    capsys.readouterr()
+    _write_tracker(
+        clean_root,
+        [
+            "| A-01 | first | check | done | |",
+            "| R1-01 | bug | repro | done | audit round 1 |",
+        ],
+    )
+    assert (
+        goalloop_main(["audit", "ingest", str(empty), "--root", str(clean_root)]) == 0
+    )
+    assert _last_json(capsys)["converged"] is True
+    assert goalloop_main(["goal", "--root", str(clean_root)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"

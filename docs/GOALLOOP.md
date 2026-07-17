@@ -17,17 +17,24 @@ are commodity; the contract below is the durable part.
 | --- | --- |
 | `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional top-level `gate_timeout_sec` — a positive integer per-gate wall-clock budget in seconds — and optional `audit: {auditor, max_rounds, convergence, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy. |
 | `goalloop.tracker.md` | Single source of execution state: wave-grouped requirement rows `| ID | Requirement | Verify | Status | Notes |`. IDs must match `<WAVE>-<NUMBER>` (uppercase wave token with optional trailing digits, dash, digits — e.g. `A-01`, `B2-03`, `R1-02`); malformed IDs are a hard error, never silently skipped, and `R<N>` waves are reserved for audit ingestion. Status vocabulary: `todo`, `doing`, `done`, `blocked`, `dropped` (dropped requires a reason in Notes). Duplicate IDs are rejected. |
-| `goalloop.audit.md` | Append-only adversarial audit log: `## Round N` sections with `- CONFIRMED [R<N>-XX] …` and `- REFUTED <title>: <proof>` lines. Headers written by `audit ingest` carry provenance — `## Round N — findings sha256:<12 hex> — <ts> by <actor>` — where the truncated findings digest is the idempotency key; legacy plain `## Round N` headers still parse. Duplicate round numbers are a hard error (they would double-count convergence); `goalloop repair --apply` merges them. |
-| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. |
+| `goalloop.audit.md` | Append-only adversarial audit log: `## Round N` sections with `- CONFIRMED [R<N>-XX] …` and `- REFUTED <title>: <proof>` lines. Headers written by `audit ingest` carry provenance — `## Round N — findings sha256:<12 hex> — <ts> by <actor>` — where the truncated findings digest is the idempotency key; legacy plain `## Round N` headers still parse. Duplicate round numbers are a hard error (they would double-count convergence); `goalloop repair --apply` merges them. Round sections must be contiguous from 1 (`1, 2, 3, …` in file order); violations are validation errors — convergence reads only the last round, so a hand-appended out-of-sequence section (e.g. an empty `## Round 99`) would otherwise silently converge any policy. Every log the CLI ever wrote is contiguous by construction, so no legitimate legacy log can fail this check. Residual, stated honestly: a *contiguous* forged round (a hand-written `## Round N+1`) is not detectable by parsing alone. |
+| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `tracker has no requirements` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. Malformed lines (unparseable JSON, or valid JSON that is not an object) are quarantined and reported in every status/gate/goal payload (`contract.history_quarantined`, 1-indexed line numbers), never fatal — the tracker, not history, is the execution source of truth, and the surviving init/lock events still enforce contract drift. |
 | `goalloop.lock` | Advisory lock file (`flock`, bounded 10s wait) serializing concurrent loop writers — e.g. two audit ingests racing. Created on demand; add it to `.gitignore`; safe to delete when no goalloop process is running. |
 
 ## Commands
 
 All commands are non-interactive, take `--root` (default `.`), print JSON to
 stdout (except `handoff` and `audit prompt`, whose text output is the
-artifact), and use exit codes: 0 success, 1 not-met/gate-failure
-(gate exit codes propagate verbatim), 2 validation error. Also available as
-`autoclanker goalloop …`.
+artifact), and use exit codes: 0 success; 1 `assert` not met; 2 validation
+error; 3 `goal` blocked by loop state before any gate ran (contract drifted,
+tracker has no requirements, requirements pending, audit not converged); gate
+exit codes propagate verbatim through both `gate` and `goal`. Because a gate
+may itself exit 2 or 3, the exit code is a best-effort classification and the
+JSON payload is authoritative: validation errors emit `{"ok": false, "error":
+…}` on stderr; structural blocks emit `{"ok": false, "reason": …}` on stdout
+with a reason other than `gate failed`; gate failures emit reason
+`gate failed` with a `results` array. Exit 0 = done remains the only contract
+harness drivers rely on. Also available as `autoclanker goalloop …`.
 
 - `goalloop init --name N [--gate CMD]... [--gate-timeout-sec S] [--auditor CMD]
   [--max-audit-rounds K] [--audit-convergence zero|no_major]`
@@ -62,11 +69,15 @@ artifact), and use exit codes: 0 success, 1 not-met/gate-failure
   contract blocks `goal` until re-locked — moving the goalposts mid-loop is
   always an explicit, history-recorded act.
 - `goalloop goal` — the completion check. Exit 0 only when: the charter
-  contract has not drifted from its lock, AND every tracker row is `done` or
-  `dropped`-with-reason, AND (if an auditor is configured) the audit has
-  converged, AND every gate passes. Every exit path — early blocks included —
-  is recorded as a `goal` history event with its `reason`, appended before
-  the verdict is printed.
+  contract has not drifted from its lock, AND the tracker has at least one
+  row with every row `done` or `dropped`-with-reason, AND (if an auditor is
+  configured) the audit has converged, AND every gate passes. Structural
+  blocks (drift, empty tracker, pending rows, unconverged audit) exit 3;
+  a failing gate propagates its own exit code verbatim, with the JSON
+  `reason` field as the authoritative discriminator. An empty tracker is a
+  block, never a vacuous pass — zero rows must not read as "goal met".
+  Every exit path — early blocks included — is recorded as a `goal` history
+  event with its `reason`, appended before the verdict is printed.
 - `goalloop handoff [--json]` — the next-iteration prompt: the loop protocol
   (small clusters, real exit codes, tracker-flip-in-same-commit, stop
   conditions), current progress, pending rows, and the charter body. Feed this

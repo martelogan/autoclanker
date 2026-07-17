@@ -2,9 +2,16 @@
 
 Every command is non-interactive and prints JSON to stdout (except `handoff`
 and `audit prompt`, whose text output IS the artifact). Exit codes: 0 success,
-1 goal/assert not met or gate failure (propagated), 2 validation error. A
+1 assert not met or gate failure (gate exit codes propagate verbatim),
+2 validation error, 3 `goal` blocked by loop state before any gate ran
+(contract drift, an empty tracker, pending rows, an unconverged audit). A
 timed-out gate reports 124 (the coreutils timeout convention): a killed gate
 has no exit code of its own, the single exception to verbatim propagation.
+Because gates may themselves exit 2 or 3, the exit code is a best-effort
+classification — the JSON payload is authoritative: validation errors emit
+{"ok": false, "error": ...} on stderr; structural blocks emit {"ok": false,
+"reason": ...} on stdout with a reason other than "gate failed"; gate
+failures emit reason "gate failed" with a `results` array.
 """
 
 from __future__ import annotations
@@ -42,8 +49,10 @@ from goalloop.model import (
     findings_digest_matches,
     load_audit_rounds,
     load_charter,
+    load_history_events,
     load_requirements,
     locked_contract_digest,
+    locked_digest_from_events,
     loop_lock,
     parse_audit_rounds,
     rebuild_audit_log,
@@ -59,6 +68,12 @@ _R_WAVE_RE: Final = re.compile(r"^R(\d+)$")
 _SEVERITY_TITLE_RE: Final = re.compile(r"^\((critical|major|minor)\)")
 
 EXIT_VALIDATION_ERROR = 2
+# `goal` blocked by loop state BEFORE any gate ran (contract drift, empty
+# tracker, pending rows, unconverged audit): mirrors the repo-wide
+# "3 = session/state" convention. Gate failures keep propagating the gate's
+# own exit code verbatim, so a gate exiting 3 collides with this — the JSON
+# `reason` field is the authoritative discriminator, never the exit code.
+EXIT_GOAL_BLOCKED = 3
 
 
 def _paths(args: argparse.Namespace) -> LoopPaths:
@@ -141,12 +156,17 @@ def run_init(args: argparse.Namespace) -> int:
 
 def _contract_state(charter: Charter, paths: LoopPaths) -> dict[str, Any]:
     digest = contract_digest(charter)
-    locked = locked_contract_digest(paths)
+    events, quarantined = load_history_events(paths)
+    locked = locked_digest_from_events(events)
     return {
         "digest": digest,
         "locked_digest": locked,
         "locked": locked is not None,
         "drifted": locked is not None and locked != digest,
+        # Corrupt history lines: recorded in every status/gate/goal payload,
+        # never fatal — the tracker, not history, is the execution source of
+        # truth, so a damaged history must not brick the loop.
+        "history_quarantined": [entry["line"] for entry in quarantined],
     }
 
 
@@ -303,8 +323,31 @@ def run_goal(args: argparse.Namespace) -> int:
                 "last lock. Re-lock intentionally with goalloop lock.",
             }
         )
-        return 1
+        return EXIT_GOAL_BLOCKED
     rows = load_requirements(paths)
+    if not rows:
+        # Vacuous-pass floor: a tracker emptied of all rows must never read
+        # as "goal met" (zero rows -> zero pending -> exit 0). The tracker
+        # cannot join the contract digest (audit ingest legitimately appends
+        # R-waves post-lock), so this is a structural block, not drift.
+        append_history(
+            paths,
+            {
+                "event": "goal",
+                "ok": False,
+                "reason": "tracker has no requirements",
+                "contract_digest": digest,
+            },
+        )
+        _emit(
+            {
+                "ok": False,
+                "reason": "tracker has no requirements",
+                "next": "A goal loop needs at least one tracker row; restore "
+                "the tracker or re-enumerate requirements.",
+            }
+        )
+        return EXIT_GOAL_BLOCKED
     pending = [row.requirement_id for row in rows if not row.finished]
     rounds = load_audit_rounds(paths)
     converged = audit_converged(charter, rounds)
@@ -320,7 +363,7 @@ def run_goal(args: argparse.Namespace) -> int:
             },
         )
         _emit({"ok": False, "reason": "requirements pending", "pending": pending})
-        return 1
+        return EXIT_GOAL_BLOCKED
     if charter.audit_enabled and not converged:
         append_history(
             paths,
@@ -339,7 +382,7 @@ def run_goal(args: argparse.Namespace) -> int:
                 "audit_rounds": len(rounds),
             }
         )
-        return 1
+        return EXIT_GOAL_BLOCKED
     exit_code, results = _run_gates(charter, paths)
     reason = "goal met" if exit_code == 0 else "gate failed"
     append_history(
@@ -353,7 +396,17 @@ def run_goal(args: argparse.Namespace) -> int:
             "contract_digest": digest,
         },
     )
-    _emit({"ok": exit_code == 0, "reason": reason, "results": results})
+    payload: dict[str, Any] = {
+        "ok": exit_code == 0,
+        "reason": reason,
+        "results": results,
+    }
+    quarantined = cast("list[int]", contract["history_quarantined"])
+    if quarantined:
+        # Recorded, never silent: the verdict stands (history is not the
+        # execution source of truth), but the damage is visible in it.
+        payload["history_quarantined"] = len(quarantined)
+    _emit(payload)
     return exit_code
 
 

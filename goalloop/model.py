@@ -433,6 +433,22 @@ def load_audit_rounds(paths: LoopPaths) -> list[AuditRound]:
             "would silently double-count convergence; run "
             "goalloop repair --apply to merge them."
         )
+    # Round numbers must be exactly 1, 2, 3, ... in file order. The CLI
+    # writer derives each round number as len(rounds)+1, so every log it
+    # ever wrote is contiguous-from-1; only hand-mangled or race-corrupted
+    # logs fail here. Convergence reads only the LAST round, so a forged
+    # out-of-sequence header (e.g. an empty "## Round 99") would otherwise
+    # silently converge any policy.
+    previous = 0
+    for item in rounds:
+        if item.number != previous + 1:
+            raise ValueError(
+                f"{AUDIT_FILENAME} rounds must be contiguous starting at "
+                f"Round 1; found Round {item.number} after Round {previous}. "
+                "The audit log is append-only and written only by goalloop "
+                "audit ingest — repair the file by hand and re-run."
+            )
+        previous = item.number
     return rounds
 
 
@@ -607,18 +623,61 @@ def decoded_stream(raw: object) -> str:
     return ""
 
 
-def locked_contract_digest(paths: LoopPaths) -> str | None:
-    """The most recently locked contract digest (init or explicit lock event)."""
+def load_history_events(
+    paths: LoopPaths,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse the history JSONL, quarantining corrupt lines instead of raising.
+
+    Returns ``(events, quarantined)`` where each quarantined entry is
+    ``{"line": <1-indexed line number>, "error": <str>}``. A line is
+    quarantined when ``json.loads`` fails or when the parsed value is not a
+    mapping; blank lines are skipped silently (they carry no event). One
+    corrupt byte must never brick every command that reads contract state —
+    the loop stays drivable while the damage is recorded, never silent.
+    """
+    events: list[dict[str, Any]] = []
+    quarantined: list[dict[str, Any]] = []
     if not paths.history.exists():
-        return None
-    locked: str | None = None
-    for line in paths.history.read_text(encoding="utf-8").splitlines():
+        return events, quarantined
+    lines = paths.history.read_text(encoding="utf-8").splitlines()
+    for line_number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
-        event = cast(dict[str, Any], json.loads(line))
+        try:
+            parsed: object = json.loads(line)
+        except json.JSONDecodeError as exc:
+            quarantined.append({"line": line_number, "error": str(exc)})
+            continue
+        if not isinstance(parsed, dict):
+            quarantined.append(
+                {
+                    "line": line_number,
+                    "error": "history event must be a JSON object, got "
+                    f"{type(parsed).__name__}",
+                }
+            )
+            continue
+        events.append(cast(dict[str, Any], parsed))
+    return events, quarantined
+
+
+def locked_digest_from_events(events: Iterable[Mapping[str, Any]]) -> str | None:
+    """The most recently locked contract digest among parsed history events."""
+    locked: str | None = None
+    for event in events:
         if event.get("event") in {"init", "lock"} and "contract_digest" in event:
             locked = str(event["contract_digest"])
     return locked
+
+
+def locked_contract_digest(paths: LoopPaths) -> str | None:
+    """The most recently locked contract digest (init or explicit lock event).
+
+    Corrupt history lines are quarantined by :func:`load_history_events`, so
+    the surviving init/lock events still enforce drift.
+    """
+    events, _ = load_history_events(paths)
+    return locked_digest_from_events(events)
 
 
 def audit_converged(charter: Charter, rounds: list[AuditRound]) -> bool:
