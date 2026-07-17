@@ -344,7 +344,12 @@ def _goalloop_loop_config(root: Path) -> ValidAdapterConfig:
     )
 
 
-def _scaffold_goalloop_loop(root: Path, *, gates: list[str] | None = None) -> None:
+def _scaffold_goalloop_loop(
+    root: Path,
+    *,
+    gates: list[str] | None = None,
+    gate_timeout_sec: int | None = None,
+) -> None:
     argv = ["init", "--name", "adapter-demo", "--root", str(root)]
     for gate in gates or [
         "echo CHUNK=$GOALLOOP_GENE_TUNING_CHUNK",
@@ -352,6 +357,8 @@ def _scaffold_goalloop_loop(root: Path, *, gates: list[str] | None = None) -> No
         'test "$GOALLOOP_GENE_TUNING_CHUNK" = "chunk_large"',
     ]:
         argv.extend(["--gate", gate])
+    if gate_timeout_sec is not None:
+        argv.extend(["--gate-timeout-sec", str(gate_timeout_sec)])
     assert goalloop_main(argv) == 0
 
 
@@ -434,6 +441,40 @@ def test_goalloop_adapter_maps_gate_failures_and_refuses_contract_drift(
             candidate_id="cand_drift",
             genotype=registry.default_genotype(),
         )
+
+
+@covers("M4-008")
+def test_goalloop_adapter_maps_gate_timeout_to_timeout_status(
+    tmp_path: Path,
+) -> None:
+    _scaffold_goalloop_loop(
+        tmp_path,
+        gates=[
+            'printf \'GOALLOOP_METRICS={"delta_perf": 0.9, "custom_count": 3}\n\'',
+            "sleep 5",
+        ],
+        gate_timeout_sec=1,
+    )
+    adapter = load_adapter(_goalloop_loop_config(tmp_path))
+    result = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_timeout",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+    assert result.status == "timeout"
+    assert result.failure_metadata is not None
+    assert result.failure_metadata["reason"] == "gate_timeout"
+    assert result.failure_metadata["gate"] == "sleep 5"
+    assert result.failure_metadata["timeout_sec"] == 1.0
+    assert "output_tail" in result.failure_metadata
+    # Partial stdout from the timed-out run is untrusted: the metrics line
+    # the first gate printed is deliberately not parsed.
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+    assert "custom_count" not in result.raw_metrics
+    assert result.raw_metrics["gates_passed"] == 1
+    assert result.raw_metrics["gates_total"] == 2
+    assert result.runtime_sec > 0.5
 
 
 @covers("M4-008")

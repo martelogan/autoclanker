@@ -19,12 +19,19 @@ Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop �
 
 1. **Charter the goal.** Run `goalloop init --name <loop> --gate '<command>'`
    (repeat `--gate` for each required check; add `--auditor '<command>'` to
-   enable adversarial audit). Then edit `goalloop.charter.md` to a real goal
+   enable adversarial audit, and `--gate-timeout-sec <seconds>` to bound each
+   gate's wall-clock — a hung gate is killed and reported as exit 124 with
+   `timed_out: true` instead of blocking the loop forever). Then edit
+   `goalloop.charter.md` to a real goal
    definition: concrete Outcome, the Evidence that proves it, explicit Scope
    bounds, and Stop conditions that escalate instead of iterating. If you
-   changed the gates or audit policy while editing, run `goalloop lock` — the
+   changed the gates, gate timeout, or audit policy while editing, run
+   `goalloop lock` — the
    contract digest is locked at init, and a drifted contract blocks
-   `goalloop goal` until re-locked.
+   `goalloop goal` until re-locked. The `gate_timeout_sec` charter key joins
+   the digest only when set, so loops locked before it existed never drift
+   from an upgrade alone; without it, the `GOALLOOP_GATE_TIMEOUT_SEC`
+   environment variable (default 3600) applies digest-neutrally.
 2. **Enumerate requirements.** Replace the skeleton in `goalloop.tracker.md`
    with wave-grouped rows (`A-01`, `A-02`, … `B-01`): one checkable
    requirement per row, each with a deterministic Verify command. IDs must

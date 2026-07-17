@@ -47,6 +47,14 @@ FINDING_SEVERITIES: Final = frozenset({"critical", "major", "minor"})
 DEFAULT_FINDING_SEVERITY: Final = "major"
 BLOCKING_SEVERITIES: Final = frozenset({"critical", "major"})
 _AUDIT_KEYS: Final = frozenset({"auditor", "max_rounds", "convergence", "notes"})
+# Per-gate wall-clock budget. The charter-carried gate_timeout_sec wins when
+# set (part of the locked contract); otherwise the environment applies,
+# digest-neutral. Exit 124 mirrors the coreutils timeout convention — a killed
+# gate has no exit code of its own, so this is the single documented exception
+# to verbatim gate exit-code propagation.
+GATE_TIMEOUT_ENV: Final = "GOALLOOP_GATE_TIMEOUT_SEC"
+DEFAULT_GATE_TIMEOUT_SEC: Final = 3600.0
+GATE_TIMEOUT_EXIT_CODE: Final = 124
 REQUIREMENT_ID_RE: Final = re.compile(r"^[A-Z]+\d*-\d+$")
 _TRACKER_HEADER_CELLS: Final = ("ID", "Requirement", "Verify", "Status", "Notes")
 _WAVE_RE: Final = re.compile(r"^##\s+Wave\s+(\S+)")
@@ -62,6 +70,7 @@ def _string_list() -> list[str]:
 class Charter:
     name: str
     gates: tuple[str, ...]
+    gate_timeout_sec: int | None
     auditor: str | None
     max_audit_rounds: int
     audit_convergence: str
@@ -224,6 +233,19 @@ def load_charter(paths: LoopPaths) -> Charter:
                 "types (e.g. 'true', 'no', '1')."
             )
     gates = tuple(cast(list[str], raw_gates))
+    raw_timeout = payload.get("gate_timeout_sec")
+    gate_timeout_sec: int | None = None
+    if raw_timeout is not None:
+        if (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, int)
+            or raw_timeout <= 0
+        ):
+            raise ValueError(
+                f"{CHARTER_FILENAME} gate_timeout_sec must be a positive "
+                f"integer (seconds), got {raw_timeout!r}."
+            )
+        gate_timeout_sec = raw_timeout
     raw_audit = payload.get("audit")
     auditor: str | None = None
     max_rounds = 10
@@ -267,6 +289,7 @@ def load_charter(paths: LoopPaths) -> Charter:
     return Charter(
         name=name,
         gates=gates,
+        gate_timeout_sec=gate_timeout_sec,
         auditor=auditor,
         max_audit_rounds=max_rounds,
         audit_convergence=convergence,
@@ -398,8 +421,50 @@ def contract_digest(charter: Charter) -> str:
         "gates": list(charter.gates),
         "name": charter.name,
     }
+    # Same only-when-set rule: charters locked before gate_timeout_sec existed
+    # keep bit-identical digests, and adding the key to a locked charter is a
+    # recorded drift + re-lock, never a silent change.
+    if charter.gate_timeout_sec is not None:
+        payload["gate_timeout_sec"] = charter.gate_timeout_sec
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def effective_gate_timeout_sec(charter: Charter) -> float:
+    """The wall-clock budget each charter gate runs under.
+
+    A charter-carried ``gate_timeout_sec`` wins — it is part of the locked
+    contract. When unset, the environmental ``GOALLOOP_GATE_TIMEOUT_SEC``
+    applies (digest-neutral), falling back to ``DEFAULT_GATE_TIMEOUT_SEC``.
+    Invalid env values (unparseable, non-positive, empty) fall back to the
+    default so a bad environment can never disable the bound.
+    """
+    if charter.gate_timeout_sec is not None:
+        return float(charter.gate_timeout_sec)
+    raw = os.environ.get(GATE_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_GATE_TIMEOUT_SEC
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_GATE_TIMEOUT_SEC
+    if value <= 0.0:
+        return DEFAULT_GATE_TIMEOUT_SEC
+    return value
+
+
+def decoded_stream(raw: object) -> str:
+    """Decode a subprocess stream that may be str, bytes, or None.
+
+    ``subprocess.TimeoutExpired`` carries partial output as bytes (or None)
+    even when the run was started in text mode; gate runners use this to
+    build an output tail for a killed gate.
+    """
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        return raw
+    return ""
 
 
 def locked_contract_digest(paths: LoopPaths) -> str | None:
@@ -456,11 +521,14 @@ def charter_template(
     auditor: str | None,
     max_audit_rounds: int,
     audit_convergence: str = "zero",
+    gate_timeout_sec: int | None = None,
 ) -> str:
     frontmatter: dict[str, Any] = {
         "name": name,
         "gates": list(gates),
     }
+    if gate_timeout_sec is not None:
+        frontmatter["gate_timeout_sec"] = gate_timeout_sec
     if auditor:
         audit_block: dict[str, Any] = {
             "auditor": auditor,

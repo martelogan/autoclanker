@@ -15,7 +15,7 @@ are commodity; the contract below is the durable part.
 
 | File | Role |
 | --- | --- |
-| `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional `audit: {auditor, max_rounds, convergence, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy. |
+| `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional top-level `gate_timeout_sec` — a positive integer per-gate wall-clock budget in seconds — and optional `audit: {auditor, max_rounds, convergence, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy. |
 | `goalloop.tracker.md` | Single source of execution state: wave-grouped requirement rows `| ID | Requirement | Verify | Status | Notes |`. IDs must match `<WAVE>-<NUMBER>` (uppercase wave token with optional trailing digits, dash, digits — e.g. `A-01`, `B2-03`, `R1-02`); malformed IDs are a hard error, never silently skipped, and `R<N>` waves are reserved for audit ingestion. Status vocabulary: `todo`, `doing`, `done`, `blocked`, `dropped` (dropped requires a reason in Notes). Duplicate IDs are rejected. |
 | `goalloop.audit.md` | Append-only adversarial audit log: `## Round N` sections with `- CONFIRMED [R<N>-XX] …` and `- REFUTED <title>: <proof>` lines. |
 | `goalloop.history.jsonl` | Append-only JSONL event stream (`init`, `lock`, `goal`, `audit_ingest`). |
@@ -28,8 +28,8 @@ artifact), and use exit codes: 0 success, 1 not-met/gate-failure
 (gate exit codes propagate verbatim), 2 validation error. Also available as
 `autoclanker goalloop …`.
 
-- `goalloop init --name N [--gate CMD]... [--auditor CMD] [--max-audit-rounds K]
-  [--audit-convergence zero|no_major]`
+- `goalloop init --name N [--gate CMD]... [--gate-timeout-sec S] [--auditor CMD]
+  [--max-audit-rounds K] [--audit-convergence zero|no_major]`
   — scaffold the charter and tracker; refuses to overwrite an existing loop.
   `K` defaults to 10: audits should run as long as needed for convergence,
   with the cap as a runaway backstop rather than an expected stop.
@@ -41,8 +41,15 @@ artifact), and use exit codes: 0 success, 1 not-met/gate-failure
   into scripts.
 - `goalloop gate` — run the charter gates in order, capturing each real exit
   code and output tail; stops at the first failure and propagates its code.
+  Every gate runs under a wall-clock budget: the charter's `gate_timeout_sec`
+  when set, else the `GOALLOOP_GATE_TIMEOUT_SEC` environment variable, else
+  3600 seconds. A gate that exceeds the budget is killed and reported with
+  `"timed_out": true` and exit code 124 (the coreutils `timeout` convention) —
+  the single exception to verbatim exit-code propagation, since a killed gate
+  has no exit code of its own. The same budget and convention apply wherever
+  gates run, including `goalloop goal`.
 - `goalloop lock` — record the current charter contract digest (sha256 over
-  name, gates, and audit policy — the prose body is excluded) as the locked
+  name, gates, gate timeout, and audit policy — the prose body is excluded) as the locked
   definition of done. `init` locks automatically; after any intentional
   contract edit, re-lock. This mirrors the bayes-layer eval contract: eval
   results with a mismatched contract are rejected, and here a drifted
@@ -83,6 +90,17 @@ converge). With no auditor configured, the audit phase is vacuously
 converged. The convergence policy and notes join the contract digest, so
 changing either mid-loop is goalpost-moving: `goal` blocks until an explicit
 re-lock.
+
+**Digest migration (`gate_timeout_sec`):** the gate timeout joins the
+contract digest **only when set** — the same only-when-set rule as
+`audit.convergence` and `audit.notes`. Charters locked before the key existed
+keep bit-identical digests, so upgrading goalloop never drifts an existing
+loop. Adding, changing, or removing `gate_timeout_sec` on a locked charter
+changes the digest: `goal` and the autoclanker `goalloop` adapter refuse with
+"contract drifted" until an explicit `goalloop lock` — adopting a timeout is
+always a recorded contract change, never a silent one. When the charter does
+not set it, the environmental `GOALLOOP_GATE_TIMEOUT_SEC` default is
+digest-neutral: tuning it never moves the contract.
 
 ## The loop protocol (what makes it deterministic)
 
@@ -170,7 +188,10 @@ goal loop's charter gates as its locked eval surface. Configure
 `metadata.genes` declaring the tunable knobs; suggested candidates reach the
 gates as `GOALLOOP_GENE_*` environment variables, gates report measurements
 with a `GOALLOOP_METRICS={...}` JSON line, and results carry the loop's
-contract digest. The two lock systems compose: the session's eval contract
+contract digest. Gates run under the same per-gate wall-clock budget as the
+CLI; a timed-out gate maps to eval status `timeout` with failure reason
+`gate_timeout`, and the partial stdout of the killed run is never parsed for
+metrics. The two lock systems compose: the session's eval contract
 rejects results from a changed adapter surface, and the adapter refuses to
 evaluate at all while the loop's own charter contract is drifted from its
 lock. Beliefs about which approaches are risky or promising flow through the

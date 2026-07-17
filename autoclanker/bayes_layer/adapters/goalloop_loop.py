@@ -42,6 +42,8 @@ from goalloop.model import (
     Charter,
     LoopPaths,
     contract_digest,
+    decoded_stream,
+    effective_gate_timeout_sec,
     load_charter,
     load_requirements,
     locked_contract_digest,
@@ -240,22 +242,31 @@ class GoalloopAdapter:
         environment["GOALLOOP_ERA_ID"] = era_id
         environment["GOALLOOP_SEED"] = str(seed)
 
+        timeout_sec = effective_gate_timeout_sec(charter)
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
         gates_passed = 0
         failed_gate: str | None = None
         failed_exit_code = 0
+        timed_out_gate: str | None = None
         started = time.monotonic()
         for gate in charter.gates:
-            completed = subprocess.run(
-                gate,
-                shell=True,
-                cwd=self._loop_root,
-                env=environment,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            try:
+                completed = subprocess.run(
+                    gate,
+                    shell=True,
+                    cwd=self._loop_root,
+                    env=environment,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+            except subprocess.TimeoutExpired as exc:
+                timed_out_gate = gate
+                stdout_parts.append(decoded_stream(exc.stdout))
+                stderr_parts.append(decoded_stream(exc.stderr))
+                break
             stdout_parts.append(completed.stdout)
             stderr_parts.append(completed.stderr)
             if completed.returncode != 0:
@@ -267,15 +278,32 @@ class GoalloopAdapter:
 
         stdout_text = _join_outputs(stdout_parts)
         stderr_text = _join_outputs(stderr_parts)
-        metrics = _parse_metrics_line(stdout_text)
+        # Partial stdout from a killed gate is untrusted: never parse a
+        # metrics line out of a timed-out run.
+        metrics: dict[str, JsonValue] = (
+            {} if timed_out_gate is not None else _parse_metrics_line(stdout_text)
+        )
         delta_perf = _metric_float(metrics, "delta_perf", 0.0)
         utility = _metric_float(metrics, "utility", delta_perf)
         peak_vram_mb = _metric_float(metrics, "peak_vram_mb", 0.0)
 
         rows = load_requirements(self._paths)
-        status: EvalStatus = "valid" if failed_gate is None else "runtime_fail"
+        status: EvalStatus
+        if timed_out_gate is not None:
+            status = "timeout"
+        elif failed_gate is not None:
+            status = "runtime_fail"
+        else:
+            status = "valid"
         failure_metadata: dict[str, JsonValue] | None = None
-        if failed_gate is not None:
+        if timed_out_gate is not None:
+            failure_metadata = {
+                "reason": "gate_timeout",
+                "gate": timed_out_gate,
+                "timeout_sec": timeout_sec,
+                "output_tail": (stdout_text + stderr_text)[-2000:],
+            }
+        elif failed_gate is not None:
             failure_metadata = {
                 "reason": "gate_failed",
                 "gate": failed_gate,

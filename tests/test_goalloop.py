@@ -11,11 +11,15 @@ from autoclanker.cli import main as autoclanker_main
 from goalloop.cli import main as goalloop_main
 from goalloop.model import (
     AUDIT_FILENAME,
+    DEFAULT_GATE_TIMEOUT_SEC,
+    GATE_TIMEOUT_ENV,
     HISTORY_FILENAME,
     TRACKER_FILENAME,
     LoopPaths,
     Requirement,
     audit_converged,
+    decoded_stream,
+    effective_gate_timeout_sec,
     load_audit_rounds,
     load_charter,
     load_requirements,
@@ -31,6 +35,14 @@ TRACKER_HEADER = (
     "| --- | --- | --- | --- | --- |\n"
 )
 
+# Frozen digest vector: the contract digest of an init-scaffolded charter
+# (name "demo", gates ("true",), no audit) exactly as computed BEFORE
+# gate_timeout_sec existed. Charters that do not set the key must keep this
+# digest bit-for-bit — upgrading goalloop must never drift a locked loop.
+PRE_GATE_TIMEOUT_DIGEST = (
+    "85af29f638b5f1985282b067f690dd55cea5a1b9157898ca46aef68593d1ad55"
+)
+
 
 def _init_loop(
     root: Path,
@@ -39,6 +51,7 @@ def _init_loop(
     auditor: str | None = None,
     max_rounds: int = 3,
     convergence: str | None = None,
+    gate_timeout_sec: int | None = None,
 ) -> None:
     argv = ["init", "--name", "demo", "--root", str(root)]
     for gate in gates:
@@ -47,6 +60,8 @@ def _init_loop(
         argv.extend(["--auditor", auditor, "--max-audit-rounds", str(max_rounds)])
     if convergence is not None:
         argv.extend(["--audit-convergence", convergence])
+    if gate_timeout_sec is not None:
+        argv.extend(["--gate-timeout-sec", str(gate_timeout_sec)])
     assert goalloop_main(argv) == 0
 
 
@@ -950,3 +965,140 @@ def test_init_audit_convergence_flag_round_trips(
     payload = _last_json(capsys)
     assert payload["convergence"] == "no_major"
     assert payload["converged"] is False
+
+
+@covers("M10-001")
+def test_gate_timeout_maps_to_exit_124_and_timed_out_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(
+        tmp_path,
+        gates=("echo pre", "sleep 5", "echo never"),
+        gate_timeout_sec=1,
+    )
+    assert "gate_timeout_sec: 1" in (tmp_path / "goalloop.charter.md").read_text(
+        encoding="utf-8"
+    )
+    assert load_charter(LoopPaths(root=tmp_path)).gate_timeout_sec == 1
+    capsys.readouterr()
+    # The hung gate is killed at the budget and reported as exit 124 (the
+    # coreutils timeout convention — a killed gate has no exit code of its
+    # own); later gates never run.
+    assert goalloop_main(["gate", "--root", str(tmp_path)]) == 124
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    results = payload["results"]
+    assert [result["gate"] for result in results] == ["echo pre", "sleep 5"]
+    assert results[0]["exit_code"] == 0
+    assert "timed_out" not in results[0]
+    assert results[1]["exit_code"] == 124
+    assert results[1]["timed_out"] is True
+    assert results[1]["output_tail"] == ""
+
+
+@covers("M10-004")
+def test_gate_timeout_sec_joins_contract_digest_only_when_set(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    # Digest vector: without the key, the digest is bit-identical to what
+    # goalloop computed before gate_timeout_sec existed.
+    assert contract["digest"] == PRE_GATE_TIMEOUT_DIGEST
+    assert contract["drifted"] is False
+
+    charter_path = tmp_path / "goalloop.charter.md"
+    original = charter_path.read_text(encoding="utf-8")
+    charter_path.write_text(
+        original.replace("name: demo\n", "name: demo\ngate_timeout_sec: 30\n"),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    assert contract["digest"] != PRE_GATE_TIMEOUT_DIGEST
+    assert contract["drifted"] is True
+
+    # Adopting a timeout on a locked charter is a recorded contract change:
+    # goal refuses until an explicit re-lock.
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 1
+    assert _last_json(capsys)["reason"] == "contract drifted"
+    assert goalloop_main(["lock", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["changed"] is True
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+
+    # Removing the key restores the pre-feature digest bit-for-bit.
+    charter_path.write_text(original, encoding="utf-8")
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["contract"]["digest"] == PRE_GATE_TIMEOUT_DIGEST
+
+
+@covers("M10-001")
+def test_gate_timeout_sec_validation_and_env_fallback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _init_loop(tmp_path)
+    charter_path = tmp_path / "goalloop.charter.md"
+    original = charter_path.read_text(encoding="utf-8")
+    # Bool (unquoted YAML true), non-positive, and non-int values are all
+    # validation errors — never a silent default or coercion.
+    for bad in ("true", "0", "-5", "fast"):
+        charter_path.write_text(
+            original.replace("name: demo\n", f"name: demo\ngate_timeout_sec: {bad}\n"),
+            encoding="utf-8",
+        )
+        capsys.readouterr()
+        assert goalloop_main(["status", "--root", str(tmp_path)]) == 2
+        error = capsys.readouterr().err
+        assert "gate_timeout_sec must be a positive integer" in error
+
+    # init refuses a non-positive flag before scaffolding anything.
+    fresh = tmp_path / "fresh"
+    assert (
+        goalloop_main(
+            [
+                "init",
+                "--name",
+                "demo",
+                "--root",
+                str(fresh),
+                "--gate-timeout-sec",
+                "0",
+            ]
+        )
+        == 2
+    )
+    assert not fresh.exists()
+
+    charter_path.write_text(original, encoding="utf-8")
+    charter = load_charter(LoopPaths(root=tmp_path))
+    assert charter.gate_timeout_sec is None
+    # Unset in the charter: the environment applies (digest-neutral), with
+    # invalid values falling back to the default so a bad environment can
+    # never disable the bound.
+    monkeypatch.delenv(GATE_TIMEOUT_ENV, raising=False)
+    assert effective_gate_timeout_sec(charter) == DEFAULT_GATE_TIMEOUT_SEC
+    for bad_env in ("", "not_a_number", "-3", "0"):
+        monkeypatch.setenv(GATE_TIMEOUT_ENV, bad_env)
+        assert effective_gate_timeout_sec(charter) == DEFAULT_GATE_TIMEOUT_SEC
+    monkeypatch.setenv(GATE_TIMEOUT_ENV, "12.5")
+    assert effective_gate_timeout_sec(charter) == 12.5
+
+    # The charter-carried value is part of the locked contract and wins
+    # over the environment.
+    timed = tmp_path / "timed"
+    _init_loop(timed, gate_timeout_sec=7)
+    timed_charter = load_charter(LoopPaths(root=timed))
+    assert timed_charter.gate_timeout_sec == 7
+    assert effective_gate_timeout_sec(timed_charter) == 7.0
+
+    # TimeoutExpired carries partial output as bytes or None even for
+    # text-mode runs; the decoder tolerates all three shapes.
+    assert decoded_stream(b"partial \xff bytes") == "partial � bytes"
+    assert decoded_stream("already text") == "already text"
+    assert decoded_stream(None) == ""

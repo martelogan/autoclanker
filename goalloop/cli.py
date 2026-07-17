@@ -2,7 +2,9 @@
 
 Every command is non-interactive and prints JSON to stdout (except `handoff`
 and `audit prompt`, whose text output IS the artifact). Exit codes: 0 success,
-1 goal/assert not met or gate failure (propagated), 2 validation error.
+1 goal/assert not met or gate failure (propagated), 2 validation error. A
+timed-out gate reports 124 (the coreutils timeout convention): a killed gate
+has no exit code of its own, the single exception to verbatim propagation.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from goalloop.model import (
     AUDIT_PROMPT_TEMPLATE,
     DEFAULT_FINDING_SEVERITY,
     FINDING_SEVERITIES,
+    GATE_TIMEOUT_EXIT_CODE,
     HANDOFF_PROTOCOL,
     Charter,
     LoopPaths,
@@ -29,6 +32,8 @@ from goalloop.model import (
     audit_converged,
     charter_template,
     contract_digest,
+    decoded_stream,
+    effective_gate_timeout_sec,
     load_audit_rounds,
     load_charter,
     load_requirements,
@@ -55,6 +60,9 @@ def run_init(args: argparse.Namespace) -> int:
         raise ValueError(
             f"A goal loop already exists at {paths.root}; refusing to overwrite."
         )
+    gate_timeout_sec = cast("int | None", args.gate_timeout_sec)
+    if gate_timeout_sec is not None and gate_timeout_sec <= 0:
+        raise ValueError("--gate-timeout-sec must be a positive integer (seconds).")
     gates = list(args.gate) if args.gate else ["true"]
     paths.root.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
@@ -65,6 +73,7 @@ def run_init(args: argparse.Namespace) -> int:
             args.auditor,
             args.max_audit_rounds,
             audit_convergence=args.audit_convergence,
+            gate_timeout_sec=gate_timeout_sec,
         ),
     )
     atomic_write_text(paths.tracker, tracker_template(args.name))
@@ -174,15 +183,33 @@ def run_assert(args: argparse.Namespace) -> int:
 
 def _run_gates(charter: Charter, paths: LoopPaths) -> tuple[int, list[dict[str, Any]]]:
     results: list[dict[str, Any]] = []
+    timeout_sec = effective_gate_timeout_sec(charter)
     for gate in charter.gates:
-        completed = subprocess.run(
-            gate,
-            shell=True,
-            cwd=paths.root,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            completed = subprocess.run(
+                gate,
+                shell=True,
+                cwd=paths.root,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired as exc:
+            # A killed gate has no exit code of its own; 124 (the coreutils
+            # timeout convention) is the single exception to verbatim
+            # gate exit-code propagation.
+            results.append(
+                {
+                    "gate": gate,
+                    "exit_code": GATE_TIMEOUT_EXIT_CODE,
+                    "timed_out": True,
+                    "output_tail": (
+                        decoded_stream(exc.stdout) + decoded_stream(exc.stderr)
+                    )[-2000:],
+                }
+            )
+            return GATE_TIMEOUT_EXIT_CODE, results
         results.append(
             {
                 "gate": gate,
@@ -471,6 +498,17 @@ def register_goalloop_commands(
         "--gate",
         action="append",
         help="Gate command (repeatable); the deterministic definition of green.",
+    )
+    init.add_argument(
+        "--gate-timeout-sec",
+        type=int,
+        default=None,
+        help="Charter-carried per-gate wall-clock budget in seconds; a "
+        "timed-out gate is killed and reported as exit 124 with "
+        "timed_out: true. Joins the contract digest only when set, so "
+        "existing locked charters keep their digests. Unset: the "
+        "GOALLOOP_GATE_TIMEOUT_SEC environment variable applies "
+        "(default 3600).",
     )
     init.add_argument(
         "--auditor",
