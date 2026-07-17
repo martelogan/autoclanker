@@ -25,6 +25,7 @@ from goalloop.model import (
     LoopPaths,
     Requirement,
     append_history,
+    atomic_write_text,
     audit_converged,
     charter_template,
     contract_digest,
@@ -32,6 +33,7 @@ from goalloop.model import (
     load_charter,
     load_requirements,
     locked_contract_digest,
+    loop_lock,
     tracker_template,
     waves_summary,
 )
@@ -55,7 +57,8 @@ def run_init(args: argparse.Namespace) -> int:
         )
     gates = list(args.gate) if args.gate else ["true"]
     paths.root.mkdir(parents=True, exist_ok=True)
-    paths.charter.write_text(
+    atomic_write_text(
+        paths.charter,
         charter_template(
             args.name,
             gates,
@@ -63,9 +66,8 @@ def run_init(args: argparse.Namespace) -> int:
             args.max_audit_rounds,
             audit_convergence=args.audit_convergence,
         ),
-        encoding="utf-8",
     )
-    paths.tracker.write_text(tracker_template(args.name), encoding="utf-8")
+    atomic_write_text(paths.tracker, tracker_template(args.name))
     digest = contract_digest(load_charter(paths))
     append_history(
         paths,
@@ -384,15 +386,20 @@ def run_audit_ingest(args: argparse.Namespace) -> int:
     for finding in refuted:
         audit_lines.append(f"- REFUTED {finding['title']}: {finding['evidence']}")
 
+    # Each append is a single write() under the bounded loop lock so a crash
+    # or a concurrent ingest can never interleave partial blocks (full
+    # transaction semantics across the three files land with goalloop repair).
     if new_rows:
-        with paths.tracker.open("a", encoding="utf-8") as handle:
-            handle.write(
-                f"\n## Wave {wave} — audit round {round_number} findings\n\n"
-                "| ID | Requirement | Verify | Status | Notes |\n"
-                "| --- | --- | --- | --- | --- |\n" + "\n".join(new_rows) + "\n"
-            )
-    with paths.audit.open("a", encoding="utf-8") as handle:
-        handle.write("\n".join(audit_lines) + "\n")
+        tracker_block = (
+            f"\n## Wave {wave} — audit round {round_number} findings\n\n"
+            "| ID | Requirement | Verify | Status | Notes |\n"
+            "| --- | --- | --- | --- | --- |\n" + "\n".join(new_rows) + "\n"
+        )
+        with loop_lock(paths), paths.tracker.open("a", encoding="utf-8") as handle:
+            handle.write(tracker_block)
+    audit_block = "\n".join(audit_lines) + "\n"
+    with loop_lock(paths), paths.audit.open("a", encoding="utf-8") as handle:
+        handle.write(audit_block)
     append_history(
         paths,
         {

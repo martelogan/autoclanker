@@ -5590,6 +5590,4 @@ def test_clankerprof_rust_round10_cluster_z_matches_python(tmp_path: Path) -> No
     }
     max_legal = tmp_path / "max-legal-field.pb"
     max_legal.write_bytes(b"\xf8\xff\xff\xff\x0f\x00")
-    _assert_identical_success(
-        ["facts", "--profile", str(max_legal)], "max-legal-field"
-    )
+    _assert_identical_success(["facts", "--profile", str(max_legal)], "max-legal-field")

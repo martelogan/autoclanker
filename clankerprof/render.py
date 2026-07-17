@@ -225,9 +225,7 @@ def _category_renderable(stats: CategoryStats) -> bool:
         stats.cpu_time != 0
         or any(metrics.cpu_time != 0 for metrics in stats.functions.values())
         or any(time_ns != 0 for time_ns in stats.folded_from.values())
-        or any(
-            metrics.cpu_time != 0 for metrics in stats.caller_leaf_pairs.values()
-        )
+        or any(metrics.cpu_time != 0 for metrics in stats.caller_leaf_pairs.values())
     )
 
 
@@ -240,12 +238,8 @@ def _domain_renderable(stats: DomainStats) -> bool:
         or any(metrics.cpu_time != 0 for metrics in stats.cost_kinds.values())
         or any(
             file_stats.cpu_time != 0
-            or any(
-                metrics.cpu_time != 0 for metrics in file_stats.functions.values()
-            )
-            or any(
-                metrics.cpu_time != 0 for metrics in file_stats.cost_kinds.values()
-            )
+            or any(metrics.cpu_time != 0 for metrics in file_stats.functions.values())
+            or any(metrics.cpu_time != 0 for metrics in file_stats.cost_kinds.values())
             or any(
                 metrics.cpu_time != 0
                 for metrics in file_stats.caller_leaf_pairs.values()

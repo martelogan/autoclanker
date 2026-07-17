@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 import math
+import os
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -13,7 +14,9 @@ import matplotlib
 matplotlib.use("Agg")
 
 from matplotlib import pyplot as plt
+from matplotlib.figure import Figure
 
+from autoclanker.bayes_layer.atomic_io import atomic_write_text
 from autoclanker.bayes_layer.review_bundle import build_review_bundle
 from autoclanker.bayes_layer.session_store import FilesystemSessionStore
 from autoclanker.bayes_layer.types import (
@@ -44,6 +47,22 @@ def _format_float(value: float) -> str:
     return f"{value:.3f}"
 
 
+def _atomic_savefig(figure: Figure, path: Path) -> None:
+    """Render to a same-directory temp file, then atomically replace path."""
+    tmp_path = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    try:
+        figure.savefig(
+            tmp_path,
+            dpi=160,
+            bbox_inches="tight",
+            format=path.suffix.lstrip(".") or "png",
+        )
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _graph_note(message: str, *, title: str, path: Path) -> None:
     figure, axis = plt.subplots(figsize=(8, 5))
     axis.axis("off")
@@ -58,7 +77,7 @@ def _graph_note(message: str, *, title: str, path: Path) -> None:
         wrap=True,
     )
     figure.tight_layout()
-    figure.savefig(path, dpi=160, bbox_inches="tight")
+    _atomic_savefig(figure, path)
     plt.close(figure)
 
 
@@ -114,7 +133,7 @@ def _write_convergence_plot(
     axis.grid(alpha=0.25, linestyle=":")
     axis.legend(loc="best")
     figure.tight_layout()
-    figure.savefig(path, dpi=160, bbox_inches="tight")
+    _atomic_savefig(figure, path)
     plt.close(figure)
 
 
@@ -159,7 +178,7 @@ def _write_candidate_rankings_plot(
         )
 
     figure.tight_layout()
-    figure.savefig(path, dpi=160, bbox_inches="tight")
+    _atomic_savefig(figure, path)
     plt.close(figure)
 
 
@@ -312,7 +331,7 @@ def _draw_graph(
         )
 
     figure.tight_layout()
-    figure.savefig(path, dpi=160, bbox_inches="tight")
+    _atomic_savefig(figure, path)
     plt.close(figure)
 
 
@@ -651,7 +670,7 @@ def _write_results_markdown(
 
     lines.extend(["", "## Artifacts"])
     lines.extend(f"- `{filename}`" for filename in artifact_filenames)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(path, "\n".join(lines) + "\n")
 
 
 def render_session_report_bundle(

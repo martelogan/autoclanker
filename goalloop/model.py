@@ -12,19 +12,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
+import time
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, cast
 
 import yaml
 
+try:  # Mirrors autoclanker.bayes_layer.atomic_io; goalloop never imports
+    # autoclanker (one-way dependency rule), so the primitives are duplicated
+    # here minimally — the same precedent as _era_distance in bayes_layer.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms have no fcntl
+    _fcntl = None
+
 CHARTER_FILENAME: Final = "goalloop.charter.md"
 TRACKER_FILENAME: Final = "goalloop.tracker.md"
 AUDIT_FILENAME: Final = "goalloop.audit.md"
 HISTORY_FILENAME: Final = "goalloop.history.jsonl"
+LOCK_FILENAME: Final = "goalloop.lock"
 
 VALID_STATUSES: Final = frozenset({"todo", "doing", "done", "blocked", "dropped"})
 FINISHED_STATUSES: Final = frozenset({"done", "dropped"})
@@ -108,8 +120,73 @@ class LoopPaths:
     def history(self) -> Path:
         return self.root / HISTORY_FILENAME
 
+    @property
+    def lock(self) -> Path:
+        return self.root / LOCK_FILENAME
+
     def exists(self) -> bool:
         return self.charter.exists() and self.tracker.exists()
+
+
+_LOCK_TIMEOUT_SEC: Final = 10.0
+_LOCK_RETRY_INTERVAL_SEC: Final = 0.05
+
+
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> Path:
+    """Write text atomically (temp file in the same directory + os.replace)."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+@contextmanager
+def loop_lock(
+    paths: LoopPaths, *, timeout_sec: float = _LOCK_TIMEOUT_SEC
+) -> Generator[None]:
+    """Bounded exclusive advisory lock on the loop root (``goalloop.lock``).
+
+    Serializes concurrent loop writers (e.g. two audit ingests racing) so
+    appends can never interleave. The wait is bounded: after ``timeout_sec``
+    a ValueError surfaces as a clean exit-2 validation error, never a hang.
+    Without ``fcntl`` (non-POSIX) the write proceeds unlocked.
+    """
+    with paths.lock.open("a", encoding="utf-8") as handle:
+        if _fcntl is not None:
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                try:
+                    _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise ValueError(
+                            f"Timed out after {timeout_sec:g}s waiting for "
+                            f"{paths.lock}; another goalloop process may be "
+                            "writing this loop."
+                        ) from exc
+                    time.sleep(_LOCK_RETRY_INTERVAL_SEC)
+        try:
+            yield
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
 
 
 def load_charter(paths: LoopPaths) -> Charter:
@@ -361,8 +438,9 @@ def audit_converged(charter: Charter, rounds: list[AuditRound]) -> bool:
 
 
 def append_history(paths: LoopPaths, event: Mapping[str, Any]) -> None:
-    with paths.history.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(dict(event), sort_keys=True) + "\n")
+    line = json.dumps(dict(event), sort_keys=True) + "\n"
+    with loop_lock(paths), paths.history.open("a", encoding="utf-8") as handle:
+        handle.write(line)
 
 
 def render_tracker_row(row: Requirement) -> str:

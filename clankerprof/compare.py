@@ -194,8 +194,7 @@ def compare_slice_json(
         comma_named = sorted(name for name in names if "," in name)
         if comma_named:
             raise ValueError(
-                "Focus filtering rejects comma-bearing row name: "
-                f"'{comma_named[0]}'."
+                f"Focus filtering rejects comma-bearing row name: '{comma_named[0]}'."
             )
     unknown_focus = sorted(resolved.focus_slices - set(names))
     if unknown_focus:
@@ -370,8 +369,7 @@ def compare_boundary_json(
         comma_named = sorted(name for name in boundary_names if "," in name)
         if comma_named:
             raise ValueError(
-                "Focus filtering rejects comma-bearing row name: "
-                f"'{comma_named[0]}'."
+                f"Focus filtering rejects comma-bearing row name: '{comma_named[0]}'."
             )
     unknown_focus = sorted(resolved.focus_boundaries - boundary_names)
     if unknown_focus:

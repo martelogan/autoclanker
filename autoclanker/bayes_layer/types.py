@@ -830,3 +830,4 @@ class SessionStatus:
     proposal_entry_count: int = 0
     latest_proposal_id: str | None = None
     latest_proposal_state: ProposalReadinessState | None = None
+    quarantined_observation_count: int = 0

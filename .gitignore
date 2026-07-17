@@ -95,3 +95,4 @@ cython_debug/
 
 # Local runtime and experiment artifacts
 .autoclanker-live/
+goalloop.lock

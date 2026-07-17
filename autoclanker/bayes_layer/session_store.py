@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
 import yaml
 
+from autoclanker.bayes_layer.atomic_io import atomic_write_text, locked_append_line
 from autoclanker.bayes_layer.belief_io import (
     ingest_human_beliefs,
     load_serialized_payload,
@@ -42,6 +45,7 @@ from autoclanker.bayes_layer.types import (
     SessionManifest,
     SessionStatus,
     ValidatedBeliefBatch,
+    ValidationFailure,
     ValidEvalResult,
     to_json_value,
 )
@@ -179,6 +183,10 @@ class SessionStore(Protocol):
 
     def read_observations(self, session_id: str) -> tuple[ValidEvalResult, ...]: ...
 
+    def read_observations_with_quarantine(
+        self, session_id: str
+    ) -> tuple[tuple[ValidEvalResult, ...], int]: ...
+
     def write_posterior_summary(
         self, session_id: str, summary: PosteriorSummary
     ) -> Path: ...
@@ -237,19 +245,14 @@ class SessionStore(Protocol):
 
 
 def _json_dump(path: Path, payload: Mapping[str, JsonValue]) -> Path:
-    path.write_text(
+    return atomic_write_text(
+        path,
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
-    return path
 
 
 def _yaml_dump(path: Path, payload: Mapping[str, JsonValue]) -> Path:
-    path.write_text(
-        yaml.safe_dump(dict(payload), sort_keys=False),
-        encoding="utf-8",
-    )
-    return path
+    return atomic_write_text(path, yaml.safe_dump(dict(payload), sort_keys=False))
 
 
 class FilesystemSessionStore:
@@ -437,34 +440,109 @@ class FilesystemSessionStore:
     def append_observation(self, session_id: str, observation: ValidEvalResult) -> Path:
         path = self._artifact_path(session_id, self._artifacts.observations)
         serialized = json.dumps(to_json_value(observation), sort_keys=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.write("\n")
-        return path
+        return locked_append_line(path, serialized)
 
-    def read_observations(self, session_id: str) -> tuple[ValidEvalResult, ...]:
+    def _load_quarantined_digests(self, quarantine_path: Path) -> set[str]:
+        if not quarantine_path.exists():
+            return set()
+        digests: set[str] = set()
+        for line in quarantine_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                # A torn sidecar line must never brick the read path.
+                continue
+            if not isinstance(record, dict):
+                continue
+            digest = cast(dict[str, object], record).get("line_sha256")
+            if isinstance(digest, str):
+                digests.add(digest)
+        return digests
+
+    def _quarantine_observation_line(
+        self,
+        quarantine_path: Path,
+        *,
+        known_digests: set[str],
+        line_number: int,
+        raw_line: str,
+        error: str,
+    ) -> None:
+        digest = hashlib.sha256(raw_line.encode("utf-8")).hexdigest()
+        if digest in known_digests:
+            return
+        known_digests.add(digest)
+        record: dict[str, JsonValue] = {
+            "quarantined_at": datetime.now(tz=UTC).isoformat(),
+            "source_line": line_number,
+            "error": error,
+            "raw_line": raw_line,
+            "line_sha256": digest,
+        }
+        locked_append_line(quarantine_path, json.dumps(record, sort_keys=True))
+
+    def read_observations_with_quarantine(
+        self, session_id: str
+    ) -> tuple[tuple[ValidEvalResult, ...], int]:
+        """Read valid observations, quarantining corrupt lines to a sidecar.
+
+        ``observations.jsonl`` itself is never rewritten (the append-only
+        contract holds); each corrupt line is copied once — keyed by its
+        content hash, so repeated reads stay idempotent — into
+        ``observations.quarantine.jsonl`` and skipped, keeping status and
+        fit readable. Write paths still validate strictly before appending;
+        quarantine only shields reads from historical corruption.
+        """
         path = self._artifact_path(session_id, self._artifacts.observations)
         if not path.exists():
-            return ()
+            return (), 0
+        quarantine_path = self._artifact_path(
+            session_id, self._artifacts.observations_quarantine
+        )
+        known_digests: set[str] | None = None
         observations: list[ValidEvalResult] = []
+        quarantined_count = 0
         for line_number, line in enumerate(
             path.read_text(encoding="utf-8").splitlines(), start=1
         ):
             stripped = line.strip()
             if not stripped:
                 continue
+            error: str | None = None
+            payload: object = None
             try:
                 payload = json.loads(stripped)
             except json.JSONDecodeError as exc:
-                raise SessionFailure(
-                    f"Invalid JSON line in {path} at line {line_number}: {exc}"
-                ) from exc
-            if not isinstance(payload, dict):
-                raise SessionFailure(
-                    f"Observation line {line_number} in {path} was not an object."
-                )
-            observations.append(validate_eval_result(cast(dict[str, object], payload)))
-        return tuple(observations)
+                error = f"Invalid JSON line in {path} at line {line_number}: {exc}"
+            if error is None and not isinstance(payload, dict):
+                error = f"Observation line {line_number} in {path} was not an object."
+            if error is None:
+                try:
+                    observations.append(
+                        validate_eval_result(cast(dict[str, object], payload))
+                    )
+                    continue
+                except ValidationFailure as exc:
+                    error = (
+                        f"Invalid observation in {path} at line {line_number}: {exc}"
+                    )
+            quarantined_count += 1
+            if known_digests is None:
+                known_digests = self._load_quarantined_digests(quarantine_path)
+            self._quarantine_observation_line(
+                quarantine_path,
+                known_digests=known_digests,
+                line_number=line_number,
+                raw_line=line,
+                error=error,
+            )
+        return tuple(observations), quarantined_count
+
+    def read_observations(self, session_id: str) -> tuple[ValidEvalResult, ...]:
+        return self.read_observations_with_quarantine(session_id)[0]
 
     def write_posterior_summary(
         self, session_id: str, summary: PosteriorSummary
@@ -848,7 +926,9 @@ class FilesystemSessionStore:
     def status(self, session_id: str) -> SessionStatus:
         session_path = self.session_path(session_id)
         manifest = self.load_manifest(session_id)
-        observations = self.read_observations(session_id)
+        observations, quarantined_count = self.read_observations_with_quarantine(
+            session_id
+        )
         frontier_status = self.load_frontier_status(session_id)
         proposal_ledger = self.load_proposal_ledger(session_id)
         last_execution = (
@@ -881,6 +961,9 @@ class FilesystemSessionStore:
             ),
             "observations": str(
                 self._artifact_path(session_id, self._artifacts.observations)
+            ),
+            "observations_quarantine": str(
+                self._artifact_path(session_id, self._artifacts.observations_quarantine)
             ),
             "posterior_summary": str(
                 self._artifact_path(session_id, self._artifacts.posterior_summary)
@@ -964,6 +1047,7 @@ class FilesystemSessionStore:
             era_id=manifest.era_id,
             session_path=str(session_path),
             observation_count=len(observations),
+            quarantined_observation_count=quarantined_count,
             artifact_paths=artifact_paths,
             beliefs_status=manifest.beliefs_status,
             preview_digest=manifest.preview_digest,

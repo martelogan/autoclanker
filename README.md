@@ -527,7 +527,9 @@ The key files are:
 - `eval_contract.json`: locked benchmark tree, eval harness, adapter, and
   environment digests for the session, plus the effective measurement policy
 - `observations.jsonl`: append-only eval results recorded for the session
-  including scalar `raw_metrics` and optional structured `evidence_metadata`
+  including scalar `raw_metrics` and optional structured `evidence_metadata`;
+  corrupt lines are quarantined to `observations.quarantine.jsonl` (and
+  counted in `session status`) instead of failing reads
 - `frontier_status.json`: persisted family representatives, pending queries, and
   heuristic merge suggestions for the active frontier
 - `belief_delta_summary.json`: machine-readable prior-vs-posterior change

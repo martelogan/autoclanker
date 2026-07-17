@@ -106,7 +106,8 @@ Requirements:
 - configurable root directory;
 - default root `.autoclanker/`;
 - support alternate placement under another tool’s session directory;
-- append-only observation logging via `observations.jsonl`;
+- append-only observation logging via `observations.jsonl`; corrupt lines are quarantined to `observations.quarantine.jsonl` and surfaced in status, never fatal;
+- all session artifacts are written atomically (temp file + rename); observation appends are single-write and advisory-locked;
 - structured JSON or YAML artifacts for session manifest, locked eval contract, belief batch, preview, compiled priors, posterior summary, belief-delta summary, query, frontier status, proposal ledger, and commit decision;
 - per-eval execution records under `eval_runs/` when the session itself executes candidates;
 - a human-readable `RESULTS.md` artifact describing the current run state, including belief-change and proposal summaries when that evidence exists;

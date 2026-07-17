@@ -151,6 +151,7 @@ class SessionArtifactConfig:
     compiled_preview: str
     compiled_priors: str
     observations: str
+    observations_quarantine: str
     posterior_summary: str
     belief_delta_summary: str
     query: str
@@ -358,6 +359,9 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
                 compiled_preview=_require_str(artifact_mapping, "compiled_preview"),
                 compiled_priors=_require_str(artifact_mapping, "compiled_priors"),
                 observations=_require_str(artifact_mapping, "observations"),
+                observations_quarantine=_require_str(
+                    artifact_mapping, "observations_quarantine"
+                ),
                 posterior_summary=_require_str(artifact_mapping, "posterior_summary"),
                 belief_delta_summary=_require_str(
                     artifact_mapping, "belief_delta_summary"
