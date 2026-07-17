@@ -4,7 +4,8 @@ Every command is non-interactive and prints JSON to stdout (except `handoff`
 and `audit prompt`, whose text output IS the artifact). Exit codes: 0 success,
 1 assert not met or gate failure (gate exit codes propagate verbatim),
 2 validation error, 3 `goal` blocked by loop state before any gate ran
-(contract drift, an empty tracker, pending rows, an unconverged audit). A
+(contract drift, a drifted pinned file, an empty tracker, pending rows, an
+unconverged audit). A
 timed-out gate reports 124 (the coreutils timeout convention): a killed gate
 has no exit code of its own, the single exception to verbatim propagation.
 Because gates may themselves exit 2 or 3, the exit code is a best-effort
@@ -17,6 +18,7 @@ failures emit reason "gate failed" with a `results` array.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -55,9 +57,11 @@ from goalloop.model import (
     locked_digest_from_events,
     loop_lock,
     parse_audit_rounds,
+    pin_drift,
     rebuild_audit_log,
     tracker_template,
     waves_summary,
+    write_charter_pins,
 )
 
 _R_WAVE_RE: Final = re.compile(r"^R(\d+)$")
@@ -167,11 +171,72 @@ def _contract_state(charter: Charter, paths: LoopPaths) -> dict[str, Any]:
         # never fatal — the tracker, not history, is the execution source of
         # truth, so a damaged history must not brick the loop.
         "history_quarantined": [entry["line"] for entry in quarantined],
+        # Pin state is reported everywhere but blocks only `goal` — the same
+        # reported-not-blocking treatment `gate` gives contract drift.
+        "pins": {
+            "declared": len(charter.pins),
+            "drifted": [entry["path"] for entry in pin_drift(charter, paths)],
+        },
     }
+
+
+def _hashed_pins(paths: LoopPaths, pin_files: list[str]) -> dict[str, str]:
+    """Hash `--pin-files` arguments into a {root-relative path: sha256} map.
+
+    Paths resolve against the loop root and must stay inside it: absolute
+    paths, escapes (`..` or symlinks out of the root), and missing files are
+    validation errors naming the offending path — a pin the loop root does
+    not contain could never be checked at goal time.
+    """
+    root = paths.root.resolve()
+    pins: dict[str, str] = {}
+    for raw in pin_files:
+        if Path(raw).is_absolute():
+            raise ValueError(
+                f"Pin path {raw!r} must be loop-root-relative, not absolute."
+            )
+        resolved = (root / raw).resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"Pin path {raw!r} escapes the loop root {root}.")
+        if not resolved.is_file():
+            raise ValueError(
+                f"Pin path {raw!r} does not exist under the loop root "
+                "(or is not a regular file)."
+            )
+        relative = resolved.relative_to(root).as_posix()
+        pins[relative] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    return pins
 
 
 def run_lock(args: argparse.Namespace) -> int:
     paths = _paths(args)
+    pin_files = cast("list[str] | None", args.pin_files)
+    clear_pins = bool(args.clear_pins)
+    if pin_files is not None or clear_pins:
+        pins = _hashed_pins(paths, pin_files) if pin_files is not None else None
+        load_charter(paths)  # never rewrite a charter that does not parse
+        # Rewriting the charter and recording the lock is one transaction
+        # under the loop lock; the lock event carries the pins as provenance
+        # (locked_contract_digest still reads only event/contract_digest).
+        with loop_lock(paths):
+            write_charter_pins(paths, pins)
+            digest = contract_digest(load_charter(paths))
+            previous = locked_contract_digest(paths)
+            append_history(
+                paths,
+                {"event": "lock", "contract_digest": digest, "pins": pins or {}},
+                lock=False,
+            )
+        _emit(
+            {
+                "ok": True,
+                "contract_digest": digest,
+                "previous": previous,
+                "changed": previous != digest,
+                "pins": pins or {},
+            }
+        )
+        return 0
     digest = contract_digest(load_charter(paths))
     previous = locked_contract_digest(paths)
     append_history(paths, {"event": "lock", "contract_digest": digest})
@@ -321,6 +386,32 @@ def run_goal(args: argparse.Namespace) -> int:
                 "contract": contract,
                 "next": "The charter's name/gates/audit policy changed after the "
                 "last lock. Re-lock intentionally with goalloop lock.",
+            }
+        )
+        return EXIT_GOAL_BLOCKED
+    drifted_pins = pin_drift(charter, paths)
+    if drifted_pins:
+        # The named-drift failure mode of referent pinning: a pinned file's
+        # bytes moved after the lock (e.g. a gutted gate script), which the
+        # command-string digest alone cannot see.
+        append_history(
+            paths,
+            {
+                "event": "goal",
+                "ok": False,
+                "reason": "pinned file drifted",
+                "pins": [entry["path"] for entry in drifted_pins],
+                "contract_digest": digest,
+            },
+        )
+        _emit(
+            {
+                "ok": False,
+                "reason": "pinned file drifted",
+                "pins": drifted_pins,
+                "next": "A pinned file changed after lock. If intentional, "
+                "re-lock with goalloop lock --pin-files ...; otherwise "
+                "restore the file's original bytes.",
             }
         )
         return EXIT_GOAL_BLOCKED
@@ -906,8 +997,25 @@ def register_goalloop_commands(
 
     lock = subparsers.add_parser(
         "lock",
-        help="Record the current charter contract (name/gates/audit policy) "
-        "digest as the locked definition of done.",
+        help="Record the current charter contract (name/gates/audit policy/"
+        "pinned file hashes) digest as the locked definition of done.",
+    )
+    pin_group = lock.add_mutually_exclusive_group()
+    pin_group.add_argument(
+        "--pin-files",
+        nargs="+",
+        metavar="PATH",
+        default=None,
+        help="Replace the charter's pinned-file manifest with these "
+        "loop-root-relative files: their sha256 content hashes join the "
+        "contract digest (only when set — existing charters keep their "
+        "digests), and goal blocks with named drift when a pinned file "
+        "changes after the lock.",
+    )
+    pin_group.add_argument(
+        "--clear-pins",
+        action="store_true",
+        help="Remove the charter's pinned-file manifest before locking.",
     )
     _add_root(lock)
     _set(lock, run_lock)

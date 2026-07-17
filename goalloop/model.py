@@ -21,7 +21,7 @@ from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Final, cast
 
 import yaml
@@ -60,6 +60,8 @@ GATE_TIMEOUT_EXIT_CODE: Final = 124
 # harness or agent explicitly; USER is the ambient fallback.
 ACTOR_ENV: Final = "GOALLOOP_ACTOR"
 REQUIREMENT_ID_RE: Final = re.compile(r"^[A-Z]+\d*-\d+$")
+# Charter pin values: full lowercase sha256 hex of the pinned file's bytes.
+_PIN_SHA256_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 _TRACKER_HEADER_CELLS: Final = ("ID", "Requirement", "Verify", "Status", "Notes")
 WAVE_HEADER_RE: Final = re.compile(r"^##\s+Wave\s+(\S+)")
 _FRONTMATTER_RE: Final = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
@@ -89,6 +91,10 @@ class Charter:
     audit_convergence: str
     audit_notes: str | None
     body: str
+    # Opt-in referent pins: (loop-root-relative POSIX path, sha256 hex) pairs
+    # sorted by path. Empty means no pins declared — and only-when-set digest
+    # semantics keep pin-less charters at their pre-pinning digests.
+    pins: tuple[tuple[str, str], ...] = ()
 
     @property
     def audit_enabled(self) -> bool:
@@ -262,6 +268,7 @@ def load_charter(paths: LoopPaths) -> Charter:
                 f"integer (seconds), got {raw_timeout!r}."
             )
         gate_timeout_sec = raw_timeout
+    pins = _parse_charter_pins(payload.get("pins"))
     raw_audit = payload.get("audit")
     auditor: str | None = None
     max_rounds = 10
@@ -311,7 +318,93 @@ def load_charter(paths: LoopPaths) -> Charter:
         audit_convergence=convergence,
         audit_notes=notes,
         body=text[match.end() :],
+        pins=pins,
     )
+
+
+def _parse_charter_pins(raw_pins: object) -> tuple[tuple[str, str], ...]:
+    """Parse the charter's optional top-level ``pins`` mapping, fail-closed.
+
+    Keys must be non-empty loop-root-relative POSIX paths (absolute paths and
+    ``..`` segments are rejected here; symlink escapes are caught at use time
+    by :func:`pin_drift`, since parsing has no filesystem context). Values
+    must be full 64-character lowercase sha256 hex digests of the file bytes.
+    An empty mapping is rejected rather than read as "no pins" — a pins key
+    that does not pin anything is ambiguous, never silently ignored.
+    """
+    if raw_pins is None:
+        return ()
+    if not isinstance(raw_pins, dict) or not raw_pins:
+        raise ValueError(
+            f"{CHARTER_FILENAME} pins must be a non-empty mapping of "
+            "loop-root-relative path -> sha256 hex; remove the key to unpin."
+        )
+    entries: list[tuple[str, str]] = []
+    for raw_path, raw_sha in cast(dict[object, object], raw_pins).items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(
+                f"{CHARTER_FILENAME} pin paths must be non-empty strings, "
+                f"got {raw_path!r}."
+            )
+        parts = PurePosixPath(raw_path).parts
+        if PurePosixPath(raw_path).is_absolute() or ".." in parts:
+            raise ValueError(
+                f"{CHARTER_FILENAME} pin path {raw_path!r} must be "
+                "loop-root-relative without '..' segments."
+            )
+        if not isinstance(raw_sha, str) or not _PIN_SHA256_RE.match(raw_sha):
+            raise ValueError(
+                f"{CHARTER_FILENAME} pin for {raw_path!r} must be a "
+                "64-character lowercase sha256 hex digest of the file "
+                f"bytes, got {raw_sha!r}."
+            )
+        entries.append((raw_path, raw_sha))
+    return tuple(sorted(entries))
+
+
+def write_charter_pins(paths: LoopPaths, pins: Mapping[str, str] | None) -> None:
+    """Replace (or with ``None``, remove) the charter's pins mapping.
+
+    Only the YAML frontmatter is rewritten — the prose body is preserved
+    byte-exact. YAML comments inside the frontmatter are not preserved by
+    this rewrite (the mapping round-trips through ``yaml.safe_load`` /
+    ``safe_dump``); goalloop-written frontmatter never carries any. The write
+    itself is atomic; callers mutating loop state hold the loop lock.
+    """
+    text = paths.charter.read_text(encoding="utf-8")
+    match = _FRONTMATTER_RE.match(text)
+    if match is None:
+        raise ValueError(f"{CHARTER_FILENAME} must start with YAML frontmatter.")
+    raw = yaml.safe_load(match.group(1))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{CHARTER_FILENAME} frontmatter must be a mapping.")
+    frontmatter = cast(dict[str, Any], raw)
+    if pins is None:
+        frontmatter.pop("pins", None)
+    else:
+        frontmatter["pins"] = {path: pins[path] for path in sorted(pins)}
+    rendered = yaml.safe_dump(frontmatter, sort_keys=False).strip()
+    atomic_write_text(paths.charter, f"---\n{rendered}\n---\n{text[match.end() :]}")
+
+
+def pin_drift(charter: Charter, paths: LoopPaths) -> list[dict[str, str | None]]:
+    """Pinned files whose bytes no longer match the charter's recorded hashes.
+
+    Each entry is ``{"path", "expected", "actual"}`` where ``actual`` is
+    ``None`` when the file is missing — or when its resolution escapes the
+    loop root (a pinned path swapped for an escaping symlink is drift even if
+    the target bytes match: the referent changed, fail-closed).
+    """
+    drifted: list[dict[str, str | None]] = []
+    root = paths.root.resolve()
+    for path, expected in charter.pins:
+        candidate = (root / path).resolve()
+        actual: str | None = None
+        if candidate.is_relative_to(root) and candidate.is_file():
+            actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        if actual != expected:
+            drifted.append({"path": path, "expected": expected, "actual": actual})
+    return drifted
 
 
 def load_requirements(paths: LoopPaths) -> list[Requirement]:
@@ -582,6 +675,12 @@ def contract_digest(charter: Charter) -> str:
     # recorded drift + re-lock, never a silent change.
     if charter.gate_timeout_sec is not None:
         payload["gate_timeout_sec"] = charter.gate_timeout_sec
+    # Same only-when-set rule again: pins join the digest only when declared,
+    # so charters locked before referent pinning existed keep bit-identical
+    # digests; adding, editing, or removing pins on a locked charter is a
+    # recorded drift + re-lock, never a silent change.
+    if charter.pins:
+        payload["pins"] = {path: sha for path, sha in charter.pins}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

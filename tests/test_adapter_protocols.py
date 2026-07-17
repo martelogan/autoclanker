@@ -501,6 +501,28 @@ def test_goalloop_adapter_maps_gate_failures_and_refuses_contract_drift(
 
 
 @covers("M4-008")
+def test_goalloop_adapter_refuses_pinned_file_drift(tmp_path: Path) -> None:
+    """A drifted pinned referent is refused before any gate runs, mirroring
+    the loop's own goal-time named-drift block."""
+    _scaffold_goalloop_loop(tmp_path)
+    script = tmp_path / "probe.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    assert (
+        goalloop_main(["lock", "--pin-files", "probe.sh", "--root", str(tmp_path)]) == 0
+    )
+    adapter = load_adapter(_goalloop_loop_config(tmp_path))
+    registry = adapter.build_registry()
+
+    script.write_text("#!/bin/sh\n# gutted\nexit 0\n", encoding="utf-8")
+    with pytest.raises(AdapterFailure, match="probe.sh"):
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_pin_drift",
+            genotype=registry.default_genotype(),
+        )
+
+
+@covers("M4-008")
 def test_goalloop_adapter_flags_absent_metrics_as_failure(tmp_path: Path) -> None:
     """Gates that pass without printing metrics are a recorded failure.
 

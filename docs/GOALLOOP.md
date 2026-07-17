@@ -15,10 +15,10 @@ are commodity; the contract below is the durable part.
 
 | File | Role |
 | --- | --- |
-| `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional top-level `gate_timeout_sec` — a positive integer per-gate wall-clock budget in seconds — and optional `audit: {auditor, max_rounds, convergence, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy. |
+| `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional top-level `gate_timeout_sec` — a positive integer per-gate wall-clock budget in seconds — optional top-level `pins` — a mapping of loop-root-relative POSIX path → 64-char lowercase sha256 hex of the file bytes, normally written by `goalloop lock --pin-files` — and optional `audit: {auditor, max_rounds, convergence, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy — and malformed pins (non-mapping, empty mapping, absolute or `..` paths, non-hex values) fail closed the same way. |
 | `goalloop.tracker.md` | Single source of execution state: wave-grouped requirement rows `| ID | Requirement | Verify | Status | Notes |`. IDs must match `<WAVE>-<NUMBER>` (uppercase wave token with optional trailing digits, dash, digits — e.g. `A-01`, `B2-03`, `R1-02`); malformed IDs are a hard error, never silently skipped, and `R<N>` waves are reserved for audit ingestion. Status vocabulary: `todo`, `doing`, `done`, `blocked`, `dropped` (dropped requires a reason in Notes). Duplicate IDs are rejected. |
 | `goalloop.audit.md` | Append-only adversarial audit log: `## Round N` sections with `- CONFIRMED [R<N>-XX] …` and `- REFUTED <title>: <proof>` lines. Headers written by `audit ingest` carry provenance — `## Round N — findings sha256:<12 hex> — <ts> by <actor>` — where the truncated findings digest is the idempotency key; legacy plain `## Round N` headers still parse. Duplicate round numbers are a hard error (they would double-count convergence); `goalloop repair --apply` merges them. Round sections must be contiguous from 1 (`1, 2, 3, …` in file order); violations are validation errors — convergence reads only the last round, so a hand-appended out-of-sequence section (e.g. an empty `## Round 99`) would otherwise silently converge any policy. Every log the CLI ever wrote is contiguous by construction, so no legitimate legacy log can fail this check. Residual, stated honestly: a *contiguous* forged round (a hand-written `## Round N+1`) is not detectable by parsing alone. |
-| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `tracker has no requirements` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. Malformed lines (unparseable JSON, or valid JSON that is not an object) are quarantined and reported in every status/gate/goal payload (`contract.history_quarantined`, 1-indexed line numbers), never fatal — the tracker, not history, is the execution source of truth, and the surviving init/lock events still enforce contract drift. |
+| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `pinned file drifted` \| `tracker has no requirements` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. Malformed lines (unparseable JSON, or valid JSON that is not an object) are quarantined and reported in every status/gate/goal payload (`contract.history_quarantined`, 1-indexed line numbers), never fatal — the tracker, not history, is the execution source of truth, and the surviving init/lock events still enforce contract drift. |
 | `goalloop.lock` | Advisory lock file (`flock`, bounded 10s wait) serializing concurrent loop writers — e.g. two audit ingests racing. Created on demand; add it to `.gitignore`; safe to delete when no goalloop process is running. |
 
 ## Commands
@@ -27,7 +27,8 @@ All commands are non-interactive, take `--root` (default `.`), print JSON to
 stdout (except `handoff` and `audit prompt`, whose text output is the
 artifact), and use exit codes: 0 success; 1 `assert` not met; 2 validation
 error; 3 `goal` blocked by loop state before any gate ran (contract drifted,
-tracker has no requirements, requirements pending, audit not converged); gate
+pinned file drifted, tracker has no requirements, requirements pending,
+audit not converged); gate
 exit codes propagate verbatim through both `gate` and `goal`. Because a gate
 may itself exit 2 or 3, the exit code is a best-effort classification and the
 JSON payload is authoritative: validation errors emit `{"ok": false, "error":
@@ -61,18 +62,28 @@ harness drivers rely on. Also available as `autoclanker goalloop …`.
   has no exit code of its own. The same budget and convention apply wherever
   gates run, including `goalloop goal`. Every run appends a `gate` history
   event (`ok`, `exit_code`, plus the ts/actor stamps).
-- `goalloop lock` — record the current charter contract digest (sha256 over
-  name, gates, gate timeout, and audit policy — the prose body is excluded) as the locked
-  definition of done. `init` locks automatically; after any intentional
-  contract edit, re-lock. This mirrors the bayes-layer eval contract: eval
-  results with a mismatched contract are rejected, and here a drifted
-  contract blocks `goal` until re-locked — moving the goalposts mid-loop is
-  always an explicit, history-recorded act.
+- `goalloop lock [--pin-files PATH ... | --clear-pins]` — record the current
+  charter contract digest (sha256 over name, gates, gate timeout, audit
+  policy, and any pinned file hashes — the prose body is excluded) as the
+  locked definition of done. `init` locks automatically; after any
+  intentional contract edit, re-lock. This mirrors the bayes-layer eval
+  contract: eval results with a mismatched contract are rejected, and here a
+  drifted contract blocks `goal` until re-locked — moving the goalposts
+  mid-loop is always an explicit, history-recorded act. `--pin-files`
+  replaces the charter's entire `pins` manifest with the named
+  loop-root-relative files (hashed at lock time; the lock history event
+  records the pins as provenance); `--clear-pins` removes it. Absolute
+  paths, paths escaping the loop root, and missing files are validation
+  errors (exit 2, nothing written). Rewriting the pins re-renders the
+  charter frontmatter (YAML comments there are not preserved; the prose body
+  is byte-exact).
 - `goalloop goal` — the completion check. Exit 0 only when: the charter
-  contract has not drifted from its lock, AND the tracker has at least one
+  contract has not drifted from its lock, AND no pinned file has drifted
+  from its recorded hash, AND the tracker has at least one
   row with every row `done` or `dropped`-with-reason, AND (if an auditor is
   configured) the audit has converged, AND every gate passes. Structural
-  blocks (drift, empty tracker, pending rows, unconverged audit) exit 3;
+  blocks (drift, pin drift, empty tracker, pending rows, unconverged audit)
+  exit 3;
   a failing gate propagates its own exit code verbatim, with the JSON
   `reason` field as the authoritative discriminator. An empty tracker is a
   block, never a vacuous pass — zero rows must not read as "goal met".
@@ -152,6 +163,31 @@ changes the digest: `goal` and the autoclanker `goalloop` adapter refuse with
 always a recorded contract change, never a silent one. When the charter does
 not set it, the environmental `GOALLOOP_GATE_TIMEOUT_SEC` default is
 digest-neutral: tuning it never moves the contract.
+
+**Referent pinning (`pins` / `lock --pin-files`):** the contract digest
+hashes gate command *strings*, so gutting a locked gate script
+(`./check.sh: exit 1` → `exit 0`) is invisible to the lock — digest
+identical, `drifted: false`, `goal` passes. Referent pinning closes that
+hole, opt-in: `goalloop lock --pin-files check.sh …` records each file's
+sha256 content hash in the charter's `pins` mapping, and the pins join the
+contract digest **only when set** — the same only-when-set rule as
+`gate_timeout_sec`, so every charter without pins keeps its pre-pinning
+digest bit-for-bit (frozen digest-vector tests enforce this mechanically).
+At goal time every pinned file is re-hashed: any mismatch blocks with exit
+3, reason `pinned file drifted`, naming each drifted path with its expected
+and actual hash (`actual: null` for a missing file, or one whose resolution
+escapes the loop root — a symlink swap is drift even when the target bytes
+match). `status` and `gate` report pin state without blocking
+(`contract.pins.declared` / `contract.pins.drifted`), consistent with how
+they report contract drift. Editing or removing `pins` by hand is ordinary
+recorded drift: `goal` blocks until an explicit re-lock. Version skew is
+explicit, never silent: an **old** goalloop binary reading a pinned charter
+ignores the unknown top-level key, computes the pin-less digest, sees it
+differ from the locked pin-inclusive digest, and blocks `goal` with the
+existing "contract drifted … re-lock intentionally" message — fail-closed
+and recorded. Residual, stated honestly: pinning covers only the files you
+name; a gate's transitive dependencies (interpreters, imported modules)
+remain unpinned unless listed.
 
 ## The loop protocol (what makes it deterministic)
 
@@ -266,7 +302,8 @@ git behave differently under isolation than in place. The two lock systems
 compose: the session's eval contract
 rejects results from a changed adapter surface, and the adapter refuses to
 evaluate at all while the loop's own charter contract is drifted from its
-lock. Beliefs about which approaches are risky or promising flow through the
+lock — or while any pinned file has drifted from its recorded hash (the
+refusal names the drifted paths). Beliefs about which approaches are risky or promising flow through the
 ordinary belief → posterior → suggest pipeline; the loop supplies the durable
 definition of green. See `examples/adapters/goalloop.local.yaml`.
 

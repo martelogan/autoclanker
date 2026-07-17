@@ -33,7 +33,12 @@ Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop �
    `goalloop goal` until re-locked. The `gate_timeout_sec` charter key joins
    the digest only when set, so loops locked before it existed never drift
    from an upgrade alone; without it, the `GOALLOOP_GATE_TIMEOUT_SEC`
-   environment variable (default 3600) applies digest-neutrally.
+   environment variable (default 3600) applies digest-neutrally. Pin gate
+   scripts with `goalloop lock --pin-files check.sh …` so gutting a script
+   is named drift, not silent green: the files' content hashes join the
+   digest (only when set, same rule), `goalloop goal` blocks with exit 3 and
+   reason `pinned file drifted` when a pinned file changes, and
+   `--clear-pins` removes the manifest — both are recorded contract changes.
 2. **Enumerate requirements.** Replace the skeleton in `goalloop.tracker.md`
    with wave-grouped rows (`A-01`, `A-02`, … `B-01`): one checkable
    requirement per row, each with a deterministic Verify command. IDs must
@@ -103,7 +108,8 @@ contract choice). See docs/GOALLOOP.md and
   audit event is stamped with a UTC timestamp and that actor.
 - Never weaken gates or audit policy to make `goal` pass — that is contract
   drift; if a change is genuinely warranted, make it and `goalloop lock` it
-  as a visible, deliberate act.
+  as a visible, deliberate act. The same goes for pinned files: restore the
+  bytes or re-lock with `--pin-files`, never delete the pin to get green.
 - Flip tracker rows and land the code in the SAME commit.
 - `dropped` requires a reason in Notes; duplicate IDs are rejected.
 - Stop conditions from the charter override everything else.

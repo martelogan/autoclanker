@@ -56,6 +56,7 @@ from goalloop.model import (
     load_charter,
     load_requirements,
     locked_contract_digest,
+    pin_drift,
 )
 
 GOALLOOP_METRICS_PREFIX = "GOALLOOP_METRICS="
@@ -307,6 +308,15 @@ class GoalloopAdapter:
                 "The goal loop's charter contract drifted from its lock; "
                 "refusing to evaluate against a moved definition of green. "
                 "Re-lock intentionally with `goalloop lock`."
+            )
+        drifted_pins = pin_drift(charter, run_paths)
+        if drifted_pins:
+            names = ", ".join(str(entry["path"]) for entry in drifted_pins)
+            raise AdapterFailure(
+                f"Pinned file(s) drifted from the goal loop's lock: {names}. "
+                "Refusing to evaluate against modified referents; restore "
+                "the files or re-lock intentionally with "
+                "`goalloop lock --pin-files ...`."
             )
         contract = self.capture_eval_contract()
 
