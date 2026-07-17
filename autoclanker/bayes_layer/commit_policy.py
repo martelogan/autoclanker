@@ -57,6 +57,10 @@ def recommend_commit(
         )
     best = ranked_candidates[0]
     predicted_gain = best.predicted_utility - incumbent
+    # Predictive uncertainty is now epistemic (posterior covariance plus
+    # explicit unmodeled-feature prior variance), so it can honestly fall
+    # below 0.2 — the guard below is reachable, no longer dead code. The gate
+    # itself is rebuilt on the joint-posterior contrast in a follow-up item.
     gain_probability = _sigmoid(
         predicted_gain / max(best.uncertainty, 0.2),
     )

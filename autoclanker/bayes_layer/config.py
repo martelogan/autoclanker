@@ -112,6 +112,9 @@ class ObjectiveSurrogateConfig:
     include_active_gene_count: bool
     include_metadata_features: bool
     max_pair_features: int
+    observation_noise_floor: float
+    observation_noise_default: float
+    observation_noise_prior_count: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +234,10 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
         objective_mapping.get("surrogate"),
         "objective.surrogate",
     )
+    observation_noise_mapping = _require_mapping(
+        objective_surrogate_mapping.get("observation_noise"),
+        "objective.surrogate.observation_noise",
+    )
     feasibility_mapping = _require_mapping(document.get("feasibility"), "feasibility")
     feasibility_surrogate_mapping = _require_mapping(
         feasibility_mapping.get("surrogate"),
@@ -307,6 +314,13 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
             ),
             max_pair_features=_require_int(
                 objective_surrogate_mapping, "max_pair_features"
+            ),
+            observation_noise_floor=_require_float(observation_noise_mapping, "floor"),
+            observation_noise_default=_require_float(
+                observation_noise_mapping, "default"
+            ),
+            observation_noise_prior_count=_require_float(
+                observation_noise_mapping, "prior_count"
             ),
         ),
         feasibility_surrogate=FeasibilitySurrogateConfig(

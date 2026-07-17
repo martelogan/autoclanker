@@ -31,6 +31,10 @@ objective:
     include_active_gene_count: true
     include_metadata_features: true
     max_pair_features: 200
+    observation_noise:
+      floor: 1.0e-4
+      default: 0.25
+      prior_count: 2.0
 feasibility:
   surrogate:
     kind: bayesian_logistic

@@ -9,7 +9,11 @@ from statistics import fmean
 
 import numpy
 
-from autoclanker.bayes_layer.config import BayesLayerConfig, load_bayes_layer_config
+from autoclanker.bayes_layer.config import (
+    BayesLayerConfig,
+    ObjectiveSurrogateConfig,
+    load_bayes_layer_config,
+)
 from autoclanker.bayes_layer.feature_encoder import (
     aggregate_eval_results,
     encode_candidate,
@@ -29,8 +33,6 @@ from autoclanker.bayes_layer.types import (
 
 _DEFAULT_PRIOR_VARIANCE = 1.5**2
 _MIN_PRIOR_VARIANCE = 0.05
-_MIN_OBSERVATION_NOISE = 0.25
-_BASE_PREDICTION_VARIANCE = 0.05
 _FIT_JITTER_STEPS = (0.0, 1.0e-8, 1.0e-6, 1.0e-4)
 _SAMPLE_JITTER_STEPS = (0.0, 1.0e-10, 1.0e-8, 1.0e-6)
 _MAX_CONDITION_NUMBER = 1.0e9
@@ -201,15 +203,59 @@ def _sorted_feature_names(
     return tuple(sorted(feature_names))
 
 
+def _pooled_observation_noise(
+    aggregates: Sequence[AggregatedObservation],
+    *,
+    config: ObjectiveSurrogateConfig,
+) -> float:
+    """Pooled replicate variance across aggregates with two or more rows.
+
+    ``sigma2_pool = SUM (n_a - 1) * s2_a / SUM (n_a - 1)`` over aggregates
+    carrying replicate evidence (``objective_count >= 2``, matching the rows
+    that produced ``utility_variance``). When no aggregate has replicates the
+    configured cold-start default keeps the estimate conservative.
+    """
+
+    weighted_sum = 0.0
+    dof_sum = 0.0
+    for aggregate in aggregates:
+        dof = float(aggregate.objective_count - 1)
+        if dof <= 0.0:
+            continue
+        weighted_sum += dof * float(aggregate.utility_variance)
+        dof_sum += dof
+    if dof_sum <= 0.0:
+        return config.observation_noise_default
+    return weighted_sum / dof_sum
+
+
 def _observation_precision(
     utility_variance: float,
     count: int,
+    *,
+    sigma2_pool: float,
+    config: ObjectiveSurrogateConfig,
 ) -> float:
-    variance = max(
-        _MIN_OBSERVATION_NOISE,
-        float(utility_variance) + (0.05 / max(float(count), 1.0)),
-    )
-    return max(float(count), 1.0) / variance
+    """Precision of an aggregate's mean utility under replicate-informed noise.
+
+    The per-aggregate noise shrinks the observed replicate variance toward the
+    pooled estimate with ``observation_noise_prior_count`` pseudo-replicates
+    and applies the configurable floor. Single-observation aggregates land on
+    ``max(floor, sigma2_pool)``, so precision is always finite.
+    """
+
+    effective_count = max(float(count), 1.0)
+    degrees_of_freedom = effective_count - 1.0
+    prior_count = config.observation_noise_prior_count
+    denominator = degrees_of_freedom + prior_count
+    if denominator <= 0.0:
+        shrunk_variance = sigma2_pool
+    else:
+        shrunk_variance = (
+            (degrees_of_freedom * float(utility_variance)) + (prior_count * sigma2_pool)
+        ) / denominator
+    variance = max(config.observation_noise_floor, shrunk_variance)
+    return effective_count / variance
 
 
 def _heuristic_fit_objective_surrogate(
@@ -230,6 +276,11 @@ def _heuristic_fit_objective_surrogate(
     )
     baseline = fmean(item.utility_mean for item in aggregates) if aggregates else 0.0
     prior_lookup = _prior_lookup(compiled_priors, era_state=era_state)
+    sigma2_pool = _pooled_observation_noise(
+        aggregates,
+        config=config.objective_surrogate,
+    )
+    noise_floor = config.objective_surrogate.observation_noise_floor
     feature_samples: dict[str, list[float]] = {}
     feature_support: Counter[str] = Counter()
     for aggregate, encoded in iter_feature_memberships(
@@ -269,8 +320,12 @@ def _heuristic_fit_objective_surrogate(
             posterior_precision = prior_precision
             posterior_mean = prior_mean
         else:
+            # Parity with the exact backend: the pooled replicate estimate is
+            # a lower bound alongside the shared configurable floor, so the
+            # two backends cannot diverge below it.
             observation_noise = max(
-                _MIN_OBSERVATION_NOISE,
+                noise_floor,
+                sigma2_pool,
                 fmean((sample - baseline) ** 2 for sample in samples),
             )
             posterior_precision = prior_precision + (support / observation_noise)
@@ -379,11 +434,14 @@ def fit_objective_surrogate(
         prior_precision_vector[index] = prior_precision
         prior_variances[feature_name] = prior_variance
 
+    sigma2_pool = _pooled_observation_noise(
+        aggregates,
+        config=active_config.objective_surrogate,
+    )
     design_rows: list[numpy.ndarray] = []
     centered_utilities: list[float] = []
     observation_precisions: list[float] = []
     support_counter: Counter[str] = Counter()
-    observed_noises: list[float] = []
     for aggregate, encoded in iter_feature_memberships(
         aggregates,
         registry=registry,
@@ -394,9 +452,13 @@ def fit_objective_surrogate(
             continue
         design_rows.append(vector)
         centered_utilities.append(float(aggregate.utility_mean - baseline))
-        precision = _observation_precision(aggregate.utility_variance, aggregate.count)
+        precision = _observation_precision(
+            aggregate.utility_variance,
+            aggregate.objective_count,
+            sigma2_pool=sigma2_pool,
+            config=active_config.objective_surrogate,
+        )
         observation_precisions.append(precision)
-        observed_noises.append(max(_MIN_OBSERVATION_NOISE, aggregate.count / precision))
         for feature_name, index in feature_index.items():
             if vector[index] != 0.0:
                 support_counter[feature_name] += aggregate.count
@@ -512,13 +574,19 @@ def fit_objective_surrogate(
             tuple(float(value) for value in row) for row in covariance.tolist()
         ),
         aggregate_count=len(aggregates),
+        # Sum of per-aggregate precisions; with replicate-informed noise this
+        # scales with 1/noise, so replicated sessions report values orders of
+        # magnitude above the raw observation count (diagnostic only).
         effective_observation_count=float(sum(observation_precision_vector))
         if observation_precisions
         else 0.0,
         condition_number=condition_number,
         used_jitter=used_jitter,
-        observation_noise=(
-            fmean(observed_noises) if observed_noises else _MIN_OBSERVATION_NOISE
+        # The honest pooled replicate-noise estimate (floored), not a mean of
+        # per-row noises.
+        observation_noise=max(
+            active_config.objective_surrogate.observation_noise_floor,
+            sigma2_pool,
         ),
     )
 
@@ -545,6 +613,33 @@ def _posterior_pair_whitelist(
     }
 
 
+def _unmodeled_main_effect_variance(
+    candidate: EncodedCandidate,
+    known_features: set[str],
+) -> float:
+    """A-priori variance from main effects the posterior has never modeled.
+
+    Every concrete gene-state main effect in the candidate's genotype that is
+    absent from the posterior's feature set is an unmodeled,
+    a-priori-independent coefficient with the default prior variance. Two
+    deliberate exclusions: pair effects screened out by the pair whitelist
+    contribute nothing (excluded by design, not out of ignorance of the
+    mains), and inferred family-overlay features contribute nothing (they are
+    deterministic functions of the concrete genotype, so their effect is
+    aliased with the implying mains and counting them would double-count the
+    same ignorance). The term is exactly zero for candidates whose every gene
+    state is modeled, so predictive uncertainty honestly collapses to the
+    epistemic ``x^T Sigma x`` and shrinks as data accrues.
+    """
+
+    unmodeled_count = sum(
+        1
+        for ref in candidate.genotype
+        if f"main:{ref.gene_id}={ref.state_id}" not in known_features
+    )
+    return _DEFAULT_PRIOR_VARIANCE * float(unmodeled_count)
+
+
 def predict_utility(
     candidate: EncodedCandidate,
     *,
@@ -565,14 +660,18 @@ def predict_utility(
         covariance = numpy.asarray(posterior.posterior_covariance, dtype=float)
         predicted_delta = float(vector @ mean_vector)
         predictive_variance = float(vector @ covariance @ vector)
+        predictive_variance += _unmodeled_main_effect_variance(
+            candidate,
+            set(posterior.feature_order),
+        )
         return (
             posterior.baseline_utility + predicted_delta,
-            math.sqrt(max(_BASE_PREDICTION_VARIANCE + predictive_variance, 0.0)),
+            math.sqrt(max(predictive_variance, 0.0)),
         )
 
     feature_lookup = _posterior_feature_lookup(posterior)
     mean = posterior.baseline_utility
-    variance = _BASE_PREDICTION_VARIANCE
+    variance = _unmodeled_main_effect_variance(candidate, set(feature_lookup))
     for feature_name in candidate.main_effects + candidate.pair_effects:
         feature = feature_lookup.get(feature_name)
         if feature is None:

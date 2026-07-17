@@ -321,9 +321,22 @@ Requirements:
   honestly;
 - use only explicit main effects, screened pair effects, and compact metadata
   features already present in the design;
+- estimate observation noise from replicate variance: pool replicate variance
+  across aggregates, shrink each aggregate's noise toward the pooled estimate
+  with a configurable prior pseudo-count, and apply a configurable floor
+  (`objective.surrogate.observation_noise` in the config) — never a hardcoded
+  noise clamp. Single-observation aggregates inherit the floored pooled
+  estimate so precision stays finite, and the recorded posterior observation
+  noise is the floored pooled estimate itself;
+- keep predictive uncertainty epistemic: posterior covariance plus explicit
+  unmodeled-feature prior variance (the default prior variance for each
+  concrete gene-state main effect absent from the fitted feature set); no
+  constant variance floors. Uncertainty must collapse toward zero for fully
+  modeled, heavily replicated candidates and stay large for candidates
+  touching never-modeled genes;
 - record additive diagnostics including backend choice, condition number,
-  observation count, effective observation count, and fallback reason when the
-  exact path is abandoned;
+  observation count, effective observation count, observation noise, and
+  fallback reason when the exact path is abandoned;
 - keep unresolved free text metadata-only unless it already canonicalized into
   typed beliefs.
 

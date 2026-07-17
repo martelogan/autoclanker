@@ -371,6 +371,9 @@ def rank_candidates(
         rationale: list[str] = []
         if valid_probability >= 0.8:
             rationale.append("high feasibility")
+        # Uncertainties are honest now (epistemic covariance + unmodeled-main
+        # prior variance, no constant floor): fully modeled candidates fall
+        # well below this threshold while never-modeled ones exceed it.
         if uncertainty >= 0.6:
             rationale.append("informative uncertainty")
         if predicted_utility >= objective_posterior.baseline_utility:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,7 +23,10 @@ from autoclanker.bayes_layer.feature_encoder import aggregate_eval_results
 from autoclanker.bayes_layer.posterior_graph import build_posterior_graph
 from autoclanker.bayes_layer.query_policy import suggest_queries
 from autoclanker.bayes_layer.surrogate_feasibility import fit_feasibility_surrogate
-from autoclanker.bayes_layer.surrogate_objective import fit_objective_surrogate
+from autoclanker.bayes_layer.surrogate_objective import (
+    encode_and_score_candidate,
+    fit_objective_surrogate,
+)
 from autoclanker.bayes_layer.types import (
     CompiledPriorBundle,
     FeasibilityPosterior,
@@ -215,6 +220,142 @@ def test_exact_objective_falls_back_to_heuristic_when_no_explicit_features_exist
     assert objective.feature_order == ()
     assert objective.features == ()
     assert objective.fallback_reason == "exact_joint_linear_no_features"
+
+
+def test_observation_noise_tracks_replicate_variance() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    genotype = _candidate_with_overrides(adapter, optim_lr="matcher_compiled")
+    observations = tuple(
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id=f"replicate_{seed}",
+            genotype=genotype,
+            seed=seed,
+        )
+        for seed in (1, 2, 3)
+    )
+
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=EraState(era_id="era_003", observation_count=len(observations)),
+    )
+
+    assert objective.backend == "exact_joint_linear"
+    assert objective.observation_noise is not None
+    assert objective.observation_noise < 0.01
+    assert objective.observation_noise >= 1.0e-4
+
+
+def test_observation_noise_floor_is_configurable() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    genotype = _candidate_with_overrides(adapter, optim_lr="matcher_compiled")
+    observations = tuple(
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id=f"replicate_{seed}",
+            genotype=genotype,
+            seed=seed,
+        )
+        for seed in (1, 2, 3)
+    )
+    config = load_bayes_layer_config()
+    floored_config = replace(
+        config,
+        objective_surrogate=replace(
+            config.objective_surrogate,
+            observation_noise_floor=0.5,
+        ),
+    )
+
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=EraState(era_id="era_003", observation_count=len(observations)),
+        config=floored_config,
+    )
+
+    assert objective.backend == "exact_joint_linear"
+    assert objective.observation_noise == 0.5
+
+
+def test_single_observation_aggregates_get_finite_precision() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    observations = (
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="solo",
+            genotype=registry.default_genotype(),
+            seed=1,
+        ),
+    )
+
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=EraState(era_id="era_003", observation_count=1),
+    )
+
+    assert math.isfinite(objective.effective_observation_count)
+    assert objective.effective_observation_count > 0.0
+
+
+def test_prediction_uncertainty_shrinks_with_replication() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    pair_genotype = _candidate_with_overrides(
+        adapter,
+        optim_lr="matcher_compiled",
+        model_depth="plan_context_pair",
+    )
+    observations = tuple(
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id=f"pair_replicate_{seed}",
+            genotype=pair_genotype,
+            seed=seed,
+        )
+        for seed in (1, 2, 3, 4, 5, 6)
+    )
+
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=EraState(era_id="era_003", observation_count=len(observations)),
+    )
+    assert objective.backend == "exact_joint_linear"
+
+    _encoded, _mean, replicated_uncertainty = encode_and_score_candidate(
+        "pair_candidate",
+        pair_genotype,
+        registry=registry,
+        posterior=objective,
+    )
+    # Impossible pre-fix: the constant prediction-variance floor pinned
+    # uncertainty at >= sqrt(0.05) ~= 0.2236 regardless of replication.
+    assert replicated_uncertainty < 0.2
+
+    streaming_genotype = {ref.gene_id: ref for ref in registry.default_genotype()}
+    streaming_genotype["emit.summary"] = GeneStateRef(
+        gene_id="emit.summary",
+        state_id="summary_streaming",
+    )
+    _encoded, _mean, unobserved_uncertainty = encode_and_score_candidate(
+        "streaming_candidate",
+        tuple(streaming_genotype.values()),
+        registry=registry,
+        posterior=objective,
+    )
+    # Flipping a never-observed gene with no priors carries the unmodeled
+    # main-effect prior variance, so uncertainty stays honestly large.
+    assert unobserved_uncertainty >= 1.0
 
 
 @covers("M3-003")
