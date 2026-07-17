@@ -400,5 +400,41 @@
     "gate": "required",
     "description": "goalloop locks the charter's semantic contract (name, gates, audit policy) behind a recorded digest: prose edits stay free, but a drifted contract blocks the goal check until it is re-locked as an explicit, history-recorded act, mirroring the bayes-layer rule that eval results with a mismatched contract are rejected.",
     "status": "active"
+  },
+  {
+    "requirement_id": "M11-001",
+    "gate": "required",
+    "description": "Every subprocess execution in shipped packages runs under a bounded timeout; expiry maps to eval status timeout or goalloop's documented exit-124 convention, never an unbounded hang.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-002",
+    "gate": "required",
+    "description": "Whole-file session and goalloop state writes are atomic (temp file + os.replace); shared append-only logs are written as single advisory-locked appends.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-003",
+    "gate": "required",
+    "description": "Corrupt observation-log lines are quarantined to a sidecar and surfaced in session status; status and fit never fail because of a corrupt line.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-004",
+    "gate": "required",
+    "description": "Executions are idempotent: observations carry a content-derived run_id deduplicated on ingest, and goalloop audit ingestion is findings-digest idempotent and crash-resumable.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-005",
+    "gate": "required",
+    "description": "Every new observation records metric_provenance and truthful isolation metadata; failed-gate and non-real rows are excluded from objective aggregation while remaining visible to feasibility.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-006",
+    "gate": "required",
+    "description": "Destructive or contract-changing operations (session re-init, relock-contract, goalloop repair) require explicit flags and record timestamped, actor-attributed provenance events.",
+    "status": "active"
   }
 ]

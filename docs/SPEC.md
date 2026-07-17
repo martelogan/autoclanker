@@ -449,3 +449,33 @@ through a checkout path, an installed adapter module, or a runnable adapter comm
 If a local upstream path is configured, the adapter should be able to probe and use
 it. But checkout paths are optional, not mandatory. If the path is absent, the error
 must be explicit and optional tests must skip cleanly.
+
+## 7. Robustness playbook
+
+These six invariants are normative for every shipped package, present and
+future. They are encoded as the `M11` compliance-matrix family and enforced by
+`tests/test_robustness_playbook.py`; new subsystems must satisfy them from
+their first commit rather than retrofitting later.
+
+1. **Bounded subprocess timeouts.** Every subprocess execution in shipped
+   packages runs under a bounded timeout; expiry maps to eval status `timeout`
+   or goalloop's documented exit-124 convention, never an unbounded hang. An
+   AST test scans every subprocess call site in the shipped package trees with
+   a deliberately empty allowlist: fix the call site, never exempt it.
+2. **Atomic state writes.** Whole-file session and goalloop state writes are
+   atomic (temp file + `os.replace`); shared append-only logs are written as
+   single advisory-locked appends. State-writing modules route through the
+   shared primitives (`autoclanker/bayes_layer/atomic_io.py`, mirrored in
+   `goalloop/model.py`) instead of ad hoc `open()` calls.
+3. **Quarantine, never brick.** Corrupt observation-log lines are quarantined
+   to a sidecar and surfaced in session status; status and fit never fail
+   because of a corrupt line.
+4. **Idempotent executions.** Observations carry a content-derived `run_id`
+   deduplicated on ingest, and goalloop audit ingestion is findings-digest
+   idempotent and crash-resumable.
+5. **Honest provenance.** Every new observation records `metric_provenance`
+   and truthful isolation metadata; failed-gate and non-real rows are excluded
+   from objective aggregation while remaining visible to feasibility.
+6. **Explicit destructive acts.** Destructive or contract-changing operations
+   (session re-init, relock-contract, goalloop repair) require explicit flags
+   and record timestamped, actor-attributed provenance events.

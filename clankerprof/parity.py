@@ -22,6 +22,23 @@ from clankerprof.jsonio import parse_strict_json, parse_strict_yaml
 OPT_IN_ENV = "CLANKERPROF_REAL_PROFILE_PARITY"
 ROOT = Path(__file__).resolve().parents[1]
 
+# Bounded wall-clock budget for `cargo run` invocations. Generous because a
+# cold cargo cache compiles the whole crate graph first, but never unbounded:
+# a hung build must surface as an error, not a stuck parity run.
+CARGO_TIMEOUT_ENV = "CLANKERPROF_CARGO_TIMEOUT_SEC"
+DEFAULT_CARGO_TIMEOUT_SEC = 900.0
+
+
+def _cargo_timeout_sec() -> float:
+    raw = os.environ.get(CARGO_TIMEOUT_ENV)
+    if raw is None:
+        return DEFAULT_CARGO_TIMEOUT_SEC
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_CARGO_TIMEOUT_SEC
+    return value if value > 0 else DEFAULT_CARGO_TIMEOUT_SEC
+
 
 @contextlib.contextmanager
 def _pushd(path: Path) -> Generator[None]:
@@ -69,25 +86,32 @@ def _run_to_json(argv: list[str], output_path: Path) -> dict[str, Any]:
 def _run_rust_to_json(argv: list[str], output_path: Path) -> dict[str, Any]:
     if shutil.which("cargo") is None:
         raise ValueError("cargo is required for --check-rust-core.")
-    completed = subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--quiet",
-            "-p",
-            "clankerprof-core",
-            "--bin",
-            "clankerprof-rs",
-            "--",
-            *argv,
-            "--output",
-            str(output_path),
-        ],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    timeout_sec = _cargo_timeout_sec()
+    try:
+        completed = subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "-p",
+                "clankerprof-core",
+                "--bin",
+                "clankerprof-rs",
+                "--",
+                *argv,
+                "--output",
+                str(output_path),
+            ],
+            cwd=ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(
+            f"clankerprof-rs command timed out after {timeout_sec:g}s: {argv}"
+        ) from exc
     if completed.returncode != 0:
         raise ValueError(
             "clankerprof-rs command failed with status "
