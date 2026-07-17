@@ -75,7 +75,11 @@ When iterations are parameterized (tuning knobs, competing approaches), wire
 the loop into an autoclanker session via the `goalloop` adapter kind: the
 loop's gates become the session's locked eval surface, candidates arrive as
 `GOALLOOP_GENE_*` environment variables, and gates report measurements with a
-`GOALLOOP_METRICS={...}` JSON line. See docs/GOALLOOP.md and
+`GOALLOOP_METRICS={...}` JSON line — exactly one, on stdout. A run whose
+gates never print it is recorded as a failure with `metric_provenance:
+absent`, not a silent zero; binary-gate loops opt out with
+`metadata.allow_missing_metrics: true` in the adapter config (a digested
+contract choice). See docs/GOALLOOP.md and
 `examples/adapters/goalloop.local.yaml`.
 
 ## Rules

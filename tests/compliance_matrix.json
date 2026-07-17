@@ -188,7 +188,7 @@
   {
     "requirement_id": "M4-008",
     "gate": "required",
-    "description": "The goalloop adapter kind treats a goal loop's charter gates as the locked benchmark surface: candidate genotypes reach gates as GOALLOOP_GENE_* environment variables, gate exit codes and optional GOALLOOP_METRICS output become eval results carrying the loop's contract digest, and evaluation is refused when the loop contract has drifted from its lock.",
+    "description": "The goalloop adapter kind treats a goal loop's charter gates as the locked benchmark surface: candidate genotypes reach gates as GOALLOOP_GENE_* environment variables, gate exit codes and GOALLOOP_METRICS output (exactly one stdout line; absent metrics are a recorded failure unless the adapter config allows missing metrics) become eval results carrying the loop's contract digest, gates run in the session's isolated workspace when one is provided (recording isolation_mode none otherwise), and evaluation is refused when the loop contract has drifted from its lock.",
     "status": "active"
   },
   {

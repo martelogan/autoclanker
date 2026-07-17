@@ -241,7 +241,10 @@ Requirements:
   `raw_metrics` — and `absent` when no metrics were produced); every newly
   appended observation carries it explicitly, and legacy rows without the field
   default to `real` so old sessions keep their historical semantics;
-- preserve optional eval-contract echoes and execution metadata;
+- preserve optional eval-contract echoes and execution metadata; the
+  execution-metadata `isolation_mode` enum is `git_worktree`, `copy`,
+  `fixture`, or `none` — `none` records honestly that an eval ran without an
+  isolated workspace (an additive widening: legacy payloads stay valid);
 - preserve optional structured `evidence_metadata` for paired-test statistics,
   callsite attribution, confidence notes, profiler summaries, or similar
   non-scalar evidence that should not be modeled as raw metrics;

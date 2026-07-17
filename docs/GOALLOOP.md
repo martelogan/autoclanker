@@ -188,10 +188,31 @@ goal loop's charter gates as its locked eval surface. Configure
 `metadata.genes` declaring the tunable knobs; suggested candidates reach the
 gates as `GOALLOOP_GENE_*` environment variables, gates report measurements
 with a `GOALLOOP_METRICS={...}` JSON line, and results carry the loop's
-contract digest. Gates run under the same per-gate wall-clock budget as the
-CLI; a timed-out gate maps to eval status `timeout` with failure reason
-`gate_timeout`, and the partial stdout of the killed run is never parsed for
-metrics. The two lock systems compose: the session's eval contract
+contract digest. The metrics contract is strict: exactly one
+`GOALLOOP_METRICS` line, on stdout only (stderr feeds digests and output
+tails, never metrics). Multiple metrics lines are a hard adapter failure —
+never a silent last-line-wins — and a run whose gates all pass without
+printing the line is recorded as `runtime_fail` with failure reason
+`metrics_absent` and `metric_provenance: absent`, never a fabricated utility
+of zero. Loops whose gates are intentionally binary opt out with
+`metadata.allow_missing_metrics: true` in the adapter config: such runs stay
+`valid` (the pass/fail signal still flows through feasibility) while
+truthfully carrying `metrics_reported: false` and `metric_provenance:
+absent`, so the fabricated-zero utility stays out of the objective. The flag
+joins the adapter-config digest, making the opt-out a session-creation-time
+contract choice; flipping it mid-session is contract drift handled by
+`session relock-contract`. Gates run under the same per-gate wall-clock
+budget as the CLI; a timed-out gate maps to eval status `timeout` with
+failure reason `gate_timeout`, and the partial stdout of the killed run is
+never parsed for metrics. Isolation is honest: when the session pipeline
+provides an isolated workspace snapshot, gates run inside it — side effects
+never land in the live loop — and the recorded `workspace_root` is the
+directory the gates actually ran in; without one (direct library calls, or a
+snapshot the loop root cannot be located in) the adapter runs in place and
+records `isolation_mode: none` instead of claiming an isolation it did not
+have. Caveat: workspace copies exclude `.git`, so gates that shell out to
+git behave differently under isolation than in place. The two lock systems
+compose: the session's eval contract
 rejects results from a changed adapter surface, and the adapter refuses to
 evaluate at all while the loop's own charter contract is drifted from its
 lock. Beliefs about which approaches are risky or promising flow through the

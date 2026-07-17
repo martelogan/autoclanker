@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 
 from pathlib import Path
@@ -34,6 +35,7 @@ from autoclanker.bayes_layer.types import (
     ValidAdapterConfig,
     ValidationFailure,
 )
+from autoclanker.cli import main as autoclanker_main
 from goalloop.cli import main as goalloop_main
 from tests.compliance import covers
 
@@ -382,13 +384,18 @@ def _goalloop_genes() -> dict[str, object]:
     }
 
 
-def _goalloop_loop_config(root: Path) -> ValidAdapterConfig:
+def _goalloop_loop_config(
+    root: Path, *, allow_missing_metrics: bool = False
+) -> ValidAdapterConfig:
+    metadata: dict[str, JsonValue] = {"genes": cast(JsonValue, _goalloop_genes())}
+    if allow_missing_metrics:
+        metadata["allow_missing_metrics"] = True
     return ValidAdapterConfig(
         kind="goalloop",
         mode="local_repo_path",
         session_root=".autoclanker",
         repo_path=str(root),
-        metadata={"genes": cast(JsonValue, _goalloop_genes())},
+        metadata=metadata,
     )
 
 
@@ -441,6 +448,8 @@ def test_goalloop_adapter_runs_gates_with_genotype_environment(
     assert result.utility == 0.25
     assert result.raw_metrics["custom_count"] == 3
     assert result.raw_metrics["gates_passed"] == 3
+    assert result.raw_metrics["metrics_reported"] is True
+    assert result.metric_provenance == "real"
     assert result.raw_metrics["goalloop_contract_locked"] is True
     assert result.patch_hash.startswith("sha256:")
     assert result.eval_contract is not None
@@ -489,6 +498,181 @@ def test_goalloop_adapter_maps_gate_failures_and_refuses_contract_drift(
             candidate_id="cand_drift",
             genotype=registry.default_genotype(),
         )
+
+
+@covers("M4-008")
+def test_goalloop_adapter_flags_absent_metrics_as_failure(tmp_path: Path) -> None:
+    """Gates that pass without printing metrics are a recorded failure.
+
+    The inverse of the CL-08a probe: a passing gate that never prints
+    GOALLOOP_METRICS must never masquerade as an honestly measured 0.0.
+    """
+    _scaffold_goalloop_loop(tmp_path, gates=["echo hello"])
+    adapter = load_adapter(_goalloop_loop_config(tmp_path))
+    result = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_absent_metrics",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+    assert result.status == "runtime_fail"
+    assert result.failure_metadata is not None
+    assert result.failure_metadata["reason"] == "metrics_absent"
+    assert result.failure_metadata["detail"] == (
+        "gates passed but no GOALLOOP_METRICS line was printed"
+    )
+    assert result.metric_provenance == "absent"
+    assert result.raw_metrics["metrics_reported"] is False
+    assert result.raw_metrics["gates_passed"] == 1
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+    assert result.peak_vram_mb == 0.0
+
+
+@covers("M4-008")
+def test_goalloop_adapter_allow_missing_metrics_optout(tmp_path: Path) -> None:
+    """Binary-gate loops can opt out; the run stays honest about provenance."""
+    _scaffold_goalloop_loop(tmp_path, gates=["echo hello"])
+    adapter = load_adapter(_goalloop_loop_config(tmp_path, allow_missing_metrics=True))
+    result = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_binary_gates",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+    assert result.status == "valid"
+    assert result.failure_metadata is None
+    assert result.metric_provenance == "absent"
+    assert result.raw_metrics["metrics_reported"] is False
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+
+
+@covers("M4-008")
+def test_goalloop_adapter_rejects_multiple_metrics_lines(tmp_path: Path) -> None:
+    """Two metrics lines fail closed instead of silent last-line-wins."""
+    _scaffold_goalloop_loop(
+        tmp_path,
+        gates=[
+            "printf 'GOALLOOP_METRICS={\"delta_perf\": 0.1}\n'",
+            "printf 'GOALLOOP_METRICS={\"delta_perf\": 0.9}\n'",
+        ],
+    )
+    adapter = load_adapter(_goalloop_loop_config(tmp_path))
+    with pytest.raises(AdapterFailure, match="multiple GOALLOOP_METRICS lines"):
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_two_lines",
+            genotype=adapter.build_registry().default_genotype(),
+        )
+
+
+@covers("M4-007", "M4-008")
+def test_goalloop_adapter_runs_gates_in_isolated_workspace(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The full run-eval flow keeps gate side effects out of the live loop.
+
+    The inverse of the CL-09a probe: the marker a gate touches must land in
+    the session's isolated workspace copy, and the stored observation must
+    truthfully record that temp path rather than stamping isolation over an
+    in-place run.
+    """
+    loop_root = tmp_path / "loop"
+    _scaffold_goalloop_loop(
+        loop_root,
+        gates=[
+            "touch RAN_HERE.marker",
+            "printf 'GOALLOOP_METRICS={\"delta_perf\": 0.5}\n'",
+        ],
+    )
+    session_root = tmp_path / "sessions"
+    adapter_config_path = tmp_path / "adapter.json"
+    adapter_config_path.write_text(
+        json.dumps(
+            {
+                "adapter": {
+                    "kind": "goalloop",
+                    "mode": "local_repo_path",
+                    "repo_path": str(loop_root),
+                    "session_root": str(session_root),
+                    "metadata": {"genes": _goalloop_genes()},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text(
+        json.dumps(
+            {
+                "candidate_id": "cand_isolated",
+                "genotype": [{"gene_id": "tuning.chunk", "state_id": "chunk_large"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                "session_isolated",
+                "--era-id",
+                "era_isolated_v1",
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "run-eval",
+                "--session-id",
+                "session_isolated",
+                "--candidate-input",
+                str(candidate_path),
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    result = cast(dict[str, object], payload["result"])
+    execution_metadata = cast(dict[str, object], result["execution_metadata"])
+    assert not (loop_root / "RAN_HERE.marker").exists()
+    assert result["status"] == "valid"
+    assert execution_metadata["isolation_mode"] == "copy"
+    workspace_root = cast(str, execution_metadata["workspace_root"])
+    assert workspace_root != str(loop_root)
+    assert "autoclanker-copy-" in workspace_root
+
+
+@covers("M4-008")
+def test_goalloop_adapter_records_isolation_none_without_context(
+    tmp_path: Path,
+) -> None:
+    """Direct library calls record isolation_mode 'none', never a fake copy."""
+    _scaffold_goalloop_loop(tmp_path)
+    adapter = load_adapter(_goalloop_loop_config(tmp_path))
+    result = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_no_context",
+        genotype=(GeneStateRef(gene_id="tuning.chunk", state_id="chunk_large"),),
+    )
+    assert result.status == "valid"
+    assert result.execution_metadata is not None
+    assert result.execution_metadata.isolation_mode == "none"
+    assert result.execution_metadata.workspace_root == str(tmp_path)
 
 
 @covers("M4-008")

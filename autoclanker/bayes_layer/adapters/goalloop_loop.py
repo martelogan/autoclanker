@@ -5,10 +5,17 @@ invariant in file form: a locked, deterministic definition of green. This
 adapter closes the circle — a Bayesian session can guide parameterized
 iterations of a long-running effort by evaluating candidate genotypes against
 the loop's own gates. Genotypes reach the gates as ``GOALLOOP_GENE_*``
-environment variables; gates may report measurements by printing a single
-``GOALLOOP_METRICS={...}`` JSON line. Evaluation is refused outright when the
-loop's charter contract has drifted from its lock, mirroring the session rule
-that eval results with a mismatched contract are rejected.
+environment variables; gates report measurements by printing exactly one
+``GOALLOOP_METRICS={...}`` JSON line on stdout (stderr feeds only digests and
+output tails, never metrics). A run whose gates all pass without printing the
+line is recorded as a failure with ``metric_provenance: absent`` — never a
+silently fabricated zero — unless the adapter config opts out with
+``metadata.allow_missing_metrics: true`` (a digested contract choice).
+Evaluation is refused outright when the loop's charter contract has drifted
+from its lock, mirroring the session rule that eval results with a mismatched
+contract are rejected. When the session pipeline provides an isolated
+workspace, gates run inside it; otherwise the adapter runs in place and
+records ``isolation_mode: none`` honestly.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ from typing import cast
 from autoclanker.bayes_layer.adapters.protocols import AdapterProbeResult
 from autoclanker.bayes_layer.eval_contract import capture_eval_contract
 from autoclanker.bayes_layer.registry import GeneRegistry
+from autoclanker.bayes_layer.timeouts import git_timeout_sec
 from autoclanker.bayes_layer.types import (
     AdapterFailure,
     EvalContractSnapshot,
@@ -34,6 +42,7 @@ from autoclanker.bayes_layer.types import (
     EvalExecutionMetadata,
     EvalStatus,
     GeneStateRef,
+    IsolationMode,
     JsonValue,
     ValidAdapterConfig,
     ValidEvalResult,
@@ -85,28 +94,59 @@ def _join_outputs(parts: Sequence[str]) -> str:
     return "".join(joined)
 
 
-def _parse_metrics_line(stdout: str) -> dict[str, JsonValue]:
-    payload: dict[str, JsonValue] = {}
+def _parse_metrics_line(stdout: str) -> tuple[dict[str, JsonValue], int]:
+    """Parse the gates' metrics output as ``(payload, metrics_line_count)``.
+
+    Exactly one ``GOALLOOP_METRICS=`` line is allowed across all gates:
+    multiple lines are a hard adapter failure (fail-closed) rather than a
+    silent last-line-wins that would discard earlier gates' measurements.
+    """
+    raw_lines: list[str] = []
     for line in stdout.splitlines():
         stripped = line.strip()
-        if not stripped.startswith(GOALLOOP_METRICS_PREFIX):
-            continue
-        raw = stripped[len(GOALLOOP_METRICS_PREFIX) :]
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise AdapterFailure(
-                f"Malformed GOALLOOP_METRICS JSON from a gate: {raw!r}"
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise AdapterFailure(
-                "GOALLOOP_METRICS output must be a JSON object of metrics."
-            )
-        payload = {
-            str(key): cast(JsonValue, value)
-            for key, value in cast(dict[str, object], parsed).items()
-        }
-    return payload
+        if stripped.startswith(GOALLOOP_METRICS_PREFIX):
+            raw_lines.append(stripped[len(GOALLOOP_METRICS_PREFIX) :])
+    if len(raw_lines) > 1:
+        raise AdapterFailure(
+            f"Gates printed multiple GOALLOOP_METRICS lines ({len(raw_lines)}); "
+            "emit exactly one so no measurement is silently discarded."
+        )
+    if not raw_lines:
+        return {}, 0
+    raw = raw_lines[0]
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AdapterFailure(
+            f"Malformed GOALLOOP_METRICS JSON from a gate: {raw!r}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise AdapterFailure(
+            "GOALLOOP_METRICS output must be a JSON object of metrics."
+        )
+    payload = {
+        str(key): cast(JsonValue, value)
+        for key, value in cast(dict[str, object], parsed).items()
+    }
+    return payload, 1
+
+
+def _git_toplevel(path: Path) -> Path | None:
+    """The git worktree toplevel containing ``path``, or None outside git."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=git_timeout_sec(),
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if completed.returncode != 0:
+        return None
+    resolved = completed.stdout.strip()
+    return Path(resolved) if resolved else None
 
 
 class GoalloopAdapter:
@@ -124,11 +164,44 @@ class GoalloopAdapter:
         self._paths = LoopPaths(root=self._loop_root)
         self._registry: GeneRegistry | None = None
 
-    def _charter(self) -> Charter:
+    def _charter(self, paths: LoopPaths | None = None) -> Charter:
         try:
-            return load_charter(self._paths)
+            return load_charter(paths if paths is not None else self._paths)
         except ValueError as exc:
             raise AdapterFailure(str(exc)) from exc
+
+    def _resolve_run_root(
+        self,
+        execution_context: EvalExecutionContext | None,
+    ) -> tuple[Path, IsolationMode]:
+        """Where gates actually run, plus the honestly recorded isolation.
+
+        When the session pipeline provides an isolated workspace, gates run
+        inside it: for a ``copy`` snapshot the temp path is the copied loop
+        root itself; for a ``git_worktree`` snapshot the temp path is the git
+        toplevel, so the loop root's relative location is re-rooted inside
+        it. Without a usable isolated workspace (direct library calls, or a
+        mapping failure) gates run in the live loop root and the result
+        records ``isolation_mode: "none"`` instead of claiming an isolation
+        that never happened.
+        """
+        if execution_context is None or not execution_context.workspace_root:
+            return self._loop_root, "none"
+        workspace = Path(execution_context.workspace_root)
+        if execution_context.isolation_mode == "git_worktree":
+            toplevel = _git_toplevel(self._loop_root)
+            if toplevel is None:
+                return self._loop_root, "none"
+            try:
+                relative = self._loop_root.resolve().relative_to(toplevel.resolve())
+            except ValueError:
+                return self._loop_root, "none"
+            run_root = workspace / relative
+        else:
+            run_root = workspace
+        if not run_root.is_dir():
+            return self._loop_root, "none"
+        return run_root, execution_context.isolation_mode
 
     def probe(self) -> AdapterProbeResult:
         try:
@@ -224,9 +297,11 @@ class GoalloopAdapter:
     ) -> ValidEvalResult:
         registry = self.build_registry()
         ordered = registry.canonicalize_members(genotype)
-        charter = self._charter()
+        run_root, isolation_mode = self._resolve_run_root(execution_context)
+        run_paths = LoopPaths(root=run_root)
+        charter = self._charter(run_paths)
         digest = contract_digest(charter)
-        locked = locked_contract_digest(self._paths)
+        locked = locked_contract_digest(run_paths)
         if locked is not None and locked != digest:
             raise AdapterFailure(
                 "The goal loop's charter contract drifted from its lock; "
@@ -255,7 +330,7 @@ class GoalloopAdapter:
                 completed = subprocess.run(
                     gate,
                     shell=True,
-                    cwd=self._loop_root,
+                    cwd=run_root,
                     env=environment,
                     check=False,
                     capture_output=True,
@@ -279,19 +354,33 @@ class GoalloopAdapter:
         stdout_text = _join_outputs(stdout_parts)
         stderr_text = _join_outputs(stderr_parts)
         # Partial stdout from a killed gate is untrusted: never parse a
-        # metrics line out of a timed-out run.
-        metrics: dict[str, JsonValue] = (
-            {} if timed_out_gate is not None else _parse_metrics_line(stdout_text)
-        )
+        # metrics line out of a timed-out run. A crashed gate's metrics are
+        # kept for forensics (the runtime_fail record already excludes them
+        # from the objective).
+        metrics: dict[str, JsonValue] = {}
+        metrics_reported = False
+        if timed_out_gate is None:
+            metrics, metrics_line_count = _parse_metrics_line(stdout_text)
+            metrics_reported = metrics_line_count > 0
         delta_perf = _metric_float(metrics, "delta_perf", 0.0)
         utility = _metric_float(metrics, "utility", delta_perf)
         peak_vram_mb = _metric_float(metrics, "peak_vram_mb", 0.0)
 
-        rows = load_requirements(self._paths)
+        allow_missing_metrics = (self.config.metadata or {}).get(
+            "allow_missing_metrics"
+        ) is True
+        metrics_absent_failure = (
+            timed_out_gate is None
+            and failed_gate is None
+            and not metrics_reported
+            and not allow_missing_metrics
+        )
+
+        rows = load_requirements(run_paths)
         status: EvalStatus
         if timed_out_gate is not None:
             status = "timeout"
-        elif failed_gate is not None:
+        elif failed_gate is not None or metrics_absent_failure:
             status = "runtime_fail"
         else:
             status = "valid"
@@ -310,6 +399,11 @@ class GoalloopAdapter:
                 "exit_code": failed_exit_code,
                 "output_tail": (stdout_text + stderr_text)[-2000:],
             }
+        elif metrics_absent_failure:
+            failure_metadata = {
+                "reason": "metrics_absent",
+                "detail": ("gates passed but no GOALLOOP_METRICS line was printed"),
+            }
 
         raw_metrics: dict[str, JsonValue] = {
             key: value
@@ -320,6 +414,7 @@ class GoalloopAdapter:
             {
                 "gates_total": len(charter.gates),
                 "gates_passed": gates_passed,
+                "metrics_reported": metrics_reported,
                 "rows_total": len(rows),
                 "rows_finished": sum(1 for row in rows if row.finished),
                 "goalloop_contract_digest": digest,
@@ -347,16 +442,8 @@ class GoalloopAdapter:
             failure_metadata=failure_metadata,
             eval_contract=contract,
             execution_metadata=EvalExecutionMetadata(
-                isolation_mode=(
-                    "copy"
-                    if execution_context is None
-                    else execution_context.isolation_mode
-                ),
-                workspace_root=(
-                    str(self._loop_root)
-                    if execution_context is None
-                    else execution_context.workspace_root
-                ),
+                isolation_mode=isolation_mode,
+                workspace_root=str(run_root),
                 workspace_snapshot_id=contract.workspace_snapshot_id,
                 contract_digest=contract.contract_digest,
             ),
@@ -364,7 +451,7 @@ class GoalloopAdapter:
                 "goalloop_loop_name": charter.name,
                 "goalloop_contract_digest": digest,
             },
-            metric_provenance="real" if metrics else "absent",
+            metric_provenance="real" if metrics_reported else "absent",
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:

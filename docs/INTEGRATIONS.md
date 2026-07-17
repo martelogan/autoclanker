@@ -33,8 +33,10 @@ For hardened sessions, the adapter boundary also owns two trust-critical jobs:
 `docs/GOALLOOP.md`): it requires `mode: local_repo_path` with `repo_path`
 pointing at the loop root and `metadata.genes` declaring the knobs the gates
 read from `GOALLOOP_GENE_*` environment variables; gates report measurements
-by printing a `GOALLOOP_METRICS={...}` JSON line, and evaluation is refused
-while the loop's charter contract is drifted from its lock. See
+by printing exactly one `GOALLOOP_METRICS={...}` JSON line on stdout (absent
+metrics are a recorded failure unless `metadata.allow_missing_metrics: true`
+opts the loop out), and evaluation is refused while the loop's charter
+contract is drifted from its lock. See
 `examples/adapters/goalloop.local.yaml`.
 
 ## 3. First-party adapter modes

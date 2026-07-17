@@ -74,7 +74,7 @@ EvalPolicyMode: TypeAlias = Literal["auto", "exclusive", "parallel_ok"]
 EvalMeasurementMode: TypeAlias = Literal["exclusive", "parallel_ok"]
 EvalStabilizationMode: TypeAlias = Literal["off", "soft"]
 PreferenceDirection: TypeAlias = Literal["left", "right", "tie"]
-IsolationMode: TypeAlias = Literal["git_worktree", "copy", "fixture"]
+IsolationMode: TypeAlias = Literal["git_worktree", "copy", "fixture", "none"]
 FrontierOriginKind: TypeAlias = Literal[
     "legacy_pool",
     "manual",
