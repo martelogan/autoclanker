@@ -141,6 +141,14 @@ class SessionStore(Protocol):
 
     def init_session(self, manifest: SessionManifest) -> Path: ...
 
+    def manifest_exists(self, session_id: str) -> bool: ...
+
+    def archive_session_evidence(self, session_id: str) -> int: ...
+
+    def append_contract_event(
+        self, session_id: str, event: Mapping[str, JsonValue]
+    ) -> Path: ...
+
     def write_manifest(self, manifest: SessionManifest) -> Path: ...
 
     def load_manifest(self, session_id: str) -> SessionManifest: ...
@@ -300,6 +308,49 @@ class FilesystemSessionStore:
         session_path.mkdir(parents=True, exist_ok=True)
         self.write_manifest(manifest)
         return session_path
+
+    def manifest_exists(self, session_id: str) -> bool:
+        """Report manifest existence without the mkdir side effect of _artifact_path."""
+        return (self.session_path(session_id) / self._artifacts.manifest).exists()
+
+    def archive_session_evidence(self, session_id: str) -> int:
+        """Archive observations and eval runs ahead of a forced re-init.
+
+        The stale evidence is renamed — never deleted — so a fresh locked
+        contract can never silently coexist with old-digest observations.
+        Returns the number of archived observation lines.
+        """
+        session_path = self.session_path(session_id)
+        stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        observations_path = session_path / self._artifacts.observations
+        archived_count = 0
+        if observations_path.exists():
+            archived_count = sum(
+                1
+                for line in observations_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+            if archived_count:
+                observations_name = Path(self._artifacts.observations)
+                observations_path.rename(
+                    session_path
+                    / (
+                        f"{observations_name.stem}.pre-reinit-{stamp}"
+                        f"{observations_name.suffix}"
+                    )
+                )
+        eval_runs_path = session_path / self._artifacts.eval_runs_dir
+        if eval_runs_path.is_dir() and any(eval_runs_path.iterdir()):
+            eval_runs_path.rename(
+                session_path / f"{self._artifacts.eval_runs_dir}.pre-reinit-{stamp}"
+            )
+        return archived_count
+
+    def append_contract_event(
+        self, session_id: str, event: Mapping[str, JsonValue]
+    ) -> Path:
+        path = self._artifact_path(session_id, self._artifacts.contract_events)
+        return locked_append_line(path, json.dumps(dict(event), sort_keys=True))
 
     def write_manifest(self, manifest: SessionManifest) -> Path:
         return _yaml_dump(
@@ -945,6 +996,17 @@ class FilesystemSessionStore:
             if not observations or observations[-1].execution_metadata is None
             else observations[-1].execution_metadata
         )
+        observation_contract_digest_counts: dict[str, int] = {}
+        for observation in observations:
+            digest: str | None = None
+            if observation.execution_metadata is not None:
+                digest = observation.execution_metadata.contract_digest
+            if digest is None and observation.eval_contract is not None:
+                digest = observation.eval_contract.contract_digest
+            key = digest or "absent"
+            observation_contract_digest_counts[key] = (
+                observation_contract_digest_counts.get(key, 0) + 1
+            )
         artifact_paths = {
             "manifest": str(self._manifest_path(session_id)),
             "beliefs": str(self._artifact_path(session_id, self._artifacts.beliefs)),
@@ -973,6 +1035,9 @@ class FilesystemSessionStore:
             ),
             "observations_quarantine": str(
                 self._artifact_path(session_id, self._artifacts.observations_quarantine)
+            ),
+            "contract_events": str(
+                self._artifact_path(session_id, self._artifacts.contract_events)
             ),
             "posterior_summary": str(
                 self._artifact_path(session_id, self._artifacts.posterior_summary)
@@ -1143,4 +1208,5 @@ class FilesystemSessionStore:
             latest_proposal_state=(
                 None if latest_proposal is None else latest_proposal.readiness_state
             ),
+            observation_contract_digest_counts=observation_contract_digest_counts,
         )

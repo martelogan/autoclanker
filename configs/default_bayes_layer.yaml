@@ -105,6 +105,7 @@ session_store:
     compiled_priors: compiled_priors.json
     observations: observations.jsonl
     observations_quarantine: observations.quarantine.jsonl
+    contract_events: contract_events.jsonl
     posterior_summary: posterior_summary.json
     belief_delta_summary: belief_delta_summary.json
     query: query.json

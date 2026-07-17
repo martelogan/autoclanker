@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 
@@ -22,7 +23,7 @@ from autoclanker.bayes_layer import (
     validate_eval_result,
 )
 from autoclanker.bayes_layer.acquisition import generate_candidate_pool, rank_candidates
-from autoclanker.bayes_layer.adapters import load_adapter
+from autoclanker.bayes_layer.adapters import EvalLoopAdapter, load_adapter
 from autoclanker.bayes_layer.canonicalization import (
     CanonicalizationMode,
     canonicalize_belief_input,
@@ -36,6 +37,7 @@ from autoclanker.bayes_layer.config import (
 )
 from autoclanker.bayes_layer.eval_contract import (
     compare_eval_contracts,
+    compute_run_id,
     hardened_eval_result,
     isolated_execution_workspace,
     measured_execution_window,
@@ -61,6 +63,7 @@ from autoclanker.bayes_layer.surrogate_feasibility import fit_feasibility_surrog
 from autoclanker.bayes_layer.surrogate_objective import fit_objective_surrogate
 from autoclanker.bayes_layer.types import (
     CompiledPriorBundle,
+    EvalContractSnapshot,
     EvalExecutionContext,
     FrontierCandidate,
     FrontierSummary,
@@ -398,6 +401,25 @@ def _status_payload(
     return payload
 
 
+def _actor() -> str:
+    return os.environ.get("AUTOCLANKER_ACTOR") or os.environ.get("USER") or "unknown"
+
+
+def _require_unchanged_eval_surface(
+    *,
+    adapter: EvalLoopAdapter,
+    expected_contract: EvalContractSnapshot,
+) -> None:
+    current_contract = adapter.capture_eval_contract()
+    current_mismatches = compare_eval_contracts(expected_contract, current_contract)
+    if current_mismatches:
+        raise SessionFailure(
+            "Current evaluation surface drifted from the locked session contract: "
+            + ", ".join(current_mismatches)
+            + ". Re-lock intentionally with `session relock-contract`."
+        )
+
+
 def _append_hardened_eval_result(
     *,
     store: FilesystemSessionStore,
@@ -406,11 +428,34 @@ def _append_hardened_eval_result(
     candidate: FrontierCandidate,
     seed: int,
     replication_index: int,
-) -> ValidEvalResult:
+    verify_current_surface: bool = True,
+) -> tuple[ValidEvalResult, bool]:
+    """Execute one candidate and append its hardened observation.
+
+    Returns ``(observation, deduplicated)``: when an observation with the
+    same content-derived ``run_id`` already exists, the existing observation
+    is returned unchanged, nothing is executed, and nothing is appended.
+    """
     adapter = load_adapter(adapter_config)
     expected_contract = store.load_eval_contract(manifest.session_id)
     if expected_contract is None:
+        # A fresh capture cannot drift from itself.
         expected_contract = adapter.capture_eval_contract()
+    elif verify_current_surface:
+        _require_unchanged_eval_surface(
+            adapter=adapter,
+            expected_contract=expected_contract,
+        )
+    run_id = compute_run_id(
+        session_id=manifest.session_id,
+        candidate_id=candidate.candidate_id,
+        seed=seed,
+        replication_index=replication_index,
+        contract_digest=expected_contract.contract_digest,
+    )
+    for observation in store.read_observations(manifest.session_id):
+        if observation.run_id == run_id:
+            return observation, True
     with (
         isolated_execution_workspace(expected_contract) as (
             isolation_mode,
@@ -437,12 +482,15 @@ def _append_hardened_eval_result(
                 lease_scope=measurement.lease_scope,
             ),
         )
-        hardened = hardened_eval_result(
-            result,
-            contract=expected_contract,
-            isolation_mode=isolation_mode,
-            workspace_root=workspace_root,
-            measurement=measurement,
+        hardened = replace(
+            hardened_eval_result(
+                result,
+                contract=expected_contract,
+                isolation_mode=isolation_mode,
+                workspace_root=workspace_root,
+                measurement=measurement,
+            ),
+            run_id=run_id,
         )
     store.append_observation(manifest.session_id, hardened)
     store.write_eval_run_record(
@@ -453,7 +501,7 @@ def _append_hardened_eval_result(
             "result": cast(dict[str, JsonValue], to_json_value(hardened)),
         },
     )
-    return hardened
+    return hardened, False
 
 
 def _suggest_from_frontier(
@@ -578,7 +626,36 @@ def handle_init(args: argparse.Namespace) -> dict[str, JsonValue]:
         raise ValidationFailure(
             "session init requires a session id and era id, directly or via beliefs."
         )
+    reinitializing = store.manifest_exists(session_id)
+    if reinitializing and not bool(getattr(args, "force", False)):
+        raise SessionFailure(
+            f"Session {session_id!r} already exists at "
+            f"{store.session_path(session_id)}; re-run with --force to "
+            "re-initialize (existing observations are archived), or use "
+            "`session relock-contract` to refresh the locked contract in place."
+        )
+    previous_contract_digest: str | None = None
+    if reinitializing:
+        try:
+            previous_contract_digest = store.load_manifest(
+                session_id
+            ).eval_contract_digest
+        except (SessionFailure, ValidationFailure):
+            previous_contract_digest = None
     eval_contract = adapter.capture_eval_contract()
+    if reinitializing:
+        archived_observations = store.archive_session_evidence(session_id)
+        store.append_contract_event(
+            session_id,
+            {
+                "event": "force_reinit",
+                "archived_observations": archived_observations,
+                "previous_contract_digest": previous_contract_digest,
+                "new_contract_digest": eval_contract.contract_digest,
+                "at": datetime.now(tz=UTC).isoformat(),
+                "actor": _actor(),
+            },
+        )
     if beliefs is not None:
         preview = preview_compiled_beliefs(beliefs, registry, EraState(era_id=era_id))
         preview_payload = cast(dict[str, JsonValue], to_json_value(preview))
@@ -713,19 +790,81 @@ def handle_ingest_eval(args: argparse.Namespace) -> dict[str, JsonValue]:
                 "Eval result contract did not match the locked session contract: "
                 + ", ".join(mismatches)
             )
-        current_contract = load_adapter(adapter_config).capture_eval_contract()
-        current_mismatches = compare_eval_contracts(expected_contract, current_contract)
-        if current_mismatches:
-            raise SessionFailure(
-                "Current evaluation surface drifted from the locked session contract: "
-                + ", ".join(current_mismatches)
-            )
+        _require_unchanged_eval_surface(
+            adapter=load_adapter(adapter_config),
+            expected_contract=expected_contract,
+        )
+    run_id = result.run_id
+    if run_id is None:
+        run_id = compute_run_id(
+            session_id=manifest.session_id,
+            candidate_id=result.candidate_id,
+            seed=result.seed,
+            replication_index=result.replication_index,
+            contract_digest=(
+                "none"
+                if result.eval_contract is None
+                else result.eval_contract.contract_digest
+            ),
+        )
+        result = replace(result, run_id=run_id)
+    existing_observations = store.read_observations(args.session_id)
+    if any(observation.run_id == run_id for observation in existing_observations):
+        return {
+            "session_id": args.session_id,
+            "observation_count": len(existing_observations),
+            "patch_hash": result.patch_hash,
+            "run_id": run_id,
+            "deduplicated": True,
+        }
     store.append_observation(args.session_id, result)
     return {
         "session_id": args.session_id,
-        "observation_count": len(store.read_observations(args.session_id)),
+        "observation_count": len(existing_observations) + 1,
         "patch_hash": result.patch_hash,
+        "run_id": run_id,
+        "deduplicated": False,
     }
+
+
+def handle_relock_contract(args: argparse.Namespace) -> dict[str, JsonValue]:
+    adapter_config = _load_adapter_config(args.adapter_config)
+    store = _store(args.session_root, adapter_config)
+    manifest = store.load_manifest(args.session_id)
+    stored_contract = store.load_eval_contract(args.session_id)
+    previous_digest = manifest.eval_contract_digest or (
+        None if stored_contract is None else stored_contract.contract_digest
+    )
+    current_contract = load_adapter(adapter_config).capture_eval_contract()
+    store.write_eval_contract(args.session_id, current_contract)
+    store.write_manifest(
+        replace(
+            manifest,
+            eval_contract_digest=current_contract.contract_digest,
+            workspace_snapshot_mode=current_contract.workspace_snapshot_mode,
+        )
+    )
+    store.append_contract_event(
+        args.session_id,
+        {
+            "event": "relock",
+            "previous_digest": previous_digest,
+            "new_digest": current_contract.contract_digest,
+            "reason": args.reason,
+            "at": datetime.now(tz=UTC).isoformat(),
+            "actor": _actor(),
+        },
+    )
+    updated_manifest = store.load_manifest(args.session_id)
+    payload = _status_payload(
+        store=store,
+        manifest=updated_manifest,
+        adapter_config=adapter_config,
+    )
+    payload["previous_digest"] = previous_digest
+    payload["new_digest"] = current_contract.contract_digest
+    payload["changed"] = previous_digest != current_contract.contract_digest
+    return payload
 
 
 def handle_fit(args: argparse.Namespace) -> dict[str, JsonValue]:
@@ -887,7 +1026,7 @@ def handle_run_eval(args: argparse.Namespace) -> dict[str, JsonValue]:
     if len(frontier.candidates) != 1:
         raise ValidationFailure("run-eval requires exactly one candidate.")
     candidate = frontier.candidates[0]
-    result = _append_hardened_eval_result(
+    result, deduplicated = _append_hardened_eval_result(
         store=store,
         manifest=manifest,
         adapter_config=adapter_config,
@@ -899,6 +1038,8 @@ def handle_run_eval(args: argparse.Namespace) -> dict[str, JsonValue]:
         "session_id": args.session_id,
         "result": cast(dict[str, JsonValue], to_json_value(result)),
         "observation_count": len(store.read_observations(args.session_id)),
+        "run_id": result.run_id,
+        "deduplicated": deduplicated,
     }
 
 
@@ -916,18 +1057,27 @@ def handle_run_frontier(args: argparse.Namespace) -> dict[str, JsonValue]:
         registry=registry,
     )
     frontier = _frontier_from_payload(_load_payload(args.frontier_input))
+    # One recapture+drift check for the whole batch: contract capture
+    # tree-digests the workspace, so a per-candidate recheck would be
+    # O(candidates x repo) for no additional safety.
+    expected_contract = store.load_eval_contract(args.session_id)
+    if expected_contract is not None:
+        _require_unchanged_eval_surface(
+            adapter=load_adapter(adapter_config),
+            expected_contract=expected_contract,
+        )
     results: list[ValidEvalResult] = []
     for index, candidate in enumerate(frontier.candidates):
-        results.append(
-            _append_hardened_eval_result(
-                store=store,
-                manifest=manifest,
-                adapter_config=adapter_config,
-                candidate=candidate,
-                seed=args.seed_base + index,
-                replication_index=0,
-            )
+        result, _deduplicated = _append_hardened_eval_result(
+            store=store,
+            manifest=manifest,
+            adapter_config=adapter_config,
+            candidate=candidate,
+            seed=args.seed_base + index,
+            replication_index=0,
+            verify_current_surface=False,
         )
+        results.append(result)
     observations = store.read_observations(args.session_id)
     ranked, queries, frontier_summary = _suggest_from_frontier(
         store=store,
@@ -1166,6 +1316,11 @@ def register_session_commands(subparsers: Any) -> None:
     )
     init_parser.add_argument("--adapter-config", help="Optional adapter config path.")
     init_parser.add_argument("--session-root", help="Override session root.")
+    init_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-initialize an existing session; prior observations and eval runs are archived and a force_reinit provenance event is recorded.",
+    )
     init_parser.set_defaults(handler=handle_init)
 
     apply_parser = session_subparsers.add_parser(
@@ -1191,6 +1346,20 @@ def register_session_commands(subparsers: Any) -> None:
     ingest_parser.add_argument("--adapter-config", help="Optional adapter config path.")
     ingest_parser.add_argument("--session-root", help="Override session root.")
     ingest_parser.set_defaults(handler=handle_ingest_eval)
+
+    relock_parser = session_subparsers.add_parser(
+        "relock-contract",
+        help="Re-capture and lock the current eval contract, recording provenance.",
+    )
+    relock_parser.add_argument("--session-id", required=True, help="Target session id.")
+    relock_parser.add_argument(
+        "--reason",
+        required=True,
+        help="Why the evaluation surface intentionally changed; recorded in the contract_events provenance log.",
+    )
+    relock_parser.add_argument("--adapter-config", help="Optional adapter config path.")
+    relock_parser.add_argument("--session-root", help="Override session root.")
+    relock_parser.set_defaults(handler=handle_relock_contract)
 
     run_eval_parser = session_subparsers.add_parser(
         "run-eval",

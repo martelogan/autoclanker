@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Literal, TypeAlias, cast
 
 JsonScalar: TypeAlias = None | bool | int | float | str
@@ -497,6 +497,7 @@ class ValidEvalResult:
     eval_contract: EvalContractSnapshot | None = None
     execution_metadata: EvalExecutionMetadata | None = None
     evidence_metadata: dict[str, JsonValue] | None = None
+    run_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -835,3 +836,6 @@ class SessionStatus:
     latest_proposal_id: str | None = None
     latest_proposal_state: ProposalReadinessState | None = None
     quarantined_observation_count: int = 0
+    observation_contract_digest_counts: dict[str, int] = field(
+        default_factory=dict[str, int]
+    )

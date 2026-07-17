@@ -444,6 +444,293 @@ def test_session_ingest_eval_rejects_contract_drift(
     assert "locked session contract" in stderr
 
 
+def _drift_session_setup(
+    tmp_path: Path,
+    *,
+    session_id: str,
+) -> tuple[Path, Path, Path]:
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
+    _init_git_workspace(workspace_root)
+    adapter_config = tmp_path / "adapter.json"
+    session_root = tmp_path / "sessions"
+    _write_fixture_adapter_config(adapter_config, workspace_root=workspace_root)
+    _run_cli(
+        [
+            "session",
+            "init",
+            "--session-id",
+            session_id,
+            "--era-id",
+            "era_contract_v1",
+            "--session-root",
+            str(session_root),
+            "--adapter-config",
+            str(adapter_config),
+        ]
+    )
+    return workspace_root, adapter_config, session_root
+
+
+def test_relock_contract_records_provenance_and_updates_manifest(
+    tmp_path: Path,
+) -> None:
+    session_id = "relock_demo"
+    workspace_root, adapter_config, session_root = _drift_session_setup(
+        tmp_path, session_id=session_id
+    )
+    locked_digest = json.loads(
+        (session_root / session_id / "eval_contract.json").read_text(encoding="utf-8")
+    )["contract_digest"]
+
+    (workspace_root / "benchmarks" / "fixture.txt").write_text(
+        "benchmark:v2\n",
+        encoding="utf-8",
+    )
+    drifted_status = _run_cli(
+        [
+            "session",
+            "status",
+            "--session-id",
+            session_id,
+            "--session-root",
+            str(session_root),
+            "--adapter-config",
+            str(adapter_config),
+        ]
+    )
+    assert drifted_status["eval_contract_drift_status"] == "drifted"
+
+    relock = _run_cli(
+        [
+            "session",
+            "relock-contract",
+            "--session-id",
+            session_id,
+            "--reason",
+            "intentional benchmark refresh",
+            "--session-root",
+            str(session_root),
+            "--adapter-config",
+            str(adapter_config),
+        ]
+    )
+    assert relock["previous_digest"] == locked_digest
+    assert relock["new_digest"] != locked_digest
+    assert relock["changed"] is True
+    assert relock["eval_contract_digest"] == relock["new_digest"]
+    assert relock["eval_contract_drift_status"] == "locked"
+    assert relock["eval_contract_matches_current"] is True
+
+    events = [
+        _require_mapping(json.loads(line))
+        for line in (session_root / session_id / "contract_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert len(events) == 1
+    event = events[0]
+    assert event["event"] == "relock"
+    assert event["previous_digest"] == locked_digest
+    assert event["new_digest"] == relock["new_digest"]
+    assert event["reason"] == "intentional benchmark refresh"
+    assert isinstance(event["at"], str)
+    assert isinstance(event["actor"], str) and event["actor"]
+
+
+def test_relock_requires_reason(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(
+            [
+                "session",
+                "relock-contract",
+                "--session-id",
+                "relock_missing_reason",
+                "--session-root",
+                str(tmp_path / "sessions"),
+            ]
+        )
+    assert excinfo.value.code == EXIT_VALIDATION_ERROR
+
+
+def test_status_surfaces_mixed_observation_digests(tmp_path: Path) -> None:
+    session_id = "mixed_digest_demo"
+    workspace_root, adapter_config, session_root = _drift_session_setup(
+        tmp_path, session_id=session_id
+    )
+    candidate_path = tmp_path / "candidate.json"
+    _write_json(
+        candidate_path,
+        _candidate_payload(
+            "cand_mixed",
+            [{"gene_id": "parser.matcher", "state_id": "matcher_compiled"}],
+        ),
+    )
+    common_argv = [
+        "--session-id",
+        session_id,
+        "--session-root",
+        str(session_root),
+        "--adapter-config",
+        str(adapter_config),
+    ]
+    _run_cli(
+        ["session", "run-eval", "--candidate-input", str(candidate_path), "--seed", "0"]
+        + common_argv
+    )
+    (workspace_root / "benchmarks" / "fixture.txt").write_text(
+        "benchmark:v2\n",
+        encoding="utf-8",
+    )
+    _run_cli(
+        ["session", "relock-contract", "--reason", "benchmark refresh"] + common_argv
+    )
+    _run_cli(
+        ["session", "run-eval", "--candidate-input", str(candidate_path), "--seed", "1"]
+        + common_argv
+    )
+
+    status = _run_cli(["session", "status"] + common_argv)
+    digest_counts = _require_mapping(status["observation_contract_digest_counts"])
+    assert len(digest_counts) == 2
+    assert sorted(cast(int, value) for value in digest_counts.values()) == [1, 1]
+    assert str(status["eval_contract_digest"]) in digest_counts
+
+
+@covers("M3-010")
+def test_run_eval_refuses_drifted_surface(tmp_path: Path) -> None:
+    session_id = "run_eval_drift_demo"
+    workspace_root, adapter_config, session_root = _drift_session_setup(
+        tmp_path, session_id=session_id
+    )
+    candidate_path = tmp_path / "candidate.json"
+    _write_json(
+        candidate_path,
+        _candidate_payload(
+            "cand_drift",
+            [{"gene_id": "parser.matcher", "state_id": "matcher_compiled"}],
+        ),
+    )
+    common_argv = [
+        "--session-id",
+        session_id,
+        "--session-root",
+        str(session_root),
+        "--adapter-config",
+        str(adapter_config),
+    ]
+    run_eval_argv = [
+        "session",
+        "run-eval",
+        "--candidate-input",
+        str(candidate_path),
+    ] + common_argv
+    first = _run_cli(run_eval_argv)
+    assert first["observation_count"] == 1
+    observations_path = session_root / session_id / "observations.jsonl"
+    observations_bytes = observations_path.read_bytes()
+
+    (workspace_root / "benchmarks" / "fixture.txt").write_text(
+        "benchmark:v2\n",
+        encoding="utf-8",
+    )
+    exit_code, stderr = _run_cli_expect_failure(run_eval_argv)
+    assert exit_code == EXIT_SESSION_ERROR
+    assert "Current evaluation surface drifted from the locked session contract" in (
+        stderr
+    )
+    assert "relock-contract" in stderr
+    # Nothing was appended: no observation stamped with the stale digest.
+    assert observations_path.read_bytes() == observations_bytes
+
+    relock = _run_cli(
+        ["session", "relock-contract", "--reason", "benchmark refresh"] + common_argv
+    )
+    after_relock = _run_cli(run_eval_argv)
+    assert after_relock["observation_count"] == 2
+    assert after_relock["deduplicated"] is False
+    new_result_contract = _require_mapping(
+        _require_mapping(after_relock["result"])["eval_contract"]
+    )
+    assert new_result_contract["contract_digest"] == relock["new_digest"]
+
+
+@covers("M3-010")
+def test_run_frontier_checks_drift_once_before_the_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_id = "frontier_drift_demo"
+    workspace_root, adapter_config, session_root = _drift_session_setup(
+        tmp_path, session_id=session_id
+    )
+    frontier_path = tmp_path / "frontier.json"
+    _write_json(
+        frontier_path,
+        {
+            "candidates": [
+                {
+                    "candidate_id": "cand_default",
+                    "genotype": [
+                        {"gene_id": "parser.matcher", "state_id": "matcher_basic"}
+                    ],
+                },
+                {
+                    "candidate_id": "cand_compiled",
+                    "genotype": [
+                        {"gene_id": "parser.matcher", "state_id": "matcher_compiled"}
+                    ],
+                },
+            ]
+        },
+    )
+    from autoclanker.bayes_layer import cli_session as cli_session_module
+
+    real_compare = cli_session_module.compare_eval_contracts
+    compare_calls = {"count": 0}
+
+    def _counting_compare(*args: Any, **kwargs: Any) -> Any:
+        compare_calls["count"] += 1
+        return real_compare(*args, **kwargs)
+
+    monkeypatch.setattr(cli_session_module, "compare_eval_contracts", _counting_compare)
+    run_frontier_argv = [
+        "session",
+        "run-frontier",
+        "--session-id",
+        session_id,
+        "--frontier-input",
+        str(frontier_path),
+        "--session-root",
+        str(session_root),
+        "--adapter-config",
+        str(adapter_config),
+    ]
+
+    # Clean surface: the whole two-candidate batch performs exactly one
+    # recapture+compare drift check, hoisted before the candidate loop.
+    result = _run_cli(run_frontier_argv)
+    assert len(cast(list[object], result["results"])) == 2
+    assert compare_calls["count"] == 1
+
+    (workspace_root / "benchmarks" / "fixture.txt").write_text(
+        "benchmark:v2\n",
+        encoding="utf-8",
+    )
+    observations_path = session_root / session_id / "observations.jsonl"
+    observations_bytes = observations_path.read_bytes()
+    compare_calls["count"] = 0
+    exit_code, stderr = _run_cli_expect_failure(run_frontier_argv)
+    assert exit_code == EXIT_SESSION_ERROR
+    assert "Current evaluation surface drifted from the locked session contract" in (
+        stderr
+    )
+    assert compare_calls["count"] == 1
+    # The batch refused up front: no candidate ran, nothing was appended.
+    assert observations_path.read_bytes() == observations_bytes
+
+
 @covers("M4-006")
 def test_session_suggest_and_frontier_status_preserve_frontier_metadata(
     tmp_path: Path,

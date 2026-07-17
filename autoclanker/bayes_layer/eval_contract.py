@@ -396,6 +396,34 @@ def capture_eval_contract(
     )
 
 
+def compute_run_id(
+    *,
+    session_id: str,
+    candidate_id: str,
+    seed: int,
+    replication_index: int,
+    contract_digest: str,
+) -> str:
+    """Content-derived observation identity for idempotent ingest.
+
+    Two measurements are the same run exactly when session, candidate, seed,
+    replication index, and locked contract digest all match; re-running after
+    an intentional relock yields a new ``run_id`` because the digest changed.
+    """
+    rendered = json.dumps(
+        {
+            "candidate_id": candidate_id,
+            "contract_digest": contract_digest,
+            "replication_index": replication_index,
+            "seed": seed,
+            "session_id": session_id,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "sha256:" + hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+
 def compare_eval_contracts(
     expected: EvalContractSnapshot,
     actual: EvalContractSnapshot,
@@ -481,6 +509,7 @@ def hardened_eval_result(
             ),
         ),
         evidence_metadata=result.evidence_metadata,
+        run_id=result.run_id,
     )
 
 

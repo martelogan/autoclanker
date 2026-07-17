@@ -47,6 +47,7 @@
     "delta_perf": { "type": "number" },
     "utility": { "type": "number" },
     "replication_index": { "type": "integer", "minimum": 0 },
+    "run_id": { "type": "string", "minLength": 1 },
     "stdout_digest": { "type": "string" },
     "stderr_digest": { "type": "string" },
     "artifact_paths": {

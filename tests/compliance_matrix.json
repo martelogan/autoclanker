@@ -110,7 +110,7 @@
   {
     "requirement_id": "M3-010",
     "gate": "required",
-    "description": "session ingest-eval rejects missing or mismatched eval-contract digests for hardened sessions.",
+    "description": "session ingest-eval, session run-eval, and session run-frontier reject missing or mismatched eval-contract digests for hardened sessions.",
     "status": "active"
   },
   {

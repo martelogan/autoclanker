@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -19,7 +20,7 @@ from autoclanker.bayes_layer.belief_io import (
     load_inline_ideas_payload,
     load_serialized_payload_from_text,
 )
-from autoclanker.bayes_layer.types import ValidationFailure
+from autoclanker.bayes_layer.types import ValidationFailure, to_json_value
 from tests.compliance import covers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -320,6 +321,26 @@ def test_validate_eval_result_normalizes_array_raw_metrics_to_counts() -> None:
         "empty_samples",
         "sample_ids",
     ]
+
+
+@covers("M2-003")
+def test_validate_eval_result_round_trips_optional_run_id() -> None:
+    payload = load_serialized_payload(
+        ROOT / "examples/eval_results/valid_eval_result.json"
+    )
+    # Legacy payloads without run_id stay valid and parse to None.
+    legacy_result = validate_eval_result(payload)
+    assert legacy_result.run_id is None
+    serialized_legacy = cast(dict[str, object], to_json_value(legacy_result))
+    assert "run_id" not in serialized_legacy
+
+    payload["run_id"] = "sha256:" + "ab" * 32
+    result = validate_eval_result(payload)
+    assert result.run_id == "sha256:" + "ab" * 32
+    serialized = cast(dict[str, object], to_json_value(result))
+    assert serialized["run_id"] == "sha256:" + "ab" * 32
+    round_tripped = validate_eval_result(serialized)
+    assert round_tripped.run_id == result.run_id
 
 
 @covers("M2-003")

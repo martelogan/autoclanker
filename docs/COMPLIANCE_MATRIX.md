@@ -22,7 +22,7 @@ This document mirrors the machine-readable acceptance matrix at [`tests/complian
 | `M3-007` | `required` | session init captures and persists a locked eval contract with digests for the benchmark tree, eval harness, adapter config, and environment inputs. |
 | `M3-008` | `required` | Session status exposes current-versus-locked eval-contract drift for hardened sessions. |
 | `M3-009` | `required` | session run-eval executes one candidate under isolated execution and records execution metadata. |
-| `M3-010` | `required` | session ingest-eval rejects missing or mismatched eval-contract digests for hardened sessions. |
+| `M3-010` | `required` | session ingest-eval, session run-eval, and session run-frontier reject missing or mismatched eval-contract digests for hardened sessions. |
 | `M3-011` | `required` | Per-candidate eval run artifacts persist under eval_runs/ with echoed eval-contract metadata. |
 | `M3-012` | `required` | session run-frontier executes a frontier batch under the locked eval contract and persists the resulting frontier state. |
 | `M3-013` | `required` | session run-eval records contract-scoped lease and soft-stabilization metadata for measured execution when the active eval policy requires it. |

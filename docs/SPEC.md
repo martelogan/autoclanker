@@ -72,6 +72,7 @@ autoclanker adapter probe
 autoclanker adapter surface
 autoclanker session init
 autoclanker session apply-beliefs
+autoclanker session relock-contract
 autoclanker session ingest-eval
 autoclanker session run-eval
 autoclanker session run-frontier
@@ -106,9 +107,10 @@ Requirements:
 - configurable root directory;
 - default root `.autoclanker/`;
 - support alternate placement under another tool’s session directory;
-- append-only observation logging via `observations.jsonl`; corrupt lines are quarantined to `observations.quarantine.jsonl` and surfaced in status, never fatal;
+- append-only observation logging via `observations.jsonl`, idempotent by a content-derived `run_id` (hash of session, candidate, seed, replication index, and locked contract digest) deduplicated on ingest; corrupt lines are quarantined to `observations.quarantine.jsonl` and surfaced in status, never fatal;
 - all session artifacts are written atomically (temp file + rename); observation appends are single-write and advisory-locked;
 - structured JSON or YAML artifacts for session manifest, locked eval contract, belief batch, preview, compiled priors, posterior summary, belief-delta summary, query, frontier status, proposal ledger, and commit decision;
+- an append-only `contract_events.jsonl` provenance log recording forced re-initializations and contract relocks with both digests, a timestamp, and actor attribution;
 - per-eval execution records under `eval_runs/` when the session itself executes candidates;
 - a human-readable `RESULTS.md` artifact describing the current run state, including belief-change and proposal summaries when that evidence exists;
 - a derived `session review-bundle` JSON surface that normalizes Prior / Run / Posterior / Proposal briefs plus lane, proposal, lineage, trust, evidence, and next-action state without creating a default persisted JSON artifact;
@@ -212,9 +214,14 @@ Requirements:
 - resolve an effective eval policy for measured execution, including whether the
   benchmark should take a contract-scoped lease and whether soft stabilization
   is enabled;
-- persist the locked contract at `session init`;
+- persist the locked contract at `session init`; refuse to re-initialize an
+  existing session without `--force`, which archives prior observations and
+  records a `force_reinit` provenance event;
+- support an explicit `session relock-contract` verb that re-captures the
+  contract with recorded provenance (required `--reason`, both digests,
+  timestamp, and actor) instead of forcing a full re-init;
 - expose current-versus-locked drift in session status;
-- reject missing or mismatched digests during `session ingest-eval` for newly hardened sessions.
+- reject missing or mismatched digests during `session ingest-eval`, `session run-eval`, and `session run-frontier` for newly hardened sessions.
 
 ### 3.5 Eval-result validation
 
@@ -226,6 +233,7 @@ Requirements:
 - validate against `schemas/eval_result.schema.json`;
 - preserve intended and realized genotypes;
 - preserve `patch_hash`;
+- preserve the optional content-derived `run_id` used for idempotent observation ingest;
 - preserve optional eval-contract echoes and execution metadata;
 - preserve optional structured `evidence_metadata` for paired-test statistics,
   callsite attribution, confidence notes, profiler summaries, or similar

@@ -152,6 +152,7 @@ class SessionArtifactConfig:
     compiled_priors: str
     observations: str
     observations_quarantine: str
+    contract_events: str
     posterior_summary: str
     belief_delta_summary: str
     query: str
@@ -362,6 +363,7 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
                 observations_quarantine=_require_str(
                     artifact_mapping, "observations_quarantine"
                 ),
+                contract_events=_require_str(artifact_mapping, "contract_events"),
                 posterior_summary=_require_str(artifact_mapping, "posterior_summary"),
                 belief_delta_summary=_require_str(
                     artifact_mapping, "belief_delta_summary"

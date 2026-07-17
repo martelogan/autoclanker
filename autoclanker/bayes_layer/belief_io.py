@@ -1410,6 +1410,7 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         delta_perf=_require_float(normalized_payload, "delta_perf"),
         utility=_require_float(normalized_payload, "utility"),
         replication_index=_require_int(normalized_payload, "replication_index"),
+        run_id=_optional_string(normalized_payload, "run_id"),
         stdout_digest=_optional_string(normalized_payload, "stdout_digest"),
         stderr_digest=_optional_string(normalized_payload, "stderr_digest"),
         artifact_paths=_optional_path_list(normalized_payload, "artifact_paths"),
