@@ -97,6 +97,7 @@ class BeliefCompilerConfig:
     confidence_level_to_variance_scale: dict[int, float]
     relation_strength_to_pair_mean: dict[int, float]
     prior_decay: PriorDecayConfig
+    preference_delta_per_strength_unit: float
     preview_required: bool
 
 
@@ -304,6 +305,10 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
                     prior_decay_mapping,
                     "cross_era_pair_effect_transfer",
                 ),
+            ),
+            preference_delta_per_strength_unit=_require_float(
+                beliefs_mapping,
+                "preference_delta_per_strength_unit",
             ),
             preview_required=_require_bool(beliefs_mapping, "preview_required"),
         ),

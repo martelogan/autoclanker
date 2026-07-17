@@ -20,6 +20,7 @@ beliefs:
     per_eval_multiplier: 0.92
     cross_era_main_effect_transfer: 0.35
     cross_era_pair_effect_transfer: 0.2
+  preference_delta_per_strength_unit: 0.1
   preview_required: true
 objective:
   utility:

@@ -133,10 +133,7 @@ def encode_candidate(
     all_pair_effects: list[str] = []
     for index, left in enumerate(canonical):
         for right in canonical[index + 1 :]:
-            pair_ref = registry.pair_ref((left, right))
-            all_pair_effects.append(pair_ref)
-            if pair_whitelist is not None and pair_ref not in pair_whitelist:
-                continue
+            all_pair_effects.append(registry.pair_ref((left, right)))
     inferred_main_effects = inferred_surface_feature_refs(canonical, registry=registry)
     return EncodedCandidate(
         candidate_id=candidate_id,

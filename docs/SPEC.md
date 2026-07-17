@@ -201,6 +201,7 @@ The result must include:
 - pair priors,
 - feasibility priors,
 - hard masks / exclusions,
+- paired preference pseudo-observations,
 - optional candidate-generation hints.
 
 ### 3.4a Evaluation-contract capture
@@ -387,6 +388,19 @@ Use a Bayesian linear interaction model over:
 - main effects,
 - a screened subset of pair effects,
 - small global features such as active-gene count.
+
+Paired preference pseudo-observations enter the exact fit as difference rows:
+a preference "left over right" observes the utility difference
+`u(left) - u(right)`, so the intercept cancels exactly and no baseline
+centering applies; ties are informative equality evidence. Strength maps to
+utility units via `beliefs.preference_delta_per_strength_unit`, and row
+precision derives from the belief's confidence-mapped scale and optional
+observation weight. Preference rows are never counted as eval observations
+(only their precisions join the effective-observation-count diagnostic, and
+the applied count is reported as `preference_row_count`); the heuristic
+fallback backend cannot consume difference rows, so when a fit falls back the
+inert preferences are recorded in the fallback reason rather than applied
+silently.
 
 ### 4.2 Feasibility surrogate
 

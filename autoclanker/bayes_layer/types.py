@@ -590,6 +590,11 @@ class ObjectivePosterior:
     used_jitter: float = 0.0
     observation_noise: float | None = None
     fallback_reason: str | None = None
+    # Diagnostic: pairwise preference pseudo-observations applied as
+    # difference rows in the exact fit. Never counted in observation_count
+    # (an eval-observation count); their precisions do enter
+    # effective_observation_count, which is a sum of row precisions.
+    preference_row_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -731,6 +736,7 @@ class PosteriorSummary:
     objective_observation_noise: float | None = None
     objective_fallback_reason: str | None = None
     objective_excluded_observation_count: int = 0
+    objective_preference_row_count: int = 0
     pool_coverage: float | None = None
     pool_enumerated: int | None = None
     pool_reachable: int | None = None

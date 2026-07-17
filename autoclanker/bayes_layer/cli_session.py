@@ -390,6 +390,7 @@ def _compute_summary(
         objective_observation_noise=objective.observation_noise,
         objective_fallback_reason=objective.fallback_reason,
         objective_excluded_observation_count=objective_excluded_observation_count,
+        objective_preference_row_count=objective.preference_row_count,
         pool_coverage=pool.coverage,
         pool_enumerated=pool.enumerated_count,
         pool_reachable=pool.reachable_count,

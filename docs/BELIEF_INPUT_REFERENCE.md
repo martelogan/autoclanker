@@ -226,6 +226,13 @@ in its `scope` is filtered out of automatic candidate pools and excluded from
 candidate rankings. Explicitly running an eval on a masked candidate remains
 allowed as an operator override.
 
+A `preference` belief is evidence, not advisory metadata: it compiles into a
+pairwise-difference pseudo-observation of the utility difference between the
+two patterns' completed genotypes and enters the exact objective fit as a
+difference row, shifting the posterior toward the preferred side (`tie` pulls
+the two sides' predictions together). Preference rows are never counted as
+eval observations.
+
 Decay override bounds for `expert_prior.decay_override`:
 
 - `per_eval_multiplier`: greater than `0`, at most `1`

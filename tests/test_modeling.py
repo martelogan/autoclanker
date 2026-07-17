@@ -33,12 +33,15 @@ from autoclanker.bayes_layer.surrogate_objective import (
     fit_objective_surrogate,
 )
 from autoclanker.bayes_layer.types import (
+    CandidatePattern,
     CompiledPriorBundle,
     CompiledPriorItem,
     FeasibilityPosterior,
     GeneStateRef,
     ObjectivePosterior,
     PosteriorFeature,
+    PreferenceBelief,
+    PreferenceDirection,
     PriorSpec,
     RankedCandidate,
     RelationBelief,
@@ -649,6 +652,219 @@ def test_mask_subset_matching_appears_in_influence_summary() -> None:
     assert all(
         not item.startswith("belief_mask ->") for item in ranked[0].influence_summary
     )
+
+
+def _preference_batch(
+    *,
+    preference: PreferenceDirection,
+    strength: int,
+) -> ValidatedBeliefBatch:
+    return ValidatedBeliefBatch(
+        session_context=SessionContext(era_id="era_003", session_id="session_pref"),
+        beliefs=(
+            PreferenceBelief(
+                id="belief_pref",
+                confidence_level=3,
+                left_pattern=CandidatePattern(
+                    members=(
+                        GeneStateRef(
+                            gene_id="parser.matcher",
+                            state_id="matcher_compiled",
+                        ),
+                    )
+                ),
+                right_pattern=CandidatePattern(
+                    members=(
+                        GeneStateRef(
+                            gene_id="parser.plan",
+                            state_id="plan_full_scan",
+                        ),
+                    )
+                ),
+                preference=preference,
+                strength=strength,
+            ),
+        ),
+        canonical_payload={},
+    )
+
+
+def _predicted_pairwise_difference(
+    posterior: ObjectivePosterior,
+    *,
+    registry: GeneRegistry,
+    left_genotype: tuple[GeneStateRef, ...],
+    right_genotype: tuple[GeneStateRef, ...],
+) -> float:
+    _encoded, left_mean, _uncertainty = encode_and_score_candidate(
+        "pref_left",
+        left_genotype,
+        registry=registry,
+        posterior=posterior,
+    )
+    _encoded, right_mean, _uncertainty = encode_and_score_candidate(
+        "pref_right",
+        right_genotype,
+        registry=registry,
+        posterior=posterior,
+    )
+    return left_mean - right_mean
+
+
+@covers("M2-005")
+def test_preference_belief_shifts_objective_posterior() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    compiled = compile_beliefs(
+        _preference_batch(preference="left", strength=3),
+        registry,
+        EraState(era_id="era_003"),
+    )
+    assert compiled.preference_observations
+    observations = (
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="baseline",
+            genotype=registry.default_genotype(),
+            seed=1,
+        ),
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="wide_batch",
+            genotype=_candidate_with_overrides(
+                adapter,
+                model_width="window_wide",
+                batch_size="chunk_large",
+            ),
+            seed=2,
+        ),
+    )
+    era_state = EraState(era_id="era_003", observation_count=len(observations))
+
+    with_preference = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    without_preference = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=replace(compiled, preference_observations=()),
+        era_state=era_state,
+    )
+
+    assert with_preference.backend == "exact_joint_linear"
+    assert with_preference.preference_row_count == 1
+    assert without_preference.preference_row_count == 0
+
+    left_genotype = _candidate_with_overrides(adapter, optim_lr="matcher_compiled")
+    right_genotype = _candidate_with_overrides(adapter, model_depth="plan_full_scan")
+    # Direct negation of the CL-04b verification probe: pre-fix, posteriors
+    # were bit-identical with the preference bucket stripped.
+    assert _predicted_pairwise_difference(
+        with_preference,
+        registry=registry,
+        left_genotype=left_genotype,
+        right_genotype=right_genotype,
+    ) > _predicted_pairwise_difference(
+        without_preference,
+        registry=registry,
+        left_genotype=left_genotype,
+        right_genotype=right_genotype,
+    )
+
+
+def test_tie_preference_pulls_predictions_together() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    compiled = compile_beliefs(
+        _preference_batch(preference="tie", strength=1),
+        registry,
+        EraState(era_id="era_003"),
+    )
+    left_genotype = _candidate_with_overrides(adapter, optim_lr="matcher_compiled")
+    right_genotype = _candidate_with_overrides(adapter, model_depth="plan_full_scan")
+    observations = (
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="baseline",
+            genotype=registry.default_genotype(),
+            seed=1,
+        ),
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="compiled_matcher_a",
+            genotype=left_genotype,
+            seed=2,
+        ),
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="compiled_matcher_b",
+            genotype=left_genotype,
+            seed=3,
+        ),
+    )
+    era_state = EraState(era_id="era_003", observation_count=len(observations))
+
+    with_preference = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=era_state,
+    )
+    without_preference = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=replace(compiled, preference_observations=()),
+        era_state=era_state,
+    )
+
+    assert with_preference.backend == "exact_joint_linear"
+    assert with_preference.preference_row_count == 1
+    # Ties are informative equality evidence: the predicted gap between the
+    # two sides shrinks relative to the fit without the preference.
+    assert abs(
+        _predicted_pairwise_difference(
+            with_preference,
+            registry=registry,
+            left_genotype=left_genotype,
+            right_genotype=right_genotype,
+        )
+    ) < abs(
+        _predicted_pairwise_difference(
+            without_preference,
+            registry=registry,
+            left_genotype=left_genotype,
+            right_genotype=right_genotype,
+        )
+    )
+
+
+def test_preference_only_cold_start_uses_exact_backend() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    compiled = compile_beliefs(
+        _preference_batch(preference="left", strength=3),
+        registry,
+        EraState(era_id="era_003"),
+    )
+
+    objective = fit_objective_surrogate(
+        (),
+        registry=registry,
+        compiled_priors=compiled,
+        era_state=EraState(era_id="era_003"),
+    )
+
+    # A preference-only bundle carries real features, so the cold start fits
+    # exactly instead of falling back to the heuristic backend.
+    assert objective.backend == "exact_joint_linear"
+    assert objective.sampleable is True
+    assert objective.preference_row_count == 1
+    assert objective.observation_count == 0
+    assert objective.fallback_reason is None
+    assert objective.effective_observation_count > 0.0
 
 
 @covers("M4-001")

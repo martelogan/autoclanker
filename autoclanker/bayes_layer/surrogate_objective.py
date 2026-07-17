@@ -5,6 +5,7 @@ import re
 
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from statistics import fmean
 
 import numpy
@@ -28,6 +29,7 @@ from autoclanker.bayes_layer.types import (
     GeneStateRef,
     ObjectivePosterior,
     PosteriorFeature,
+    ValidationFailure,
     ValidEvalResult,
 )
 
@@ -173,6 +175,108 @@ def _build_feature_vector(
     return vector
 
 
+@dataclass(frozen=True, slots=True)
+class _PreferencePseudoRow:
+    """One compiled preference, ready to enter the exact fit.
+
+    ``target`` is the observed utility difference ``u(left) - u(right)`` in
+    utility units; ``precision`` is the row precision derived from the
+    belief's confidence-mapped scale and optional observation weight.
+    """
+
+    left: EncodedCandidate
+    right: EncodedCandidate
+    target: float
+    precision: float
+
+
+def _parse_pattern_ref(target_ref: str) -> tuple[GeneStateRef, ...] | None:
+    """Parse a ``pattern:g1=s1,g2=s2,...`` ref into members; None if malformed.
+
+    Operator-authored data must never crash the fit, so malformed refs are
+    reported as unparseable rather than raising.
+    """
+
+    if not target_ref.startswith("pattern:"):
+        return None
+    body = target_ref.removeprefix("pattern:")
+    if not body:
+        return None
+    members: list[GeneStateRef] = []
+    for chunk in body.split(","):
+        if "=" not in chunk:
+            return None
+        gene_id, state_id = chunk.split("=", maxsplit=1)
+        if not gene_id or not state_id:
+            return None
+        members.append(GeneStateRef(gene_id=gene_id, state_id=state_id))
+    return tuple(members)
+
+
+def _preference_pseudo_rows(
+    compiled_priors: CompiledPriorBundle,
+    *,
+    registry: GeneRegistry,
+    pair_whitelist: set[str],
+    config: BayesLayerConfig,
+) -> tuple[_PreferencePseudoRow, ...]:
+    """Compile preference specs into pairwise-difference pseudo-observations.
+
+    A preference "left over right with signed strength m" is a noisy
+    observation of the utility DIFFERENCE ``u(x_L) - u(x_R) = (x_L - x_R)^T
+    beta``: the intercept cancels exactly, so preference rows need no baseline
+    centering. Strength maps to utility units via the configured
+    ``beliefs.preference_delta_per_strength_unit``; ties (mean 0) are
+    informative equality evidence. Each side's pattern is completed into a
+    full genotype over the materializable default surface so the encoded
+    feature difference is well defined. Malformed or registry-unknown refs are
+    skipped; the applied row count is surfaced as
+    ``ObjectivePosterior.preference_row_count`` so dropped rows stay visible.
+    """
+
+    if not compiled_priors.preference_observations:
+        return ()
+    default_by_gene = {
+        ref.gene_id: ref for ref in registry.default_genotype(materializable_only=True)
+    }
+    delta_unit = config.beliefs.preference_delta_per_strength_unit
+    rows: list[_PreferencePseudoRow] = []
+    for spec in compiled_priors.preference_observations:
+        left_ref, separator, right_ref = spec.item.target_ref.partition(">")
+        if not separator:
+            continue
+        left_members = _parse_pattern_ref(left_ref)
+        right_members = _parse_pattern_ref(right_ref)
+        if left_members is None or right_members is None:
+            continue
+        encoded_sides: list[EncodedCandidate] = []
+        try:
+            for side, members in (("left", left_members), ("right", right_members)):
+                genotype = dict(default_by_gene)
+                for member in members:
+                    genotype[member.gene_id] = member
+                encoded_sides.append(
+                    encode_candidate(
+                        f"preference_{side}:{spec.item.target_ref}",
+                        tuple(genotype.values()),
+                        registry=registry,
+                        pair_whitelist=pair_whitelist or None,
+                    )
+                )
+        except ValidationFailure:
+            continue
+        variance = max(spec.item.scale**2, _MIN_PRIOR_VARIANCE)
+        rows.append(
+            _PreferencePseudoRow(
+                left=encoded_sides[0],
+                right=encoded_sides[1],
+                target=spec.item.mean * delta_unit,
+                precision=(spec.item.observation_weight or 1.0) / variance,
+            )
+        )
+    return tuple(rows)
+
+
 def _sorted_feature_names(
     observations: Sequence[ValidEvalResult],
     *,
@@ -180,8 +284,16 @@ def _sorted_feature_names(
     prior_lookup: dict[str, tuple[float, float, float]],
     pair_whitelist: set[str],
     config: BayesLayerConfig,
+    preference_rows: Sequence[_PreferencePseudoRow] = (),
 ) -> tuple[str, ...]:
     feature_names = set(prior_lookup)
+    for row in preference_rows:
+        # Both sides of every preference must be representable, otherwise a
+        # preference over unobserved states would produce an all-zero
+        # difference row and silently carry no information.
+        for encoded in (row.left, row.right):
+            feature_names.update(encoded.main_effects)
+            feature_names.update(encoded.pair_effects)
     aggregates = _objective_aggregates(observations, registry=registry)
     include_active_gene_count = False
     for aggregate, encoded in iter_feature_memberships(
@@ -267,6 +379,12 @@ def _heuristic_fit_objective_surrogate(
     config: BayesLayerConfig,
     fallback_reason: str | None = None,
 ) -> ObjectivePosterior:
+    if fallback_reason is not None and compiled_priors.preference_observations:
+        # The heuristic backend cannot consume difference rows; record the
+        # inert preferences alongside the fallback so nothing goes silent.
+        fallback_reason = (
+            f"{fallback_reason} (preferences not applied on heuristic backend)"
+        )
     aggregates = _objective_aggregates(observations, registry=registry)
     pair_whitelist = _pair_whitelist(
         observations,
@@ -401,12 +519,19 @@ def fit_objective_surrogate(
     aggregates = _objective_aggregates(observations, registry=registry)
     baseline = fmean(item.utility_mean for item in aggregates) if aggregates else 0.0
     prior_lookup = _prior_lookup(compiled_priors, era_state=era_state)
+    preference_rows = _preference_pseudo_rows(
+        compiled_priors,
+        registry=registry,
+        pair_whitelist=pair_whitelist,
+        config=active_config,
+    )
     feature_order = _sorted_feature_names(
         observations,
         registry=registry,
         prior_lookup=prior_lookup,
         pair_whitelist=pair_whitelist,
         config=active_config,
+        preference_rows=preference_rows,
     )
     if not feature_order:
         return _heuristic_fit_objective_surrogate(
@@ -462,6 +587,25 @@ def fit_objective_surrogate(
         for feature_name, index in feature_index.items():
             if vector[index] != 0.0:
                 support_counter[feature_name] += aggregate.count
+
+    # Preference pseudo-observations enter as difference rows. They are not
+    # eval observations: support_counter and observation_count stay untouched,
+    # while their precisions honestly join effective_observation_count.
+    preference_row_count = 0
+    for row in preference_rows:
+        difference = _build_feature_vector(
+            row.left,
+            feature_index=feature_index,
+        ) - _build_feature_vector(row.right, feature_index=feature_index)
+        if not difference.any():
+            # Degenerate preference: both sides encode identically, so the
+            # row constrains nothing. Skipping keeps the applied count honest
+            # (preference_row_count < len(preference_observations)).
+            continue
+        design_rows.append(difference)
+        centered_utilities.append(row.target)
+        observation_precisions.append(row.precision)
+        preference_row_count += 1
 
     if not design_rows and not prior_lookup:
         return _heuristic_fit_objective_surrogate(
@@ -588,6 +732,7 @@ def fit_objective_surrogate(
             active_config.objective_surrogate.observation_noise_floor,
             sigma2_pool,
         ),
+        preference_row_count=preference_row_count,
     )
 
 
