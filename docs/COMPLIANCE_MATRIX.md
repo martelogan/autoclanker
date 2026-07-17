@@ -14,6 +14,7 @@ This document mirrors the machine-readable acceptance matrix at [`tests/complian
 | `M2-001` | `required` | Evaluation aggregation is patch-hash-aware and deterministic. |
 | `M2-002` | `required` | Objective and feasibility surrogates apply runtime prior decay and observation weight. |
 | `M2-003` | `required` | Eval-result validation preserves intended and realized genotype order. |
+| `M2-004` | `required` | Automatic candidate pools enumerate the joint factorial space up to the configured limit and record pool coverage in posterior artifacts, and hard-exclude masks are enforced in pool generation and ranking. |
 | `M3-001` | `required` | Session artifacts live under a configurable filesystem root. |
 | `M3-002` | `required` | Session state resumes from files with manifest-backed status metadata. |
 | `M3-003` | `required` | Commit decisions are persisted as structured session artifacts. |

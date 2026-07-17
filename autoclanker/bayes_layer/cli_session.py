@@ -23,7 +23,11 @@ from autoclanker.bayes_layer import (
     validate_adapter_config,
     validate_eval_result,
 )
-from autoclanker.bayes_layer.acquisition import generate_candidate_pool, rank_candidates
+from autoclanker.bayes_layer.acquisition import (
+    generate_candidate_pool,
+    masked_candidate_ids,
+    rank_candidates,
+)
 from autoclanker.bayes_layer.adapters import EvalLoopAdapter, load_adapter
 from autoclanker.bayes_layer.canonicalization import (
     CanonicalizationMode,
@@ -252,9 +256,13 @@ def _load_frontier(
     compiled: CompiledPriorBundle,
 ) -> FrontierDocument:
     if candidates_input is None:
-        return frontier_from_candidate_pairs(
-            generate_candidate_pool(registry, compiled_priors=compiled)
+        active_config = load_bayes_layer_config()
+        pool = generate_candidate_pool(
+            registry,
+            compiled_priors=compiled,
+            limit=active_config.candidate_pool.limit,
         )
+        return frontier_from_candidate_pairs(pool.candidates)
     return _frontier_from_payload(_load_payload(candidates_input))
 
 
@@ -315,11 +323,22 @@ def _compute_summary(
         era_state=era_state,
         config=active_config,
     )
+    pool = generate_candidate_pool(
+        registry,
+        compiled_priors=compiled,
+        limit=active_config.candidate_pool.limit,
+    )
+    summary_masked_ids = masked_candidate_ids(
+        pool.candidates,
+        registry=registry,
+        compiled_priors=compiled,
+    )
     ranked = rank_candidates(
-        generate_candidate_pool(registry, compiled_priors=compiled),
+        pool.candidates,
         registry=registry,
         objective_posterior=objective,
         feasibility_posterior=feasibility,
+        compiled_priors=compiled,
         config=active_config,
     )
     fit_runtime_ms = (time.perf_counter() - started) * 1000.0
@@ -371,6 +390,10 @@ def _compute_summary(
         objective_observation_noise=objective.observation_noise,
         objective_fallback_reason=objective.fallback_reason,
         objective_excluded_observation_count=objective_excluded_observation_count,
+        pool_coverage=pool.coverage,
+        pool_enumerated=pool.enumerated_count,
+        pool_reachable=pool.reachable_count,
+        masked_candidate_ids=summary_masked_ids,
         fit_runtime_ms=fit_runtime_ms,
         influence_summary=tuple(
             InfluenceSummary(
@@ -1163,12 +1186,19 @@ def handle_recommend_commit(args: argparse.Namespace) -> dict[str, JsonValue]:
         compiled_priors=compiled,
         era_state=era_state,
     )
+    active_config = load_bayes_layer_config()
+    pool = generate_candidate_pool(
+        registry,
+        compiled_priors=compiled,
+        limit=active_config.candidate_pool.limit,
+    )
     ranked = rank_candidates(
-        generate_candidate_pool(registry, compiled_priors=compiled),
+        pool.candidates,
         registry=registry,
         objective_posterior=objective,
         feasibility_posterior=feasibility,
         compiled_priors=compiled,
+        config=active_config,
     )
     decision = recommend_commit(
         session_id=args.session_id,

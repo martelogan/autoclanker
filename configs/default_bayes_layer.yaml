@@ -48,6 +48,7 @@ vram:
   surrogate:
     kind: bayesian_linear
 candidate_pool:
+  limit: 24
   mix:
     posterior_guided_ga: 0.5
     local_bayesian_neighbors: 0.2

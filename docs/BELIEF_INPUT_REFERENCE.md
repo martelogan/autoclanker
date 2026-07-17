@@ -220,6 +220,12 @@ Each risk value is bounded to `0`, `1`, `2`, or `3`.
 | `expert_prior` | `target`, `prior_family`, `mean`, `scale` | `target.target_kind`: `main_effect`, `pair_effect`, `feasibility_logit`, `vram_effect`; `prior_family`: `normal`, `logit_normal`; `scale > 0`; `observation_weight > 0` if present |
 | `graph_directive` | `members`, `directive`, `strength` | `directive`: `screen_include`, `screen_exclude`, `linkage_positive`, `linkage_negative`; `strength`: `1` to `3` |
 
+A `hard_exclude` constraint (and the hard mask co-compiled from an `exclusion`
+relation) is enforced, not advisory: any candidate containing every gene-state
+in its `scope` is filtered out of automatic candidate pools and excluded from
+candidate rankings. Explicitly running an eval on a masked candidate remains
+allowed as an operator override.
+
 Decay override bounds for `expert_prior.decay_override`:
 
 - `per_eval_multiplier`: greater than `0`, at most `1`

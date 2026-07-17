@@ -123,6 +123,11 @@ class FeasibilitySurrogateConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class CandidatePoolConfig:
+    limit: int
+
+
+@dataclass(frozen=True, slots=True)
 class AcquisitionConfig:
     kind: str
     score_formula: str
@@ -184,6 +189,7 @@ class BayesLayerConfig:
     utility: UtilityConfig
     objective_surrogate: ObjectiveSurrogateConfig
     feasibility_surrogate: FeasibilitySurrogateConfig
+    candidate_pool: CandidatePoolConfig
     acquisition: AcquisitionConfig
     query_policy: QueryPolicyConfig
     commit: CommitPolicyConfig
@@ -242,6 +248,9 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
     feasibility_surrogate_mapping = _require_mapping(
         feasibility_mapping.get("surrogate"),
         "feasibility.surrogate",
+    )
+    candidate_pool_mapping = _require_mapping(
+        document.get("candidate_pool"), "candidate_pool"
     )
     acquisition_mapping = _require_mapping(document.get("acquisition"), "acquisition")
     query_policy_mapping = _require_mapping(
@@ -328,6 +337,9 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
                 feasibility_surrogate_mapping,
                 "enable_failure_modes",
             ),
+        ),
+        candidate_pool=CandidatePoolConfig(
+            limit=_require_int(candidate_pool_mapping, "limit"),
         ),
         acquisition=AcquisitionConfig(
             kind=_require_str(acquisition_mapping, "kind"),

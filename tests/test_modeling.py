@@ -15,13 +15,18 @@ from autoclanker.bayes_layer import (
     load_serialized_payload,
     surrogate_objective as objective_module,
 )
-from autoclanker.bayes_layer.acquisition import generate_candidate_pool, rank_candidates
+from autoclanker.bayes_layer.acquisition import (
+    generate_candidate_pool,
+    genotype_matches_pattern_ref,
+    rank_candidates,
+)
 from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
 from autoclanker.bayes_layer.commit_policy import recommend_commit
 from autoclanker.bayes_layer.config import load_bayes_layer_config
 from autoclanker.bayes_layer.feature_encoder import aggregate_eval_results
 from autoclanker.bayes_layer.posterior_graph import build_posterior_graph
 from autoclanker.bayes_layer.query_policy import suggest_queries
+from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.surrogate_feasibility import fit_feasibility_surrogate
 from autoclanker.bayes_layer.surrogate_objective import (
     encode_and_score_candidate,
@@ -29,12 +34,17 @@ from autoclanker.bayes_layer.surrogate_objective import (
 )
 from autoclanker.bayes_layer.types import (
     CompiledPriorBundle,
+    CompiledPriorItem,
     FeasibilityPosterior,
     GeneStateRef,
     ObjectivePosterior,
     PosteriorFeature,
+    PriorSpec,
     RankedCandidate,
+    RelationBelief,
+    SessionContext,
     ValidAdapterConfig,
+    ValidatedBeliefBatch,
 )
 from tests.compliance import covers
 
@@ -169,7 +179,7 @@ def test_modeling_stack_scores_candidates_and_recommends_commit() -> None:
         ),
     )
     ranked = rank_candidates(
-        generate_candidate_pool(registry, compiled_priors=compiled),
+        generate_candidate_pool(registry, compiled_priors=compiled).candidates,
         registry=registry,
         objective_posterior=objective,
         feasibility_posterior=feasibility,
@@ -382,11 +392,263 @@ def test_generate_candidate_pool_skips_invalid_strategy_materialization_refs(
 
     pool = generate_candidate_pool(registry, compiled_priors=_empty_bundle())
     candidate_ids = {
-        tuple(ref.canonical_key for ref in genotype) for _candidate_id, genotype in pool
+        tuple(ref.canonical_key for ref in genotype)
+        for _candidate_id, genotype in pool.candidates
     }
 
     assert candidate_ids
-    assert len(candidate_ids) == len(pool)
+    assert len(candidate_ids) == len(pool.candidates)
+
+
+def _two_gene_registry() -> GeneRegistry:
+    return GeneRegistry.from_mapping(
+        {"gene_a": ("a0", "a1"), "gene_b": ("b0", "b1")},
+        defaults={"gene_a": "a0", "gene_b": "b0"},
+    )
+
+
+def _mask_bundle(target_ref: str, *, era_id: str = "era_003") -> CompiledPriorBundle:
+    return replace(
+        _empty_bundle(era_id=era_id),
+        hard_masks=(
+            PriorSpec(
+                source_belief_id="belief_mask",
+                item=CompiledPriorItem(
+                    target_kind="mask",
+                    target_ref=target_ref,
+                    prior_family="hard_mask",
+                    mean=1.0,
+                    scale=0.01,
+                ),
+            ),
+        ),
+    )
+
+
+def _genotype_members(genotype: tuple[GeneStateRef, ...]) -> set[tuple[str, str]]:
+    return {(ref.gene_id, ref.state_id) for ref in genotype}
+
+
+@covers("M2-004")
+def test_generate_candidate_pool_enumerates_full_factorial_within_limit() -> None:
+    registry = _two_gene_registry()
+
+    pool = generate_candidate_pool(
+        registry,
+        compiled_priors=_empty_bundle(),
+        limit=24,
+    )
+    signatures = {
+        frozenset(_genotype_members(genotype))
+        for _candidate_id, genotype in pool.candidates
+    }
+
+    # Pre-fix the automatic pool enumerated only defaults, single flips, pair
+    # priors, and strategy groups: the joint (a1, b1) combination was
+    # structurally unreachable and the pool held 3 of 4 reachable genotypes.
+    assert len(pool.candidates) == 4
+    assert frozenset({("gene_a", "a1"), ("gene_b", "b1")}) in signatures
+    assert pool.reachable_count == 4
+    assert pool.coverage == 1.0
+    assert pool.enumerated_count == 4
+    assert pool.mask_filtered_count == 0
+
+
+@covers("M2-004")
+def test_pool_coverage_reported_when_limit_binds() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+
+    pool = generate_candidate_pool(
+        registry,
+        compiled_priors=_empty_bundle(),
+        limit=24,
+    )
+
+    assert pool.enumerated_count == 24
+    assert len(pool.candidates) == 24
+    assert pool.reachable_count == 72
+    assert abs(pool.coverage - (24.0 / 72.0)) < 1.0e-12
+    joint_optimum = {
+        ("parser.matcher", "matcher_compiled"),
+        ("parser.plan", "plan_context_pair"),
+    }
+    assert any(
+        joint_optimum <= _genotype_members(genotype)
+        for _candidate_id, genotype in pool.candidates
+    )
+
+
+@covers("M2-004")
+def test_hard_exclude_mask_removes_candidates_from_pool() -> None:
+    registry = _two_gene_registry()
+    bundle = _mask_bundle("pattern:gene_a=a1,gene_b=b1")
+
+    pool = generate_candidate_pool(registry, compiled_priors=bundle, limit=24)
+
+    masked_pair = {("gene_a", "a1"), ("gene_b", "b1")}
+    assert all(
+        not masked_pair <= _genotype_members(genotype)
+        for _candidate_id, genotype in pool.candidates
+    )
+    assert len(pool.candidates) == 3
+    assert pool.mask_filtered_count == 1
+    assert pool.reachable_count == 4
+
+
+@covers("M2-004")
+def test_hard_exclude_mask_filters_explicit_frontier_ranking() -> None:
+    registry = _two_gene_registry()
+    bundle = _mask_bundle("pattern:gene_a=a1,gene_b=b1")
+    objective = ObjectivePosterior(
+        era_id="era_003",
+        baseline_utility=0.0,
+        features=(),
+        observation_count=0,
+    )
+    feasibility = FeasibilityPosterior(
+        era_id="era_003",
+        baseline_valid_probability=1.0,
+        features=(),
+        failure_mode_biases={},
+        observation_count=0,
+    )
+
+    def _ref(gene_id: str, state_id: str) -> GeneStateRef:
+        return GeneStateRef(gene_id=gene_id, state_id=state_id)
+
+    ranked = rank_candidates(
+        (
+            ("cand_default", (_ref("gene_a", "a0"), _ref("gene_b", "b0"))),
+            ("cand_a1", (_ref("gene_a", "a1"), _ref("gene_b", "b0"))),
+            ("cand_b1", (_ref("gene_a", "a0"), _ref("gene_b", "b1"))),
+            ("cand_masked", (_ref("gene_a", "a1"), _ref("gene_b", "b1"))),
+        ),
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+        compiled_priors=bundle,
+    )
+    ranked_ids = {candidate.candidate_id for candidate in ranked}
+
+    assert "cand_masked" not in ranked_ids
+    assert ranked_ids == {"cand_default", "cand_a1", "cand_b1"}
+
+
+@covers("M2-004")
+def test_exclusion_relation_does_not_reinject_masked_combo() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    batch = ValidatedBeliefBatch(
+        session_context=SessionContext(era_id="era_003", session_id="session_mask"),
+        beliefs=(
+            RelationBelief(
+                id="belief_exclusion",
+                confidence_level=3,
+                members=(
+                    GeneStateRef(gene_id="parser.matcher", state_id="matcher_jit"),
+                    GeneStateRef(gene_id="parser.plan", state_id="plan_full_scan"),
+                ),
+                relation="exclusion",
+                strength=2,
+            ),
+        ),
+        canonical_payload={},
+    )
+    compiled = compile_beliefs(batch, registry, EraState(era_id="era_003"))
+
+    # The exclusion relation co-compiles a pair prior; pre-fix that pair prior
+    # manufactured the excluded combo straight into the automatic pool.
+    assert compiled.hard_masks
+    assert compiled.pair_priors
+
+    pool = generate_candidate_pool(registry, compiled_priors=compiled)
+    excluded_pair = {
+        ("parser.matcher", "matcher_jit"),
+        ("parser.plan", "plan_full_scan"),
+    }
+    assert all(
+        not excluded_pair <= _genotype_members(genotype)
+        for _candidate_id, genotype in pool.candidates
+    )
+    assert pool.mask_filtered_count >= 1
+
+
+@covers("M2-004")
+def test_mask_subset_matching_appears_in_influence_summary() -> None:
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    mask_ref = "pattern:parser.matcher=matcher_jit,parser.plan=plan_full_scan"
+    hint_ref = "pattern:parser.matcher=matcher_compiled,parser.plan=plan_context_pair"
+    bundle = replace(
+        _mask_bundle(mask_ref),
+        candidate_generation_hints=(
+            PriorSpec(
+                source_belief_id="belief_hint",
+                item=CompiledPriorItem(
+                    target_kind="screening_hint",
+                    target_ref=hint_ref,
+                    prior_family="screening_hint",
+                    mean=2.0,
+                    scale=0.6,
+                ),
+            ),
+        ),
+    )
+    objective = ObjectivePosterior(
+        era_id="era_003",
+        baseline_utility=0.0,
+        features=(),
+        observation_count=0,
+    )
+    feasibility = FeasibilityPosterior(
+        era_id="era_003",
+        baseline_valid_probability=1.0,
+        features=(),
+        failure_mode_biases={},
+        observation_count=0,
+    )
+
+    # Subset masks match candidates containing every mask member even when the
+    # registry has more genes than the mask scope (pre-fix only a full-genotype
+    # pattern_ref string match was attempted).
+    masked_genotype = _candidate_with_overrides(
+        adapter,
+        optim_lr="matcher_jit",
+        model_depth="plan_full_scan",
+    )
+    assert genotype_matches_pattern_ref(masked_genotype, mask_ref, registry=registry)
+    assert not genotype_matches_pattern_ref(
+        registry.default_genotype(),
+        mask_ref,
+        registry=registry,
+    )
+
+    # Pattern-scoped specs surface in ranked influence strings by the same
+    # subset semantics. Mask-matching candidates are enforced out of rankings,
+    # so the ranked-path assertion uses the co-located screening-hint spec.
+    ranked = rank_candidates(
+        (
+            (
+                "cand_pair",
+                _candidate_with_overrides(
+                    adapter,
+                    optim_lr="matcher_compiled",
+                    model_depth="plan_context_pair",
+                ),
+            ),
+        ),
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+        compiled_priors=bundle,
+    )
+
+    assert ranked[0].candidate_id == "cand_pair"
+    assert f"belief_hint -> {hint_ref}" in ranked[0].influence_summary
+    assert all(
+        not item.startswith("belief_mask ->") for item in ranked[0].influence_summary
+    )
 
 
 @covers("M4-001")
@@ -879,7 +1141,7 @@ def test_acquisition_falls_back_when_sampling_is_unavailable(
         _always_missing_sample_factor,
     )
     ranked = rank_candidates(
-        generate_candidate_pool(registry, compiled_priors=compiled),
+        generate_candidate_pool(registry, compiled_priors=compiled).candidates,
         registry=registry,
         objective_posterior=objective,
         feasibility_posterior=feasibility,

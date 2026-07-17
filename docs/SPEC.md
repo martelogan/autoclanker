@@ -335,16 +335,30 @@ Requirements:
   modeled, heavily replicated candidates and stay large for candidates
   touching never-modeled genes;
 - record additive diagnostics including backend choice, condition number,
-  observation count, effective observation count, observation noise, and
-  fallback reason when the exact path is abandoned;
+  observation count, effective observation count, observation noise, fallback
+  reason when the exact path is abandoned, and candidate-pool coverage
+  (`pool_coverage`, `pool_enumerated`, `pool_reachable`, plus any
+  `masked_candidate_ids`) in the posterior summary;
 - keep unresolved free text metadata-only unless it already canonicalized into
-  typed beliefs.
+  typed beliefs;
+- enforce hard masks as filters over candidate generation and candidate
+  ranking; they are never soft penalties. Mask patterns match by subset
+  semantics (a candidate is masked when it contains every gene-state member of
+  the mask pattern), masked genotypes are filtered from automatic pools before
+  candidate IDs are assigned, and masked candidates from explicit frontiers
+  are excluded from rankings. Running an eval on a masked candidate explicitly
+  remains allowed as an operator override.
 
 When the objective posterior is sampleable and the session has observed signal,
 `constrained_thompson_sampling` must perform real finite-pool sampling over the
-explicit candidate pool. Prior-only cold starts and numerically unsafe sampling
-paths must fall back automatically to the deterministic optimistic scorer and
-surface that backend choice in machine-readable outputs.
+explicit candidate pool. Automatic candidate pools must complete the joint
+factorial space over materializable genes deterministically up to the
+configured limit (`candidate_pool.limit`) — joint non-default combinations are
+first-class pool members, not manual escape hatches — and record the achieved
+`pool_coverage` (enumerated / reachable) in posterior artifacts. Prior-only
+cold starts and numerically unsafe sampling paths must fall back automatically
+to the deterministic optimistic scorer and surface that backend choice in
+machine-readable outputs.
 
 ### 3.8 Generic adapter protocol
 

@@ -60,6 +60,12 @@
     "status": "active"
   },
   {
+    "requirement_id": "M2-004",
+    "gate": "required",
+    "description": "Automatic candidate pools enumerate the joint factorial space up to the configured limit and record pool coverage in posterior artifacts, and hard-exclude masks are enforced in pool generation and ranking.",
+    "status": "active"
+  },
+  {
     "requirement_id": "M3-001",
     "gate": "required",
     "description": "Session artifacts live under a configurable filesystem root.",

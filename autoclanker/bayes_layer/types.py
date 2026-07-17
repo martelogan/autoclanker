@@ -646,6 +646,23 @@ class PosteriorGraph:
 
 
 @dataclass(frozen=True, slots=True)
+class CandidatePool:
+    """Automatic candidate pool plus coverage diagnostics.
+
+    ``coverage`` is ``enumerated_count / reachable_count`` capped at ``1.0``,
+    where ``reachable_count`` is the full factorial space over materializable
+    genes. ``mask_filtered_count`` counts distinct genotypes excluded by
+    compiled hard masks before candidate IDs were assigned.
+    """
+
+    candidates: tuple[tuple[str, tuple[GeneStateRef, ...]], ...]
+    enumerated_count: int
+    reachable_count: int
+    coverage: float
+    mask_filtered_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class RankedCandidate:
     candidate_id: str
     genotype: tuple[GeneStateRef, ...]
@@ -714,6 +731,10 @@ class PosteriorSummary:
     objective_observation_noise: float | None = None
     objective_fallback_reason: str | None = None
     objective_excluded_observation_count: int = 0
+    pool_coverage: float | None = None
+    pool_enumerated: int | None = None
+    pool_reachable: int | None = None
+    masked_candidate_ids: tuple[str, ...] = ()
     fit_runtime_ms: float | None = None
     suggest_runtime_ms: float | None = None
     influence_summary: tuple[InfluenceSummary, ...] = ()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 
 from collections.abc import Mapping, Sequence
 
@@ -12,6 +13,7 @@ from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.surrogate_feasibility import predict_valid_probability
 from autoclanker.bayes_layer.surrogate_objective import encode_and_score_candidate
 from autoclanker.bayes_layer.types import (
+    CandidatePool,
     CompiledPriorBundle,
     EncodedCandidate,
     FeasibilityPosterior,
@@ -19,6 +21,7 @@ from autoclanker.bayes_layer.types import (
     GeneStateRef,
     ObjectivePosterior,
     RankedCandidate,
+    ValidationFailure,
 )
 
 _THOMPSON_DRAW_COUNT = 32
@@ -26,21 +29,90 @@ _OPTIMISM_WEIGHT = 0.5
 _SAMPLE_JITTER_STEPS = (0.0, 1.0e-10, 1.0e-8, 1.0e-6)
 
 
+def genotype_matches_pattern_ref(
+    genotype: Sequence[GeneStateRef],
+    target_ref: str,
+    *,
+    registry: GeneRegistry,
+) -> bool:
+    """Return True when the pattern's members are a subset of the genotype.
+
+    Pattern refs use the ``pattern:g1=s1,g2=s2,...`` format emitted by
+    ``GeneRegistry.pattern_ref``. Matching uses subset semantics — a candidate
+    is matched when it contains every listed gene-state member — never
+    full-string equality. Malformed refs return False; operator-authored data
+    must never crash matching.
+    """
+
+    if not target_ref.startswith("pattern:"):
+        return False
+    body = target_ref.removeprefix("pattern:")
+    if not body:
+        return False
+    members: set[tuple[str, str]] = set()
+    for chunk in body.split(","):
+        if "=" not in chunk:
+            return False
+        gene_id, state_id = chunk.split("=", maxsplit=1)
+        if not gene_id or not state_id:
+            return False
+        members.add((gene_id, state_id))
+    try:
+        canonical = registry.canonicalize_members(genotype)
+    except ValidationFailure:
+        canonical = tuple(genotype)
+    genotype_members = {(ref.gene_id, ref.state_id) for ref in canonical}
+    return members.issubset(genotype_members)
+
+
+def masked_candidate_ids(
+    candidates: Sequence[tuple[str, Sequence[GeneStateRef]]],
+    *,
+    registry: GeneRegistry,
+    compiled_priors: CompiledPriorBundle | None,
+) -> tuple[str, ...]:
+    """Return the candidate IDs excluded by compiled hard masks."""
+
+    if compiled_priors is None or not compiled_priors.hard_masks:
+        return ()
+    mask_refs = tuple(spec.item.target_ref for spec in compiled_priors.hard_masks)
+    return tuple(
+        candidate_id
+        for candidate_id, genotype in candidates
+        if any(
+            genotype_matches_pattern_ref(genotype, mask_ref, registry=registry)
+            for mask_ref in mask_refs
+        )
+    )
+
+
 def generate_candidate_pool(
     registry: GeneRegistry,
     *,
     compiled_priors: CompiledPriorBundle,
     limit: int = 24,
-) -> tuple[tuple[str, tuple[GeneStateRef, ...]], ...]:
+) -> CandidatePool:
     default_genotype = list(registry.default_genotype(materializable_only=True))
     default_by_gene = {ref.gene_id: ref for ref in default_genotype}
     candidates: list[tuple[str, tuple[GeneStateRef, ...]]] = []
     seen: set[tuple[str, ...]] = set()
+    mask_refs = tuple(spec.item.target_ref for spec in compiled_priors.hard_masks)
+    mask_filtered_count = 0
 
     def add_candidate(genotype: Sequence[GeneStateRef]) -> None:
+        nonlocal mask_filtered_count
         ordered = tuple(sorted(genotype, key=registry.sort_key))
         signature = tuple(ref.canonical_key for ref in ordered)
         if signature in seen or len(candidates) >= limit:
+            return
+        if any(
+            genotype_matches_pattern_ref(ordered, mask_ref, registry=registry)
+            for mask_ref in mask_refs
+        ):
+            # Filter before ID assignment so cand_auto IDs stay contiguous
+            # and deterministic; count each distinct masked genotype once.
+            seen.add(signature)
+            mask_filtered_count += 1
             return
         seen.add(signature)
         candidates.append((f"cand_auto_{len(candidates) + 1:03d}", ordered))
@@ -86,7 +158,36 @@ def generate_candidate_pool(
             genotype[gene_id] = GeneStateRef(gene_id=gene_id, state_id=state_id)
         if valid_group:
             add_candidate(tuple(genotype.values()))
-    return tuple(candidates[:limit])
+
+    # Full-factorial completion: fill remaining capacity deterministically so
+    # joint non-default combinations are reachable by the automatic pool.
+    # Genes iterate in sorted order with states in declaration order; the
+    # rightmost gene varies fastest. add_candidate dedupes by canonical
+    # signature and respects the limit, so existing positional IDs stay stable.
+    gene_ids = sorted(registry.materializable_gene_ids())
+    state_axes = [
+        tuple(
+            GeneStateRef(gene_id=gene_id, state_id=state_id)
+            for state_id in registry.genes[gene_id].states
+        )
+        for gene_id in gene_ids
+    ]
+    reachable_count = 1
+    for axis in state_axes:
+        reachable_count *= len(axis)
+    for combination in itertools.product(*state_axes):
+        if len(candidates) >= limit:
+            break
+        add_candidate(combination)
+
+    enumerated = tuple(candidates[:limit])
+    return CandidatePool(
+        candidates=enumerated,
+        enumerated_count=len(enumerated),
+        reachable_count=reachable_count,
+        coverage=min(1.0, len(enumerated) / float(reachable_count)),
+        mask_filtered_count=mask_filtered_count,
+    )
 
 
 def _candidate_influence_summary(
@@ -108,7 +209,17 @@ def _candidate_influence_summary(
     )
     summaries: list[str] = []
     for spec in compiled_priors.all_items:
-        if spec.item.target_ref not in active_refs:
+        matched = spec.item.target_ref in active_refs
+        if not matched and spec.item.target_kind in ("mask", "screening_hint"):
+            # Pattern-scoped specs match by subset semantics: in registries
+            # with more genes than the pattern scope, the full-genotype
+            # pattern_ref never string-equals the spec's target_ref.
+            matched = genotype_matches_pattern_ref(
+                encoded.genotype,
+                spec.item.target_ref,
+                registry=registry,
+            )
+        if not matched:
             continue
         summaries.append(f"{spec.source_belief_id} -> {spec.item.target_ref}")
         if len(summaries) >= 4:
@@ -293,6 +404,22 @@ def rank_candidates(
     config: BayesLayerConfig | None = None,
 ) -> tuple[RankedCandidate, ...]:
     active_config = config or load_bayes_layer_config()
+    # Hard masks are enforced as filters, never soft penalties: masked
+    # candidates are excluded from the returned ranking entirely (surfaced
+    # additively via posterior-summary masked_candidate_ids).
+    masked_ids = set(
+        masked_candidate_ids(
+            candidates,
+            registry=registry,
+            compiled_priors=compiled_priors,
+        )
+    )
+    if masked_ids:
+        candidates = [
+            (candidate_id, genotype)
+            for candidate_id, genotype in candidates
+            if candidate_id not in masked_ids
+        ]
     pair_whitelist = _objective_pair_whitelist(objective_posterior) or {
         feature.feature_name
         for feature in objective_posterior.features

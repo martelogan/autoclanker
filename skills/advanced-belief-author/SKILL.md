@@ -37,6 +37,7 @@ artifacts before escalating to advanced beliefs.
 
 - Use `expert_prior` when the user wants an explicit prior family, mean, scale, or decay.
 - Use `graph_directive` when the user wants explicit pair inclusion/exclusion or linkage control.
+- Use a `constraint` with `hard_exclude` when a combination must never be proposed: it filters matching candidates out of automatic pools and rankings (it is an enforced mask, not a soft penalty).
 - Leave rough human-language suggestions as `proposal` unless the user has enough information to bind them to concrete genes or pairs.
 
 4. Prefer this escalation ladder.
