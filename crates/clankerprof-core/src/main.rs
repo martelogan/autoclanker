@@ -1,4 +1,4 @@
-use clankerprof_core::compare::{compare_json, CompareOptions, COMPARE_SCHEMA_VERSION};
+use clankerprof_core::compare::{compare_runs_json, CompareOptions, COMPARE_SCHEMA_VERSION};
 use clankerprof_core::facts::sample_facts_from_json;
 use clankerprof_core::model::ProfileFacts;
 use clankerprof_core::render::{
@@ -288,12 +288,13 @@ struct ReportArgs {
 
 #[derive(Args)]
 struct CompareArgs {
-    /// Baseline report JSON path.
-    #[arg(long, overrides_with = "before")]
-    before: PathBuf,
-    /// Candidate report JSON path.
-    #[arg(long, overrides_with = "after")]
-    after: PathBuf,
+    /// Baseline report JSON path(s). Repeatable: run i pairs before[i] with
+    /// after[i]; n>=2 aggregates with a paired-t significance gate.
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    before: Vec<PathBuf>,
+    /// Candidate report JSON path(s). Repeatable, paired with --before.
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    after: Vec<PathBuf>,
     /// Absolute percentage-point regression threshold.
     // String, not f64: the strict shared grammar (f64::from_str + finiteness,
     // mirrored by Python's strict_float) owns the error message.
@@ -1372,13 +1373,28 @@ fn run_compare(args: CompareArgs) -> Result<i32, String> {
         focus_slices: split_focus(args.focus_slices.as_deref()),
         focus_boundaries: split_focus(args.focus_boundaries.as_deref()),
     };
-    let before_payload = clankerprof_core::jsonio::parse_strict_json(
-        &std::fs::read_to_string(&args.before).map_err(|error| error.to_string())?,
-    )?;
-    let after_payload = clankerprof_core::jsonio::parse_strict_json(
-        &std::fs::read_to_string(&args.after).map_err(|error| error.to_string())?,
-    )?;
-    let payload = compare_json(&before_payload, &after_payload, &options)?;
+    // --before/--after are repeatable; run i pairs before[i] with after[i].
+    // n==1 is byte-identical to the single-run verdict; unequal or zero counts
+    // fail closed with the shared message inside compare_runs_json.
+    let before_payloads = args
+        .before
+        .iter()
+        .map(|path| {
+            clankerprof_core::jsonio::parse_strict_json(
+                &std::fs::read_to_string(path).map_err(|error| error.to_string())?,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let after_payloads = args
+        .after
+        .iter()
+        .map(|path| {
+            clankerprof_core::jsonio::parse_strict_json(
+                &std::fs::read_to_string(path).map_err(|error| error.to_string())?,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let payload = compare_runs_json(&before_payloads, &after_payloads, &options)?;
     let has_regression = payload
         .get("has_regression")
         .and_then(serde_json::Value::as_bool)

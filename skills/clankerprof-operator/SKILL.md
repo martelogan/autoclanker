@@ -94,6 +94,27 @@ fields keep the legacy share-only gate, recorded per row as
 
 The same codes apply through `autoclanker pprof compare` and `clankerprof-rs`.
 
+For a statistically defensible verdict, gate on several benchmark runs instead
+of one noisy sample. `--before`/`--after` are repeatable (equal, non-zero
+counts on each side): run `i` pairs `before[i]` with `after[i]`. A single pair
+is byte-identical to the single-run verdict; two or more aggregate the per-run
+share deltas and add a one-sided paired Student t significance gate — a
+regression then needs the dual-axis conjunction on the mean values AND a
+significant paired result. Recommend three or more runs so the test has power.
+
+```bash
+clankerprof compare \
+  --before r1-before.json --after r1-after.json \
+  --before r2-before.json --after r2-after.json \
+  --before r3-before.json --after r3-after.json
+```
+
+Multi-run verdicts add a per-row `"paired"` block (`n`, `mean_delta_pct`,
+`std_delta_pct`, `t_stat`, `significant`), a top-level `"runs"`, per-run
+`before_total_ns_runs`/`after_total_ns_runs` integer arrays, and float run-mean
+totals. Unequal or zero counts exit `2` with
+`Compare requires the same number of --before and --after reports.`
+
 When real-profile reference artifacts are available locally, use the parity
 helper. Do not commit profiles or private reference outputs.
 

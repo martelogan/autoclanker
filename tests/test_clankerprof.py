@@ -48,6 +48,7 @@ from clankerprof.compare import (
     CompareOptions,
     compare_boundary_json,
     compare_json,
+    compare_runs_json,
     compare_slice_json,
 )
 from clankerprof.facts import (
@@ -1093,6 +1094,188 @@ def test_clankerprof_compare_regression_exit_is_distinct_from_validation(
         envelope = json.loads(captured.err)
         assert envelope["ok"] is False
         assert envelope["error"]
+
+
+def _timed_slice_report(
+    total: int, app_pct: float, app_time: int, other_pct: float, other_time: int
+) -> dict[str, Any]:
+    return {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": total},
+        "slices": [
+            {"name": "app", "pct": app_pct, "time_ns": app_time},
+            {"name": "other", "pct": other_pct, "time_ns": other_time},
+        ],
+    }
+
+
+def test_clankerprof_compare_multi_run_paired_gate() -> None:
+    # Three runs whose mean app-share delta is +10pp with modest variance: the
+    # paired t is above the dof=2 critical value, so the dual-axis regression
+    # stands. Same means with huge variance fall below the critical value and
+    # read 'stable' with significant False.
+    befores = [
+        _timed_slice_report(10_000_000_000, 50.0, 5_000_000_000, 50.0, 5_000_000_000)
+        for _ in range(3)
+    ]
+    afters = [
+        _timed_slice_report(12_000_000_000, 60.0, 7_200_000_000, 40.0, 4_800_000_000),
+        _timed_slice_report(12_100_000_000, 61.0, 7_300_000_000, 39.0, 4_800_000_000),
+        _timed_slice_report(11_900_000_000, 59.0, 7_100_000_000, 41.0, 4_800_000_000),
+    ]
+    compared = compare_runs_json(befores, afters)
+    assert compared["has_regression"] is True
+    assert compared["runs"] == 3
+    assert compared["schema_version"] == COMPARE_SCHEMA_VERSION
+    assert compared["before_total_ns"] == 10_000_000_000.0
+    assert compared["before_total_ns_runs"] == [
+        10_000_000_000,
+        10_000_000_000,
+        10_000_000_000,
+    ]
+    assert compared["after_total_ns_runs"] == [
+        12_000_000_000,
+        12_100_000_000,
+        11_900_000_000,
+    ]
+    by_name = {
+        cast(str, row["name"]): row
+        for row in cast(list[dict[str, Any]], compared["slices"])
+    }
+    app = by_name["app"]
+    assert app["status"] == "regression"
+    assert app["gate_basis"] == "share_and_time"
+    assert app["delta_abs"] == 10.0
+    assert app["paired"] == {
+        "n": 3,
+        "mean_delta_pct": 10.0,
+        "std_delta_pct": 1.0,
+        "t_stat": 17.32050807568877,
+        "significant": True,
+    }
+
+    # Same +10pp mean, wildly varying per run (deltas 40, -20, 10): t below the
+    # critical value, so the regression is not significant.
+    noisy_afters = [
+        _timed_slice_report(12_000_000_000, 90.0, 7_000_000_000, 10.0, 5_000_000_000),
+        _timed_slice_report(12_000_000_000, 30.0, 7_000_000_000, 70.0, 5_000_000_000),
+        _timed_slice_report(12_000_000_000, 60.0, 7_000_000_000, 40.0, 5_000_000_000),
+    ]
+    noisy = compare_runs_json(befores, noisy_afters)
+    assert noisy["has_regression"] is False
+    noisy_app = {
+        cast(str, row["name"]): row
+        for row in cast(list[dict[str, Any]], noisy["slices"])
+    }["app"]
+    assert noisy_app["status"] == "stable"
+    assert noisy_app["paired"]["mean_delta_pct"] == 10.0
+    assert noisy_app["paired"]["significant"] is False
+
+
+def test_clankerprof_compare_multi_run_degenerate_zero_variance() -> None:
+    # Identical share-only deltas each run: the sample std is zero, so the
+    # statistic is undefined (t_stat null) but the consistent positive delta is
+    # significant. Share-only rows keep the recorded fallback and still gate.
+    befores = [
+        _compare_slice_report([{"name": "hot", "pct": 10.0, "frames": []}])
+        for _ in range(3)
+    ]
+    afters = [
+        _compare_slice_report([{"name": "hot", "pct": 50.0, "frames": []}])
+        for _ in range(3)
+    ]
+    compared = compare_runs_json(befores, afters)
+    row = cast(list[dict[str, Any]], compared["slices"])[0]
+    assert row["paired"]["t_stat"] is None
+    assert row["paired"]["significant"] is True
+    assert row["paired"]["std_delta_pct"] == 0.0
+    assert row["gate_basis"] == "share_only"
+    assert compared["has_regression"] is True
+
+
+def test_clankerprof_compare_multi_run_requires_equal_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Direct API: zero and unequal counts share one message.
+    report = _compare_slice_report([{"name": "hot", "pct": 10.0}])
+    for befores, afters in (([report], []), ([report, report], [report])):
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Compare requires the same number of --before and --after reports\."
+            ),
+        ):
+            compare_runs_json(befores, afters)
+
+    # CLI: mismatched --before/--after counts exit 2 with the shared envelope.
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    before_path.write_text(json.dumps(report), encoding="utf-8")
+    after_path.write_text(json.dumps(report), encoding="utf-8")
+    exit_code = clankerprof_main(
+        [
+            "compare",
+            "--before",
+            str(before_path),
+            "--after",
+            str(after_path),
+            "--before",
+            str(before_path),
+        ]
+    )
+    assert exit_code == 2
+    envelope = _error_envelope(capsys)
+    assert (
+        envelope["error"]
+        == "Compare requires the same number of --before and --after reports."
+    )
+
+
+def test_clankerprof_compare_single_run_output_is_unchanged() -> None:
+    # n==1 through compare_runs_json is byte-identical to the single-run
+    # verdict: no 'runs'/'paired' keys, so the existing byte-parity flag matrix
+    # is unaffected.
+    before = _timed_slice_report(100, 10.0, 10, 90.0, 90)
+    after = _timed_slice_report(100, 50.0, 50, 50.0, 50)
+    via_runs = compare_runs_json([before], [after])
+    direct = compare_json(before, after)
+    assert via_runs == direct
+    assert "runs" not in via_runs
+    assert all(
+        "paired" not in row for row in cast(list[dict[str, Any]], via_runs["slices"])
+    )
+
+
+def test_clankerprof_compare_multi_run_boundary_reports() -> None:
+    # Multi-run aggregation covers boundary reports too, with the paired block
+    # on every row and the same significance gate.
+    def boundary(total: int, pct: float, time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_boundaries",
+            "summary": {"total_time_ns": total},
+            "boundaries": [
+                {
+                    "name": "web",
+                    "pct_of_profile": pct,
+                    "total_time_ns": time,
+                }
+            ],
+        }
+
+    befores = [boundary(1000, 40.0, 400) for _ in range(3)]
+    afters = [
+        boundary(1200, 60.0, 720),
+        boundary(1200, 61.0, 730),
+        boundary(1200, 59.0, 710),
+    ]
+    compared = compare_runs_json(befores, afters)
+    assert compared["projection"] == "boundaries"
+    assert compared["runs"] == 3
+    web = cast(list[dict[str, Any]], compared["rows"])[0]
+    assert web["status"] == "regression"
+    assert web["paired"]["n"] == 3
+    assert web["paired"]["significant"] is True
+    assert compared["has_regression"] is True
 
 
 def test_clankerprof_boundary_compare_orders_top_improvements_by_magnitude() -> None:

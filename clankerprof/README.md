@@ -520,6 +520,36 @@ tell a measured regression from garbage input. The same codes apply through
 usable in CI or benchmark harnesses without depending on terminal-only
 summaries.
 
+### Multi-run gating
+
+`--before`/`--after` are repeatable: pass one pair per benchmark run (an equal,
+non-zero count on each side, or the CLI exits `2` with
+`Compare requires the same number of --before and --after reports.`). Run `i`
+pairs `before[i]` with `after[i]`. A single pair is byte-identical to the
+single-run verdict above; two or more runs aggregate the per-run share deltas
+and add a one-sided paired Student t significance gate (alpha=0.05), so a noisy
+one-off swing no longer trips the gate:
+
+```bash
+clankerprof compare \
+  --before run1-before.json --after run1-after.json \
+  --before run2-before.json --after run2-after.json \
+  --before run3-before.json --after run3-after.json
+```
+
+In multi-run mode a row regresses only when the dual-axis conjunction holds on
+the aggregate (mean) values AND the paired test is significant in the
+regression direction. The statistic is exact and table-driven — an embedded
+critical-value table (`scipy.stats.t.ppf(0.95, dof)` for `dof` 1..30, the
+normal limit beyond) pinned as identical `f64` literals in Python and Rust, so
+no p-values or special functions enter the gate and the verdict stays
+byte-identical across languages. Each row gains a `"paired"` block
+(`n`, `mean_delta_pct`, `std_delta_pct`, `t_stat`, `significant`); the top level
+gains `"runs"`, per-run integer `before_total_ns_runs`/`after_total_ns_runs`
+arrays, and `before_total_ns`/`after_total_ns` as run means (widened to float).
+Zero-variance runs report `t_stat: null` and stay significant in the shared
+direction. Recommended: three or more runs so the paired test has power.
+
 ## Library Map
 
 | Module | Purpose |

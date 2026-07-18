@@ -47,7 +47,7 @@ from clankerprof.analysis import (
     runtime_rules_from_file,
     validate_slice_definitions,
 )
-from clankerprof.compare import CompareOptions, compare_json
+from clankerprof.compare import CompareOptions, compare_runs_json
 from clankerprof.facts import (
     SampleFactsInput,
     dumps_sample_facts,
@@ -1413,14 +1413,22 @@ def _compare_time_threshold(raw: str) -> int:
     return value
 
 
-def run_compare(args: argparse.Namespace) -> dict[str, Any]:
-    before = parse_strict_json(Path(args.before).read_text(encoding="utf-8"))
-    after = parse_strict_json(Path(args.after).read_text(encoding="utf-8"))
-    if not isinstance(before, dict) or not isinstance(after, dict):
+def _load_compare_report(path: str) -> dict[str, Any]:
+    parsed = parse_strict_json(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
         raise ValueError("Compare inputs must be JSON objects.")
-    payload = compare_json(
-        cast(dict[str, Any], before),
-        cast(dict[str, Any], after),
+    return cast(dict[str, Any], parsed)
+
+
+def run_compare(args: argparse.Namespace) -> dict[str, Any]:
+    # --before/--after are repeatable (action='append'); run i pairs
+    # before[i] with after[i]. n==1 is byte-identical to the single-run
+    # verdict; unequal or zero counts fail closed with the shared message.
+    befores = [_load_compare_report(path) for path in args.before]
+    afters = [_load_compare_report(path) for path in args.after]
+    payload = compare_runs_json(
+        befores,
+        afters,
         CompareOptions(
             threshold_abs=_compare_threshold(args.threshold_abs),
             threshold_rel=_compare_threshold(args.threshold_rel),
@@ -1670,8 +1678,10 @@ def register_commands(subparsers: Any) -> None:
         "compare",
         help="Compare two clankerprof JSON slice or boundary outputs.",
     )
-    compare.add_argument("--before", required=True)
-    compare.add_argument("--after", required=True)
+    # Repeatable: pass --before/--after once per run. Run i pairs before[i]
+    # with after[i]; n>=2 aggregates with a paired-t significance gate.
+    compare.add_argument("--before", required=True, action="append")
+    compare.add_argument("--after", required=True, action="append")
     # Strings, not type=float: the strict shared grammar (Rust f64::from_str)
     # rejects spellings like '1_0' and ' 2 ' that bare float() accepts.
     compare.add_argument("--threshold-abs", default=2.0)
@@ -1779,8 +1789,14 @@ _PATH_OPTION_DESTS = frozenset(
 def _reject_empty_path_options(args: argparse.Namespace) -> None:
     for dest in sorted(_PATH_OPTION_DESTS):
         value = getattr(args, dest, None)
-        if isinstance(value, str) and not value:
-            flag = "--" + dest.replace("_", "-")
+        flag = "--" + dest.replace("_", "-")
+        # --before/--after are repeatable (action='append'), so their value is a
+        # list; an empty element is still an empty path and must fail closed.
+        if isinstance(value, list):
+            items = cast(list[object], value)
+            if any(isinstance(item, str) and not item for item in items):
+                raise ValueError(f"{flag} requires a non-empty path.")
+        elif isinstance(value, str) and not value:
             raise ValueError(f"{flag} requires a non-empty path.")
 
 

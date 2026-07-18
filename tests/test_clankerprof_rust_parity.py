@@ -21,6 +21,7 @@ from clankerprof.analysis import (
 from clankerprof.compare import (
     CompareOptions,
     compare_boundary_json,
+    compare_runs_json,
     compare_slice_json,
 )
 from clankerprof.facts import sample_facts_to_jsonable
@@ -589,6 +590,127 @@ def test_clankerprof_compare_schema_version_is_symmetric() -> None:
         f'pub const COMPARE_SCHEMA_VERSION: &str = "{COMPARE_SCHEMA_VERSION}";'
         in rust_source
     )
+
+
+def test_clankerprof_compare_paired_t_table_is_symmetric() -> None:
+    # The 30 one-sided paired-t critical values and the large-dof normal limit
+    # must be the exact same f64 literals in both languages, or the multi-run
+    # significance gate diverges. This mirrors the schema-version symmetry test
+    # and needs no cargo (it reads the Rust source).
+    import clankerprof.compare as compare_module
+
+    # The pinned tables are private by design (leading underscore); the test
+    # reads them to prove the Rust literals match, mirroring how other parity
+    # tests reach into private module internals.
+    table = compare_module._T_CRIT_ONE_SIDED_P05  # pyright: ignore[reportPrivateUsage]
+    large_dof = compare_module._T_CRIT_LARGE_DOF  # pyright: ignore[reportPrivateUsage]
+
+    rust_source = (
+        Path(__file__).resolve().parents[1]
+        / "crates"
+        / "clankerprof-core"
+        / "src"
+        / "compare.rs"
+    ).read_text(encoding="utf-8")
+    assert len(table) == 30
+    for value in table:
+        assert f"    {value!r}," in rust_source, value
+    assert f"pub const T_CRIT_LARGE_DOF: f64 = {large_dof!r};" in rust_source
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_multi_run_matches_python(tmp_path: Path) -> None:
+    # n=3 paired runs: the CLI verdict (including the paired floats, run arrays,
+    # and f64 means) must be byte-identical across languages, and the in-process
+    # Python compare_runs_json must match the standalone CLI output.
+    def timed(
+        total: int, app: float, app_t: int, other: float, other_t: int
+    ) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_slices",
+            "summary": {"total_time_ns": total},
+            "slices": [
+                {"name": "app", "pct": app, "time_ns": app_t},
+                {"name": "other", "pct": other, "time_ns": other_t},
+            ],
+        }
+
+    befores = [
+        timed(10_000_000_000, 50.0, 5_000_000_000, 50.0, 5_000_000_000)
+        for _ in range(3)
+    ]
+    afters = [
+        timed(12_000_000_000, 60.0, 7_200_000_000, 40.0, 4_800_000_000),
+        timed(12_100_000_000, 61.0, 7_300_000_000, 39.0, 4_800_000_000),
+        timed(11_900_000_000, 59.0, 7_100_000_000, 41.0, 4_800_000_000),
+    ]
+    argv = ["compare"]
+    for index in range(3):
+        before_path = tmp_path / f"mr-before-{index}.json"
+        after_path = tmp_path / f"mr-after-{index}.json"
+        before_path.write_text(json.dumps(befores[index]), encoding="utf-8")
+        after_path.write_text(json.dumps(afters[index]), encoding="utf-8")
+        argv += ["--before", str(before_path), "--after", str(after_path)]
+
+    python_run = _run_python_cli_raw(argv)
+    rust_run = _run_rust_cli_raw(argv)
+    assert python_run.returncode == 5, python_run.stderr
+    assert rust_run.returncode == 5, rust_run.stderr
+    assert rust_run.stdout == python_run.stdout
+
+    verdict = json.loads(python_run.stdout)
+    assert verdict["runs"] == 3
+    assert verdict["schema_version"] == "clankerprof.compare.v2"
+    app_row = next(row for row in verdict["slices"] if row["name"] == "app")
+    assert app_row["paired"]["significant"] is True
+    assert app_row["status"] == "regression"
+    # The in-process reference matches the standalone CLI byte-for-byte.
+    in_process = render_json_payload(compare_runs_json(befores, afters))
+    assert python_run.stdout.strip() == in_process
+
+    # Boundary multi-run runs the same aggregation and stays byte-identical.
+    def boundary(total: int, pct: float, time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_boundaries",
+            "summary": {"total_time_ns": total},
+            "boundaries": [
+                {"name": "web", "pct_of_profile": pct, "total_time_ns": time}
+            ],
+        }
+
+    b_before = [boundary(1000, 40.0, 400) for _ in range(3)]
+    b_after = [
+        boundary(1200, 60.0, 720),
+        boundary(1200, 61.0, 730),
+        boundary(1200, 59.0, 710),
+    ]
+    b_argv = ["compare"]
+    for index in range(3):
+        bp = tmp_path / f"mr-bd-before-{index}.json"
+        ap = tmp_path / f"mr-bd-after-{index}.json"
+        bp.write_text(json.dumps(b_before[index]), encoding="utf-8")
+        ap.write_text(json.dumps(b_after[index]), encoding="utf-8")
+        b_argv += ["--before", str(bp), "--after", str(ap)]
+    python_boundary = _run_python_cli_raw(b_argv)
+    rust_boundary = _run_rust_cli_raw(b_argv)
+    assert rust_boundary.stdout == python_boundary.stdout
+    assert python_boundary.returncode == rust_boundary.returncode
+
+    # n==1 through the repeatable flags stays byte-identical to the single-run
+    # verdict in both languages (the existing flag matrix is unaffected).
+    single_argv = [
+        "compare",
+        "--before",
+        str(tmp_path / "mr-before-0.json"),
+        "--after",
+        str(tmp_path / "mr-after-0.json"),
+    ]
+    python_single = _run_python_cli_raw(single_argv)
+    rust_single = _run_rust_cli_raw(single_argv)
+    assert rust_single.stdout == python_single.stdout
+    single_verdict = json.loads(python_single.stdout)
+    assert "runs" not in single_verdict
+    assert all("paired" not in row for row in single_verdict["slices"])
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
