@@ -551,7 +551,7 @@ must be explicit and optional tests must skip cleanly.
 
 ## 7. Robustness playbook
 
-These six invariants are normative for every shipped package, present and
+These seven invariants are normative for every shipped package, present and
 future. They are encoded as the `M11` compliance-matrix family and enforced by
 `tests/test_robustness_playbook.py`; new subsystems must satisfy them from
 their first commit rather than retrofitting later.
@@ -578,3 +578,11 @@ their first commit rather than retrofitting later.
 6. **Explicit destructive acts.** Destructive or contract-changing operations
    (session re-init, relock-contract, goalloop repair) require explicit flags
    and record timestamped, actor-attributed provenance events.
+7. **Justified shell execution.** Every `shell=True` subprocess invocation in
+   shipped package code appears in the `shell_true` allowlist of
+   `tests/robustness_baseline.json` with a recorded justification, keyed by
+   repo-relative file and enclosing function. The allowlist is an exact-match
+   ratchet: an unlisted call site fails the gate, and an entry that no longer
+   matches a call site must be removed — the baseline only shrinks. The
+   `missing_timeout` list in the same file is the fully-shrunk timeout
+   ratchet and is locked empty.

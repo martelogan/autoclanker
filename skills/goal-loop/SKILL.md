@@ -14,6 +14,9 @@ lives in `docs/GOALLOOP.md`.
 The `goalloop` CLI is host-neutral: every artifact is a plain file at the
 loop root, so Claude Code, Codex, pi, or a human can continue the same loop.
 Run it standalone (`goalloop …`) or via the umbrella (`autoclanker goalloop …`).
+Outside the monorepo, install the standalone wheel (only third-party
+dependency: PyYAML): `./bin/dev build-goalloop` then
+`pip install dist/goalloop-*.whl` — release path in `docs/RELEASING.md`.
 
 ## Workflow
 

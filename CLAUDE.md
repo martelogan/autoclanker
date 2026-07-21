@@ -111,5 +111,6 @@ Consequences: adding or changing a requirement means editing the JSON, the doc m
 - CLI handlers return JSON-able dicts — no prose printing; JSON artifacts are written with sorted keys.
 - Preferred deps: numpy/scipy/jsonschema/PyYAML; avoid pymc/stan/gpytorch and heavy orchestration frameworks.
 - Era IDs are free-form strings, but cross-era prior decay (`_era_distance`, duplicated in `surrogate_objective.py` and `surrogate_feasibility.py`) gives graded distances only when both IDs are exactly `era_<digits>`; any other pair of distinct eras counts as distance 1.
+- Tier-0 robustness playbook is enforced by `tests/test_robustness_playbook.py` (the M11 compliance family): new subprocess call sites must carry a bounded `timeout=`; `shell=True` needs an allowlist entry in `tests/robustness_baseline.json` with a written justification; the baseline only shrinks — never grow it without a justification in the entry.
 - `skills/` contains operator-facing SKILL.md workflow packs (belief authoring, bigbets curation, clankerprof operation); update the matching skill when changing the CLI surface it documents.
 - New code goes in the existing package trees; tests in `tests/` (flat, filename-mapped), docs in `docs/`, schemas in `schemas/`, default configs in `configs/`, example payloads in `examples/`.

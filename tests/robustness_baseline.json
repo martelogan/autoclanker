@@ -1,0 +1,18 @@
+{
+  "_comment": "Robustness-playbook baseline enforced by tests/test_robustness_playbook.py (the M11 matrix family). missing_timeout is the fully-shrunk subprocess-timeout ratchet: every shipped call site carries a bounded timeout=, and this list must stay empty — fix new sites at the call site, never here. shell_true is the M11-007 allowlist: every shell=True subprocess invocation in shipped package code needs an entry here with a written justification, keyed by repo-relative file and enclosing function (never line numbers). Entries that no longer match a call site must be removed — the baseline only shrinks.",
+  "missing_timeout": [],
+  "shell_true": [
+    {
+      "file": "autoclanker/bayes_layer/adapters/goalloop_loop.py",
+      "function": "evaluate_candidate",
+      "count": 1,
+      "justification": "Charter gates are arbitrary shell commands by the goalloop contract; each gate runs under the charter's bounded gate timeout in the adapter's isolated (or honestly-declared non-isolated) workspace."
+    },
+    {
+      "file": "goalloop/cli.py",
+      "function": "_run_gates",
+      "count": 1,
+      "justification": "Charter gates are arbitrary shell commands by the goalloop contract; each gate runs under the charter's bounded gate timeout and a timed-out gate maps to the documented exit-124 convention."
+    }
+  ]
+}

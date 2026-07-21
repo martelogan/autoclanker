@@ -1,14 +1,19 @@
 """Institutional teeth for the robustness playbook (the M11 matrix family).
 
-SPEC.md section 7 makes six invariants normative for every shipped package.
+SPEC.md section 7 makes seven invariants normative for every shipped package.
 This module is their enforcement point:
 
-- M11-001/M11-002 are structural AST checks over the shipped source trees, so
-  a FUTURE subsystem that copies the old unbounded/non-atomic patterns fails
-  ``./bin/dev check`` on its first commit.
+- M11-001/M11-002/M11-007 are structural AST checks over the shipped source
+  trees, so a FUTURE subsystem that copies the old unbounded/non-atomic/
+  unjustified-shell patterns fails ``./bin/dev check`` on its first commit.
 - M11-003..M11-006 are thin end-to-end behavioral re-assertions, deliberately
   self-contained (no imports from other test modules) so refactors elsewhere
   can never orphan the matrix coverage.
+
+``tests/robustness_baseline.json`` is the ratchet's paper trail: the
+``missing_timeout`` list is fully shrunk (empty) and must stay that way, and
+the ``shell_true`` allowlist records every permitted ``shell=True`` call site
+with a written justification. Both may only shrink.
 """
 
 from __future__ import annotations
@@ -75,8 +80,9 @@ def _shipped_python_files() -> list[Path]:
     return files
 
 
-def _subprocess_timeout_violations(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _subprocess_name_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """(module aliases, from-imported callable aliases) bound to subprocess."""
+
     module_aliases: set[str] = set()
     direct_names: set[str] = set()
     for node in ast.walk(tree):
@@ -88,19 +94,30 @@ def _subprocess_timeout_violations(path: Path) -> list[str]:
             for alias in node.names:
                 if alias.name in _SUBPROCESS_CALLABLES:
                     direct_names.add(alias.asname or alias.name)
+    return module_aliases, direct_names
+
+
+def _is_subprocess_call(
+    node: ast.Call, module_aliases: set[str], direct_names: set[str]
+) -> bool:
+    func = node.func
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr in _SUBPROCESS_CALLABLES
+        and isinstance(func.value, ast.Name)
+        and func.value.id in module_aliases
+    ) or (isinstance(func, ast.Name) and func.id in direct_names)
+
+
+def _subprocess_timeout_violations(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    module_aliases, direct_names = _subprocess_name_bindings(tree)
 
     violations: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        func = node.func
-        is_subprocess_call = (
-            isinstance(func, ast.Attribute)
-            and func.attr in _SUBPROCESS_CALLABLES
-            and isinstance(func.value, ast.Name)
-            and func.value.id in module_aliases
-        ) or (isinstance(func, ast.Name) and func.id in direct_names)
-        if not is_subprocess_call:
+        if not _is_subprocess_call(node, module_aliases, direct_names):
             continue
         location = f"{path.relative_to(ROOT)}:{node.lineno}"
         timeout = next(
@@ -130,6 +147,126 @@ def test_all_subprocess_call_sites_declare_timeouts() -> None:
         if violation.split(" ")[0] not in _SUBPROCESS_TIMEOUT_ALLOWLIST
     ]
     assert violations == []
+
+
+# --- M11-007: shell=True only behind the shrinking, justified allowlist ------
+
+_ROBUSTNESS_BASELINE_PATH = Path(__file__).with_name("robustness_baseline.json")
+
+
+class _ScopedSubprocessShellCollector(ast.NodeVisitor):
+    """Collects (enclosing function, lineno) for shell-enabled subprocess
+    calls. A call is shell-enabled when it passes ``shell=`` with anything
+    other than the constants ``False``/``None`` — a dynamic expression counts,
+    conservatively, so nobody can dodge the allowlist with ``shell=flag``."""
+
+    def __init__(self, module_aliases: set[str], direct_names: set[str]) -> None:
+        self._module_aliases = module_aliases
+        self._direct_names = direct_names
+        self._functions: list[str] = []
+        self.sites: list[tuple[str, int]] = []
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._functions.append(node.name)
+        self.generic_visit(node)
+        self._functions.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if _is_subprocess_call(node, self._module_aliases, self._direct_names):
+            shell = next(
+                (keyword for keyword in node.keywords if keyword.arg == "shell"),
+                None,
+            )
+            shell_enabled = shell is not None and not (
+                isinstance(shell.value, ast.Constant)
+                and shell.value.value in (False, None)
+            )
+            if shell_enabled:
+                enclosing = self._functions[-1] if self._functions else "<module>"
+                self.sites.append((enclosing, node.lineno))
+        self.generic_visit(node)
+
+
+def _shell_enabled_subprocess_sites(path: Path) -> list[tuple[str, int]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    module_aliases, direct_names = _subprocess_name_bindings(tree)
+    collector = _ScopedSubprocessShellCollector(module_aliases, direct_names)
+    collector.visit(tree)
+    return collector.sites
+
+
+@covers("M11-007")
+def test_shell_true_call_sites_match_the_shrinking_allowlist() -> None:
+    """Every shell=True subprocess invocation in shipped package code appears
+    in the ``shell_true`` allowlist of tests/robustness_baseline.json with a
+    recorded justification, keyed by {repo-relative file, enclosing function}
+    (function names, never line numbers — churn-proof). Exact-match ratchet:
+    an unlisted call site fails (adding an entry is a visible, reviewed diff
+    with a mandatory justification), and an entry with no matching call — or
+    with fewer matching calls than its count — fails demanding the allowlist
+    shrink. The ``missing_timeout`` baseline is fully shrunk and locked empty:
+    M11-001's allowlist is deliberately empty, so a timeout-less site is fixed
+    at the call site, never re-baselined here."""
+
+    baseline = cast(
+        dict[str, Any],
+        json.loads(_ROBUSTNESS_BASELINE_PATH.read_text(encoding="utf-8")),
+    )
+    assert baseline["missing_timeout"] == []
+
+    expected: dict[tuple[str, str], int] = {}
+    for raw_entry in cast(list[dict[str, Any]], baseline["shell_true"]):
+        justification = raw_entry["justification"]
+        assert isinstance(justification, str) and justification.strip(), (
+            "every shell_true allowlist entry needs a written justification"
+        )
+        key = (cast(str, raw_entry["file"]), cast(str, raw_entry["function"]))
+        assert key not in expected, f"duplicate shell_true entry for {key}"
+        count = cast(int, raw_entry["count"])
+        assert isinstance(count, int) and count >= 1
+        expected[key] = count
+
+    observed: dict[tuple[str, str], int] = {}
+    for path in _shipped_python_files():
+        relative = str(path.relative_to(ROOT))
+        for function, _lineno in _shell_enabled_subprocess_sites(path):
+            key = (relative, function)
+            observed[key] = observed.get(key, 0) + 1
+
+    problems: list[str] = []
+    for key in sorted(set(observed) - set(expected)):
+        problems.append(
+            f"{key[0]}:{key[1]} uses shell=True without an allowlist entry; "
+            "prefer a non-shell argv invocation, or add a justified entry to "
+            "tests/robustness_baseline.json as a reviewed diff"
+        )
+    for key in sorted(expected):
+        observed_count = observed.get(key, 0)
+        expected_count = expected[key]
+        if observed_count == 0:
+            problems.append(
+                f"{key[0]}:{key[1]} no longer uses shell=True; shrink the "
+                "allowlist in tests/robustness_baseline.json"
+            )
+        elif observed_count < expected_count:
+            problems.append(
+                f"{key[0]}:{key[1]} has {observed_count} shell=True call(s) "
+                f"but the allowlist records {expected_count}; shrink the "
+                "allowlist count in tests/robustness_baseline.json"
+            )
+        elif observed_count > expected_count:
+            problems.append(
+                f"{key[0]}:{key[1]} has {observed_count} shell=True call(s) "
+                f"but the allowlist permits {expected_count}; new shell=True "
+                "sites need their own reviewed justification"
+            )
+    assert problems == []
 
 
 # --- M11-002: state writes route through the atomic/locked primitives -------

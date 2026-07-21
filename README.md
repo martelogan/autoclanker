@@ -317,6 +317,13 @@ locked gates (see `docs/INTEGRATIONS.md`). The full contract is in
 [`docs/GOALLOOP.md`](docs/GOALLOOP.md), and
 [`skills/goal-loop`](skills/goal-loop) packages the operator workflow.
 
+`goalloop` also builds as a standalone distribution whose only third-party
+dependency is PyYAML: `./bin/dev build-goalloop` stages and emits
+`dist/goalloop-<version>-py3-none-any.whl` plus the sdist, installable with
+`pip install dist/goalloop-*.whl`. The release checklist (versioned in
+lockstep with the monorepo, including the PyPI name-availability caveat)
+lives in [`docs/RELEASING.md`](docs/RELEASING.md).
+
 ## Quickstart
 
 Start with the parser-oriented beginner lane.

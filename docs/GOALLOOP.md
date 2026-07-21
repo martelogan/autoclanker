@@ -11,6 +11,14 @@ harness. A harness contributes only two things — a way to re-invoke the agent
 (scheduler, stop-hook, supervisor turn) and a prompt for each iteration. Both
 are commodity; the contract below is the durable part.
 
+Install: inside the monorepo, `goalloop` ships with the `autoclanker` dev
+environment (`./bin/dev setup`). It also builds as a standalone distribution
+whose only third-party dependency is PyYAML — `./bin/dev build-goalloop`
+emits `dist/goalloop-<version>-py3-none-any.whl`, installable anywhere with
+`pip install dist/goalloop-*.whl`. Versions are lockstep with the monorepo;
+the release checklist (including the PyPI name-availability caveat) is in
+[`docs/RELEASING.md`](RELEASING.md).
+
 ## Files at the loop root
 
 | File | Role |

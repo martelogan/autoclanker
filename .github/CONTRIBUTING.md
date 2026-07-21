@@ -69,6 +69,18 @@ Before submitting:
 - avoid unrelated cleanup in the same change
 - keep public APIs typed
 
+### Pull request checklist
+
+- [ ] `./bin/dev check` is green.
+- [ ] Requirement changes edit `tests/compliance_matrix.json`,
+      `docs/COMPLIANCE_MATRIX.md`, and a covering `@covers` test together, in
+      the same change.
+- [ ] `tests/robustness_baseline.json` has not grown: new subprocess call
+      sites carry a bounded `timeout=`, and any `shell=True` invocation has a
+      justified allowlist entry.
+- [ ] `skills/` workflow packs are updated when the CLI surface they document
+      changes.
+
 ## Project conventions
 
 - `./bin/dev` is the source of truth; `make` is only a compatibility layer
