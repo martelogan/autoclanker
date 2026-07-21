@@ -10,6 +10,7 @@ import sys
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
 from typing import cast
@@ -255,16 +256,14 @@ class ModuleContractAdapter:
                 seed=seed,
                 replication_index=replication_index,
             )
-        return ValidEvalResult(
-            era_id=result.era_id,
-            candidate_id=result.candidate_id,
-            intended_genotype=result.intended_genotype,
-            realized_genotype=result.realized_genotype,
-            patch_hash=result.patch_hash,
-            status=result.status,
-            seed=result.seed,
-            runtime_sec=result.runtime_sec,
-            peak_vram_mb=result.peak_vram_mb,
+        # dataclasses.replace carries every present and future field of the
+        # delegate's result — including the honesty-critical
+        # ``metric_provenance`` marker and the content-derived ``run_id`` —
+        # by construction; a field-by-field rebuild here once silently reset
+        # both to None, laundering heuristic metrics into the objective
+        # posterior as "real".
+        return replace(
+            result,
             raw_metrics={
                 **result.raw_metrics,
                 "adapter_kind": self.kind,
@@ -275,16 +274,6 @@ class ModuleContractAdapter:
                     else execution_context.workspace_root
                 ),
             },
-            delta_perf=result.delta_perf,
-            utility=result.utility,
-            replication_index=result.replication_index,
-            stdout_digest=result.stdout_digest,
-            stderr_digest=result.stderr_digest,
-            artifact_paths=result.artifact_paths,
-            failure_metadata=result.failure_metadata,
-            eval_contract=result.eval_contract,
-            execution_metadata=result.execution_metadata,
-            evidence_metadata=result.evidence_metadata,
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:

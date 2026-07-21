@@ -2067,3 +2067,62 @@ def test_thompson_fallback_reason_variants() -> None:
         )
         == "objective_sampling_metadata_missing"
     )
+
+
+@covers("M2-002")
+def test_fit_objective_surrogate_records_fallback_for_non_finite_utilities() -> None:
+    """A NaN utility handed directly to the fit (bypassing intake
+    validation, e.g. a historical artifact or a direct library caller)
+    must never silently turn the whole posterior into NaN: the fit routes
+    to the heuristic backend with the corrupt rows excluded and an
+    explicit fallback_reason recorded — fallbacks are recorded, never
+    silent."""
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    clean = adapter.evaluate_candidate(
+        era_id="era_003",
+        candidate_id="cand_clean",
+        genotype=_candidate_with_overrides(
+            adapter,
+            optim_lr="matcher_compiled",
+            model_depth="plan_context_pair",
+        ),
+        seed=1,
+    )
+    poisoned = replace(
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id="cand_poisoned",
+            genotype=registry.default_genotype(),
+            seed=2,
+        ),
+        utility=float("nan"),
+    )
+
+    posterior = fit_objective_surrogate(
+        (clean, poisoned),
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=EraState(era_id="era_003", observation_count=2),
+    )
+
+    assert posterior.fallback_reason is not None
+    assert "non_finite_observation_metrics_excluded" in posterior.fallback_reason
+    assert "1 observation(s)" in posterior.fallback_reason
+    assert math.isfinite(posterior.baseline_utility)
+    for feature in posterior.features:
+        assert math.isfinite(feature.posterior_mean)
+        assert math.isfinite(feature.posterior_variance)
+
+    # An infinite delta_perf is caught by the same guard.
+    infinite = replace(clean, delta_perf=float("inf"))
+    infinite_posterior = fit_objective_surrogate(
+        (infinite,),
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=EraState(era_id="era_003", observation_count=1),
+    )
+    assert infinite_posterior.fallback_reason is not None
+    assert (
+        "non_finite_observation_metrics_excluded" in infinite_posterior.fallback_reason
+    )

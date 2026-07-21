@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from pathlib import Path
 from typing import cast
 
@@ -22,6 +24,7 @@ from autoclanker.bayes_layer.belief_io import (
     load_serialized_payload_from_text,
 )
 from autoclanker.bayes_layer.types import ValidationFailure, to_json_value
+from autoclanker.cli import main as autoclanker_main
 from tests.compliance import covers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -419,3 +422,63 @@ def test_validate_eval_result_preserves_structured_evidence_metadata() -> None:
         "top_callsite": "example_parser/token_scan",
         "self_time_pct": 12.4,
     }
+
+
+@covers("M2-003")
+def test_eval_intake_rejects_non_rfc_nan_and_non_finite_metrics(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NaN can never reach the posterior: the non-RFC-JSON tokens NaN and
+    Infinity are rejected at parse time, non-finite floats (the same values
+    a YAML ``.nan`` produces) at validation time, and `eval validate`
+    refuses to certify either instead of echoing non-RFC JSON."""
+    example_path = ROOT / "examples/eval_results/valid_eval_result.json"
+    valid_text = example_path.read_text(encoding="utf-8")
+
+    # Parse-time: json.loads would otherwise accept these tokens silently.
+    for token in ("NaN", "Infinity", "-Infinity"):
+        poisoned = valid_text.replace('"utility": 0.011', f'"utility": {token}')
+        assert poisoned != valid_text
+        with pytest.raises(ValidationFailure, match="non-RFC-JSON token"):
+            load_serialized_payload_from_text(poisoned, source_name="poisoned.json")
+
+    # Validation-time: non-finite floats from any parse path (YAML .nan and
+    # .inf land here as exactly these values) are refused with a recorded
+    # reason, for required and optional numeric fields alike.
+    payload = load_serialized_payload(example_path)
+    for key in ("utility", "delta_perf", "runtime_sec", "peak_vram_mb"):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            # -inf on minimum-0 schema fields is already refused by the JSON
+            # schema; everything else lands on the finiteness check.
+            with pytest.raises(ValidationFailure, match="finite|minimum"):
+                validate_eval_result({**payload, key: bad})
+    yaml_nan = load_serialized_payload_from_text(
+        "utility: .nan\n", source_name="inline.yaml"
+    )
+    assert math.isnan(cast(float, yaml_nan["utility"]))
+
+    # CLI: `eval validate` exits with the validation code and certifies
+    # nothing; stdout carries no non-RFC token.
+    poisoned_path = tmp_path / "nan_eval.json"
+    poisoned_path.write_text(
+        valid_text.replace('"utility": 0.011', '"utility": NaN'),
+        encoding="utf-8",
+    )
+    assert autoclanker_main(["eval", "validate", "--input", str(poisoned_path)]) == 2
+    captured = capsys.readouterr()
+    assert "non-RFC-JSON token" in captured.err
+    assert "NaN" not in captured.out
+
+
+@covers("M2-003")
+def test_emit_json_never_prints_non_rfc_payloads() -> None:
+    """Belt and suspenders for the same invariant: even if a non-finite
+    number slipped past validation, the CLI emitter refuses to render it as
+    non-RFC JSON (main() maps the ValueError to the validation exit code)."""
+    from autoclanker import cli as cli_module
+
+    with pytest.raises(ValueError):
+        cli_module._emit_json(  # pyright: ignore[reportPrivateUsage]
+            {"utility": float("nan")}, None
+        )

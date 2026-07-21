@@ -22,6 +22,7 @@ from autoclanker.bayes_layer.belief_io import (
     validate_adapter_config,
     validate_eval_result,
 )
+from autoclanker.bayes_layer.feature_encoder import objective_eligible
 from autoclanker.bayes_layer.session_store import FilesystemSessionStore
 from autoclanker.bayes_layer.timeouts import (
     DEFAULT_GIT_TIMEOUT_SEC,
@@ -193,6 +194,40 @@ def test_generic_python_module_adapter_probe_and_execute() -> None:
     assert probe.metadata["execution_mode"] == "installed_module"
     assert materialized["execution_mode"] == "installed_module"
     assert evaluation.raw_metrics["execution_mode"] == "installed_module"
+
+
+@covers("M4-002", "M11-005")
+def test_module_contract_adapter_preserves_delegate_provenance_and_run_id() -> None:
+    """Wrapping a python_module delegate must not launder heuristic metrics
+    into the objective posterior: the delegate's explicit metric_provenance
+    marker and content-derived run_id survive the adapter's raw_metrics
+    stamping (a field-by-field rebuild once silently reset both to None,
+    which effective_metric_provenance resolved to \"real\")."""
+    from tests.fixtures.python_module_provenance_adapter import HEURISTIC_RUN_ID
+
+    adapter = load_adapter(
+        ValidAdapterConfig(
+            kind="python_module",
+            mode="installed_module",
+            session_root=".autoclanker",
+            python_module="tests.fixtures.python_module_provenance_adapter",
+        )
+    )
+    evaluation = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_provenance_wrap",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    # The adapter's own stamps still land...
+    assert evaluation.raw_metrics["adapter_kind"] == "python_module"
+    assert evaluation.raw_metrics["execution_mode"] == "installed_module"
+    # ...while the delegate's honesty markers survive the wrap.
+    assert evaluation.status == "valid"
+    assert evaluation.metric_provenance == "heuristic"
+    assert evaluation.run_id == HEURISTIC_RUN_ID
+    assert effective_metric_provenance(evaluation) == "heuristic"
+    assert objective_eligible(evaluation) is False
 
 
 @covers("M5-001")
@@ -1048,6 +1083,61 @@ def test_goalloop_adapter_preserves_gate_evidence_and_metrics_provenance(
 
 
 @covers("M4-009")
+def test_goalloop_adapter_rejects_schema_invalid_designated_evidence(
+    tmp_path: Path,
+) -> None:
+    """Designated clankerprof_compare evidence is shape-validated at the
+    adapter boundary, at parse time: a schema-invalid payload refuses the
+    run as a recorded adapter failure instead of returning a \"valid\"
+    observation that later reads would silently quarantine."""
+    metrics_gate = "printf 'GOALLOOP_METRICS={\"delta_perf\": 0.25}\n'"
+    invalid_root = tmp_path / "invalid-designated-evidence"
+    _scaffold_goalloop_loop(
+        invalid_root,
+        gates=[
+            metrics_gate,
+            _evidence_gate(
+                {
+                    "clankerprof_compare": {
+                        "schema_version": "clankerprof.compare.v1",
+                    }
+                }
+            ),
+        ],
+    )
+    adapter = load_adapter(_goalloop_loop_config(invalid_root))
+    with pytest.raises(AdapterFailure, match="designated evidence key"):
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_invalid_designated",
+            genotype=adapter.build_registry().default_genotype(),
+        )
+    # The failure names the schema expectation so the gate author can fix it.
+    with pytest.raises(AdapterFailure, match="clankerprof.compare.v2"):
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_invalid_designated",
+            genotype=adapter.build_registry().default_genotype(),
+        )
+
+    # Free-form evidence keys stay free-form: only designated keys carry a
+    # validated shape.
+    free_form_root = tmp_path / "free-form-evidence"
+    _scaffold_goalloop_loop(
+        free_form_root,
+        gates=[metrics_gate, _evidence_gate({"notes": {"anything": True}})],
+    )
+    free_form = load_adapter(_goalloop_loop_config(free_form_root))
+    result = free_form.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_free_form_evidence",
+        genotype=free_form.build_registry().default_genotype(),
+    )
+    assert result.status == "valid"
+    assert dict(result.evidence_metadata or {})["notes"] == {"anything": True}
+
+
+@covers("M4-009")
 def test_goalloop_gate_evidence_survives_run_eval_and_round_trips(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1225,6 +1315,89 @@ def test_eval_result_designated_compare_evidence_shape_fails_closed() -> None:
     }
     with pytest.raises(ValidationFailure, match="clankerprof.compare.v2"):
         validate_eval_result(wrong_version)
+
+
+def test_session_run_eval_refuses_schema_invalid_adapter_result(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The session write path validates strictly before appending: an
+    adapter-produced observation whose designated evidence fails the
+    eval-result schema is a recorded validation failure (exit 2) and no
+    observation line is written — never a \"valid\" append that the next
+    read silently quarantines."""
+    session_root = tmp_path / "sessions"
+    session_id = "session_invalid_evidence"
+    adapter_config_path = tmp_path / "adapter.json"
+    adapter_config_path.write_text(
+        json.dumps(
+            {
+                "adapter": {
+                    "kind": "python_module",
+                    "mode": "installed_module",
+                    "session_root": str(session_root),
+                    "python_module": (
+                        "tests.fixtures.python_module_invalid_evidence_adapter"
+                    ),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text(
+        json.dumps(
+            {
+                "candidate_id": "cand_invalid_evidence",
+                "genotype": [
+                    {"gene_id": "parser.matcher", "state_id": "matcher_compiled"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                session_id,
+                "--era-id",
+                "era_001",
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "run-eval",
+                "--session-id",
+                session_id,
+                "--candidate-input",
+                str(candidate_path),
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert "clankerprof" in captured.err
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert (
+        not observations_path.exists()
+        or not observations_path.read_text(encoding="utf-8").strip()
+    )
 
 
 def _compare_profile_bytes(app_ns: int, runtime_ns: int) -> bytes:

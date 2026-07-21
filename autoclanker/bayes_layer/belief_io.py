@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import re
 import shutil
 
@@ -98,7 +99,13 @@ def _require_float(mapping: Mapping[str, object], key: str) -> float:
     value = mapping.get(key)
     if not isinstance(value, (int, float)):
         raise ValidationFailure(f"Expected {key!r} to be numeric.")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValidationFailure(
+            f"Expected {key!r} to be finite, got {result!r}: NaN and infinite "
+            "values are rejected at intake so they can never reach a posterior."
+        )
+    return result
 
 
 def _optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
@@ -116,7 +123,13 @@ def _optional_float(mapping: Mapping[str, object], key: str) -> float | None:
         return None
     if not isinstance(value, (int, float)):
         raise ValidationFailure(f"Expected {key!r} to be numeric.")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValidationFailure(
+            f"Expected {key!r} to be finite, got {result!r}: NaN and infinite "
+            "values are rejected at intake so they can never reach a posterior."
+        )
+    return result
 
 
 def _optional_string_list(mapping: Mapping[str, object], key: str) -> tuple[str, ...]:
@@ -269,9 +282,19 @@ def load_serialized_payload_from_text(
     stripped = text.lstrip()
     if not stripped:
         raise ValidationFailure(f"{source_name} was empty.")
+
+    def _reject_non_rfc_constant(token: str) -> object:
+        # json.loads accepts the non-RFC tokens NaN/Infinity/-Infinity by
+        # default; accepting them here would certify a payload the JSON
+        # contract cannot represent and let NaN poison the posterior.
+        raise ValidationFailure(
+            f"{source_name} contains the non-RFC-JSON token {token}; "
+            "NaN and Infinity are rejected at intake."
+        )
+
     try:
         if stripped.startswith("{") or stripped.startswith("["):
-            payload = json.loads(text)
+            payload = json.loads(text, parse_constant=_reject_non_rfc_constant)
         else:
             payload = yaml.safe_load(text)
     except (json.JSONDecodeError, yaml.YAMLError) as exc:
@@ -378,12 +401,11 @@ def load_schema_document(schema_filename: str) -> dict[str, object]:
     return load_serialized_payload(schema_path)
 
 
-def validate_payload_against_schema(
+def _validate_payload_against_schema_document(
     payload: Mapping[str, object],
-    schema_filename: str,
+    schema: Mapping[str, object],
 ) -> None:
-    schema = load_schema_document(schema_filename)
-    validator = jsonschema.Draft202012Validator(schema)
+    validator = jsonschema.Draft202012Validator(cast(Any, dict(schema)))
     payload_for_validation = cast(Any, dict(payload))
     validator_any = cast(Any, validator)
     errors: list[Any]
@@ -399,6 +421,39 @@ def validate_payload_against_schema(
                 json_path = f"{json_path}.{part}"
             messages.append(f"{json_path}: {error.message}")
         raise ValidationFailure("; ".join(messages))
+
+
+def validate_payload_against_schema(
+    payload: Mapping[str, object],
+    schema_filename: str,
+) -> None:
+    _validate_payload_against_schema_document(
+        payload, cast(Mapping[str, object], load_schema_document(schema_filename))
+    )
+
+
+def validate_evidence_metadata_shape(payload: Mapping[str, object]) -> None:
+    """Validate an ``evidence_metadata`` object's designated-key shapes.
+
+    Applies exactly the ``evidence_metadata`` fragment of
+    ``schemas/eval_result.schema.json`` (with its ``$defs`` in scope):
+    free-form evidence keys stay free-form, while designated keys such as
+    ``clankerprof_compare`` must carry their declared shape. Producers that
+    embed evidence into observations call this at the boundary so a
+    schema-invalid designated payload is refused up front instead of being
+    appended and quarantined later.
+    """
+    schema = load_schema_document("eval_result.schema.json")
+    properties = _require_mapping(schema.get("properties"), "schema properties")
+    evidence_schema = _require_mapping(
+        properties.get("evidence_metadata"),
+        "eval_result.schema.json evidence_metadata property",
+    )
+    fragment_schema: dict[str, object] = {
+        **dict(evidence_schema),
+        "$defs": schema.get("$defs") or {},
+    }
+    _validate_payload_against_schema_document(payload, fragment_schema)
 
 
 def _parse_session_context(payload: Mapping[str, object]) -> SessionContext:

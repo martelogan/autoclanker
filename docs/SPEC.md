@@ -234,6 +234,11 @@ validate_eval_result(payload: dict) -> ValidEvalResult
 
 Requirements:
 - validate against `schemas/eval_result.schema.json`;
+- reject non-finite numbers fail-closed so a posterior can never ingest NaN:
+  the non-RFC-JSON tokens `NaN`/`Infinity` are refused when a JSON payload is
+  parsed, non-finite numeric fields (including YAML `.nan`/`.inf`) are refused
+  at validation time with a recorded reason, and the CLI never emits a payload
+  as non-RFC JSON (`allow_nan=False`);
 - preserve intended and realized genotypes;
 - preserve `patch_hash`;
 - preserve the optional content-derived `run_id` used for idempotent observation ingest;

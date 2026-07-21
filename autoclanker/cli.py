@@ -144,7 +144,10 @@ def _emit_json(payload: dict[str, JsonValue], output_path: str | None) -> None:
     if raw_output is not None:
         print(raw_output)
     else:
-        rendered = json.dumps(payload, indent=2, sort_keys=True)
+        # allow_nan=False: a payload the JSON contract cannot represent must
+        # never be certified or emitted as non-RFC JSON; the ValueError maps
+        # to the validation exit code in main().
+        rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
         if output_path is not None:
             Path(output_path).write_text(rendered + "\n", encoding="utf-8")
         print(rendered)

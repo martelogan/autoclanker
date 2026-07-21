@@ -510,7 +510,10 @@ posture as metrics): its object's keys are merged into the observation's
 never override — the adapter refuses the run outright, so a gate cannot
 impersonate charter provenance. The designated `clankerprof_compare` evidence
 key is shape-validated by `schemas/eval_result.schema.json`; all other
-evidence keys stay free-form. Gates run under the same per-gate wall-clock
+evidence keys stay free-form. The adapter applies that designated-key shape
+check at parse time: a gate printing schema-invalid `clankerprof_compare`
+evidence refuses the run outright as a recorded adapter failure, instead of
+appending a "valid" observation that later reads would silently quarantine. Gates run under the same per-gate wall-clock
 budget as the CLI (and through the same shared runner, so a timed-out gate's
 whole process group is killed — no leaked descendant can keep mutating the
 workspace after the run is recorded); a timed-out gate maps to eval status

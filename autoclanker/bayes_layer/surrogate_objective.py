@@ -532,6 +532,37 @@ def fit_objective_surrogate(
     config: BayesLayerConfig | None = None,
 ) -> ObjectivePosterior:
     active_config = config or load_bayes_layer_config()
+    # Defensive finiteness guard: intake validation rejects non-finite
+    # metrics, but a direct library caller (or a historical artifact) could
+    # still hand us a NaN/inf utility, and one such row would silently turn
+    # the whole exact posterior into NaN with no recorded fallback. Route to
+    # the heuristic backend with the corrupt rows excluded and the reason
+    # recorded, never a silent all-NaN fit.
+    non_finite_count = sum(
+        1
+        for observation in observations
+        if not (
+            math.isfinite(observation.utility) and math.isfinite(observation.delta_perf)
+        )
+    )
+    if non_finite_count:
+        finite_observations = tuple(
+            observation
+            for observation in observations
+            if math.isfinite(observation.utility)
+            and math.isfinite(observation.delta_perf)
+        )
+        return _heuristic_fit_objective_surrogate(
+            finite_observations,
+            registry=registry,
+            compiled_priors=compiled_priors,
+            era_state=era_state,
+            config=active_config,
+            fallback_reason=(
+                "non_finite_observation_metrics_excluded "
+                f"({non_finite_count} observation(s))"
+            ),
+        )
     pair_whitelist = _pair_whitelist(
         observations,
         registry=registry,

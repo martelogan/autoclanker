@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import cast
 
 from autoclanker.bayes_layer.adapters.protocols import AdapterProbeResult
+from autoclanker.bayes_layer.belief_io import validate_evidence_metadata_shape
 from autoclanker.bayes_layer.eval_contract import capture_eval_contract
 from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.timeouts import git_timeout_sec
@@ -51,6 +52,7 @@ from autoclanker.bayes_layer.types import (
     IsolationMode,
     JsonValue,
     ValidAdapterConfig,
+    ValidationFailure,
     ValidEvalResult,
 )
 from goalloop.model import (
@@ -149,7 +151,12 @@ def _parse_evidence_line(stdout: str) -> dict[str, JsonValue]:
     ``GOALLOOP_EVIDENCE=`` line is allowed across all gates — multiple lines
     are a hard adapter failure (fail-closed) rather than a silent
     last-line-wins that would discard earlier gates' evidence. Malformed
-    JSON or a non-object payload also fails closed.
+    JSON or a non-object payload also fails closed, and designated evidence
+    keys (currently ``clankerprof_compare``) are shape-validated against
+    ``schemas/eval_result.schema.json`` right here at parse time: a
+    schema-invalid designated payload refuses the run outright instead of
+    producing a "valid" observation that would only be quarantined on the
+    next read.
     """
     raw_lines: list[str] = []
     for line in stdout.splitlines():
@@ -174,10 +181,19 @@ def _parse_evidence_line(stdout: str) -> dict[str, JsonValue]:
         raise AdapterFailure(
             "GOALLOOP_EVIDENCE output must be a JSON object of evidence."
         )
-    return {
+    evidence = {
         str(key): cast(JsonValue, value)
         for key, value in cast(dict[str, object], parsed).items()
     }
+    try:
+        validate_evidence_metadata_shape(evidence)
+    except ValidationFailure as exc:
+        raise AdapterFailure(
+            "GOALLOOP_EVIDENCE from a gate carried a designated evidence key "
+            f"that fails its schema shape ({exc}); refusing the run instead "
+            f"of recording quarantine-bound evidence: {raw!r}"
+        ) from exc
+    return evidence
 
 
 def _git_toplevel(path: Path) -> Path | None:

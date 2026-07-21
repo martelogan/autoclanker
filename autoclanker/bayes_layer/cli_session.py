@@ -545,6 +545,12 @@ def _append_hardened_eval_result(
             run_id=run_id,
             metric_provenance=effective_metric_provenance(result),
         )
+    # Write paths validate strictly before appending (the session-store
+    # quarantine only shields reads from historical corruption): an
+    # adapter-produced result that cannot round-trip through the eval-result
+    # schema is a recorded validation failure here, never a "valid" line
+    # that silently vanishes into quarantine on the next read.
+    validate_eval_result(cast("dict[str, object]", to_json_value(hardened)))
     stored, deduplicated = store.append_observation_if_absent(
         manifest.session_id, hardened
     )
