@@ -423,6 +423,155 @@ def test_ingest_eval_rejects_spoofed_run_id(
     )
 
 
+def _write_candidate_with_state(
+    tmp_path: Path, candidate_id: str, *, state_id: str
+) -> Path:
+    candidate_path = tmp_path / f"{candidate_id}_{state_id}.json"
+    candidate_path.write_text(
+        json.dumps(
+            {
+                "candidate_id": candidate_id,
+                "genotype": [{"gene_id": "parser.matcher", "state_id": state_id}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return candidate_path
+
+
+def test_run_eval_refuses_reused_candidate_id_with_changed_genotype(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A candidate_id reused under a *different* genotype (a caller mistake or
+    positional-pool regeneration drift) is refused fail-closed: the
+    content-derived run_id hashes the id but not the genotype, so without this
+    check the changed candidate would be silently deduplicated and the stored
+    candidate's measurement returned as if it were the new one. Observation
+    identity stays honest — a changed candidate must use a distinct id."""
+    session_root = tmp_path / "sessions"
+    session_id = "run_eval_alias_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+
+    first_candidate = _write_candidate_with_state(
+        tmp_path, "same-id", state_id="matcher_compiled"
+    )
+    first = _run_eval(
+        session_root=session_root,
+        session_id=session_id,
+        candidate_path=first_candidate,
+        capsys=capsys,
+    )
+    assert first["deduplicated"] is False
+    run_id = first["run_id"]
+
+    aliased_candidate = _write_candidate_with_state(
+        tmp_path, "same-id", state_id="matcher_jit"
+    )
+    exit_code = main(
+        [
+            "session",
+            "run-eval",
+            "--session-id",
+            session_id,
+            "--candidate-input",
+            str(aliased_candidate),
+            "--seed",
+            "7",
+            "--replication-index",
+            "0",
+            "--session-root",
+            str(session_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == EXIT_SESSION_ERROR
+    assert "reused for a different genotype" in captured.err
+    assert "same-id" in captured.err
+
+    # Nothing was appended and nothing overwritten: the one stored observation
+    # keeps its original genotype and content-derived identity.
+    observations_path = session_root / session_id / "observations.jsonl"
+    lines = observations_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    stored = cast(dict[str, object], json.loads(lines[0]))
+    assert stored["run_id"] == run_id
+    stored_genotype = cast("list[dict[str, str]]", stored["intended_genotype"])
+    assert [ref["state_id"] for ref in stored_genotype] == ["matcher_compiled"]
+
+    # A byte-identical re-run of the ORIGINAL candidate still dedups cleanly.
+    replay = _run_eval(
+        session_root=session_root,
+        session_id=session_id,
+        candidate_path=first_candidate,
+        capsys=capsys,
+    )
+    assert replay["deduplicated"] is True
+    assert replay["run_id"] == run_id
+
+
+def test_ingest_eval_refuses_reused_candidate_id_with_changed_genotype(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The ingest-side dedup shares the run-eval aliasing exposure: a result
+    reusing (candidate, seed, replication, contract) under a changed genotype
+    must be refused, not silently absorbed as a dedup that keeps the stored
+    candidate's measurement."""
+    session_root = tmp_path / "sessions"
+    session_id = "ingest_alias_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    candidate_path = _write_candidate_with_state(
+        tmp_path, "same-id", state_id="matcher_compiled"
+    )
+    run_payload = _run_eval(
+        session_root=session_root,
+        session_id=session_id,
+        candidate_path=candidate_path,
+        capsys=capsys,
+        seed=5,
+    )
+    run_id = run_payload["run_id"]
+
+    # Reuse the stored result but swap the intended_genotype to a different
+    # gene state and strip the stamped run_id so ingest recomputes the same
+    # (id-derived) identity.
+    aliased_payload = dict(cast(dict[str, object], run_payload["result"]))
+    aliased_payload.pop("run_id", None)
+    aliased_payload["intended_genotype"] = [
+        {"gene_id": "parser.matcher", "state_id": "matcher_jit"}
+    ]
+    aliased_payload["realized_genotype"] = [
+        {"gene_id": "parser.matcher", "state_id": "matcher_jit"}
+    ]
+    aliased_path = tmp_path / "eval-aliased.json"
+    aliased_path.write_text(json.dumps(aliased_payload), encoding="utf-8")
+
+    exit_code = main(
+        [
+            "session",
+            "ingest-eval",
+            "--session-id",
+            session_id,
+            "--input",
+            str(aliased_path),
+            "--session-root",
+            str(session_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == EXIT_SESSION_ERROR
+    assert "reused for a different genotype" in captured.err
+
+    observations_path = session_root / session_id / "observations.jsonl"
+    lines = observations_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    stored = cast(dict[str, object], json.loads(lines[0]))
+    assert stored["run_id"] == run_id
+    stored_genotype = cast("list[dict[str, str]]", stored["intended_genotype"])
+    assert [ref["state_id"] for ref in stored_genotype] == ["matcher_compiled"]
+
+
 def _ingest_namespace(
     *, session_root: Path, session_id: str, input_path: Path
 ) -> argparse.Namespace:

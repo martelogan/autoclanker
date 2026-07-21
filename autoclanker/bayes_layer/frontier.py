@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 
 from collections import defaultdict
@@ -58,9 +59,15 @@ def _optional_string(mapping: Mapping[str, object], key: str) -> str | None:
 
 def _require_float(mapping: Mapping[str, object], key: str) -> float:
     value = mapping.get(key)
-    if not isinstance(value, (int, float)):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise ValidationFailure(f"{key} must be numeric.")
-    return float(value)
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        # A non-finite budget weight would serialize as the non-RFC-JSON token
+        # NaN/Infinity and could not be re-read by the store; reject it at
+        # intake so no frontier artifact can ever carry one.
+        raise ValidationFailure(f"{key} must be finite; got {numeric}.")
+    return numeric
 
 
 def _optional_string_list(mapping: Mapping[str, object], key: str) -> tuple[str, ...]:

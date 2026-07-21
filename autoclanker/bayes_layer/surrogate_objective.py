@@ -5,7 +5,7 @@ import re
 
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from statistics import fmean
 
 import numpy
@@ -38,6 +38,31 @@ _MIN_PRIOR_VARIANCE = 0.05
 _FIT_JITTER_STEPS = (0.0, 1.0e-8, 1.0e-6, 1.0e-4)
 _SAMPLE_JITTER_STEPS = (0.0, 1.0e-10, 1.0e-8, 1.0e-6)
 _MAX_CONDITION_NUMBER = 1.0e9
+
+
+def _config_with_finite_noise_floor(config: BayesLayerConfig) -> BayesLayerConfig:
+    """Return ``config`` with a guaranteed-finite observation noise floor.
+
+    ``load_bayes_layer_config`` rejects a non-finite floor at intake, but a
+    direct library caller can hand-build a ``BayesLayerConfig`` dataclass whose
+    floor is NaN/inf. Both fit backends read that floor when flooring
+    observation variance, so falling back with the same poisoned config would
+    still emit NaN features. Substituting the finite ``observation_noise_default``
+    lets the recorded fallback produce a usable posterior instead of a silent
+    all-NaN fit.
+    """
+    surrogate = config.objective_surrogate
+    if math.isfinite(surrogate.observation_noise_floor):
+        return config
+    safe_floor = (
+        surrogate.observation_noise_default
+        if math.isfinite(surrogate.observation_noise_default)
+        else _MIN_PRIOR_VARIANCE
+    )
+    return replace(
+        config,
+        objective_surrogate=replace(surrogate, observation_noise_floor=safe_floor),
+    )
 
 
 def _era_distance(source_era_id: str, target_era_id: str) -> int:
@@ -688,6 +713,27 @@ def fit_objective_surrogate(
         precision_matrix = diagonal_prior
         rhs = prior_precision_vector * prior_mean_vector
 
+    # numpy.linalg.cond runs an SVD that raises LinAlgError (not a NaN result)
+    # when the precision matrix already contains a non-finite entry — e.g. a
+    # NaN observation-noise floor supplied by a direct library caller building
+    # its own config. Screen for non-finite entries first so that path routes
+    # to the recorded ill-conditioned fallback instead of an uncaught crash,
+    # keeping "fallbacks are recorded, never silent" honest even when config
+    # intake validation was bypassed.
+    if not bool(numpy.all(numpy.isfinite(precision_matrix))) or not bool(
+        numpy.all(numpy.isfinite(rhs))
+    ):
+        return _heuristic_fit_objective_surrogate(
+            observations,
+            registry=registry,
+            compiled_priors=compiled_priors,
+            era_state=era_state,
+            # Sanitize a non-finite config floor before the fallback so the
+            # heuristic backend, which reads the same floor, cannot re-emit the
+            # NaN it is being invoked to escape.
+            config=_config_with_finite_noise_floor(active_config),
+            fallback_reason="exact_joint_linear_non_finite_precision",
+        )
     condition_number = float(numpy.linalg.cond(precision_matrix))
     if not math.isfinite(condition_number) or condition_number > _MAX_CONDITION_NUMBER:
         return _heuristic_fit_objective_surrogate(

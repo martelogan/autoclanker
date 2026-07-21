@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import sys
 
 from collections.abc import Mapping
@@ -41,9 +42,15 @@ def _require_bool(mapping: Mapping[str, object], key: str) -> bool:
 
 def _require_float(mapping: Mapping[str, object], key: str) -> float:
     value = mapping.get(key)
-    if not isinstance(value, (int, float)):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise ValidationFailure(f"Expected {key!r} to be numeric.")
-    return float(value)
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        # A non-finite config value (e.g. a NaN noise floor) would crash the
+        # exact posterior in numpy.linalg.cond before its recorded fallback can
+        # run; reject it at load so precision stays finite by construction.
+        raise ValidationFailure(f"Expected {key!r} to be finite; got {numeric}.")
+    return numeric
 
 
 def _require_int(mapping: Mapping[str, object], key: str) -> int:
@@ -67,9 +74,12 @@ def _mapping_to_int_float(
 ) -> dict[int, float]:
     result: dict[int, float] = {}
     for key, value in mapping.items():
-        if not isinstance(value, (int, float)):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise ValidationFailure(f"{label} values must be numeric.")
-        result[int(key)] = float(value)
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            raise ValidationFailure(f"{label} values must be finite; got {numeric}.")
+        result[int(key)] = numeric
     return result
 
 

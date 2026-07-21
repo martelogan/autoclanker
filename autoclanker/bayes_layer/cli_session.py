@@ -7,6 +7,7 @@ import os
 import sys
 import time
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -453,6 +454,48 @@ def _require_unchanged_eval_surface(
         )
 
 
+def _genotype_identity(genotype: Sequence[GeneStateRef]) -> tuple[str, ...]:
+    """Order-independent canonical key for a genotype.
+
+    Candidate identity for the surrogate is the *set* of gene/state pairs;
+    two orderings of the same pairs are the same candidate.
+    """
+    return tuple(sorted(ref.canonical_key for ref in genotype))
+
+
+def _require_dedup_genotype_match(
+    *,
+    candidate_id: str,
+    run_id: str,
+    stored_genotype: Sequence[GeneStateRef],
+    requested_genotype: Sequence[GeneStateRef],
+) -> None:
+    """Fail closed when a dedup hit reuses a candidate_id for new content.
+
+    ``compute_run_id`` hashes ``candidate_id`` but not the genotype (its
+    formula is sanctioned; changing it would invalidate every existing
+    observation identity), so a caller that reuses an id under a different
+    genotype — a caller mistake or positional-pool regeneration drift — would
+    otherwise silently return the stored candidate's measurement as if it were
+    the new one and skip the real evaluation. Observations already record
+    ``intended_genotype``, so the aliasing is detectable at dedup time: refuse
+    it with a recorded SessionFailure rather than certify wrong data, mirroring
+    the fail-closed run_id posture (SPEC invariant 4).
+    """
+    stored_key = _genotype_identity(stored_genotype)
+    requested_key = _genotype_identity(requested_genotype)
+    if stored_key != requested_key:
+        raise SessionFailure(
+            f"candidate_id {candidate_id!r} was reused for a different genotype: "
+            f"the observation stored under content-derived run_id {run_id} has "
+            f"intended_genotype {list(stored_key)}, but this request supplies "
+            f"{list(requested_key)}. Observation identity is content-derived from "
+            "(session, candidate, seed, replication index, contract digest); a "
+            "changed candidate must use a distinct candidate_id so its "
+            "measurement is not aliased onto the reused id."
+        )
+
+
 def _append_hardened_eval_result(
     *,
     store: FilesystemSessionStore,
@@ -506,6 +549,16 @@ def _append_hardened_eval_result(
     )
     for observation in store.read_observations(manifest.session_id):
         if observation.run_id == run_id:
+            # Fail closed if the reused id names a different candidate: the
+            # run_id hashes candidate_id but not the genotype, so a changed
+            # candidate under a reused id would otherwise be silently skipped
+            # and the stored candidate's measurement returned in its place.
+            _require_dedup_genotype_match(
+                candidate_id=candidate.candidate_id,
+                run_id=run_id,
+                stored_genotype=observation.intended_genotype,
+                requested_genotype=candidate.genotype,
+            )
             # Dedup still persists the caller's replay key: without this a
             # retry after a crash between the observation append and the
             # eval-run record write could never take the replay path.
@@ -946,7 +999,19 @@ def handle_ingest_eval(args: argparse.Namespace) -> dict[str, JsonValue]:
     # Membership check and append are one atomic operation under the
     # observations-file lock, so concurrent ingests of the same run_id can
     # never both append.
-    _stored, deduplicated = store.append_observation_if_absent(args.session_id, result)
+    stored, deduplicated = store.append_observation_if_absent(args.session_id, result)
+    if deduplicated:
+        # The run_id hashes candidate_id but not the genotype, so an ingest
+        # that reuses (candidate, seed, replication, contract) with a changed
+        # genotype would otherwise be silently absorbed as a dedup and the
+        # stored candidate's measurement kept. Fail closed on that aliasing,
+        # mirroring the run-eval dedup path.
+        _require_dedup_genotype_match(
+            candidate_id=result.candidate_id,
+            run_id=run_id,
+            stored_genotype=stored.intended_genotype,
+            requested_genotype=result.intended_genotype,
+        )
     return {
         "session_id": args.session_id,
         "observation_count": len(store.read_observations(args.session_id)),

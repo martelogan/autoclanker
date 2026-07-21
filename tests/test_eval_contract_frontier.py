@@ -1310,3 +1310,62 @@ def test_write_eval_run_record_refuses_multi_component_ids(tmp_path: Path) -> No
     )
     assert record_path.name == "cand_ok.json"
     assert record_path.parent.name == "eval_runs"
+
+
+def test_frontier_payload_rejects_non_finite_budget_weight() -> None:
+    """A non-finite candidate budget_weight (the value a YAML ``.nan`` or
+    ``.inf`` produces) is refused at parse: without this it would flow through
+    summarize_frontier into the frontier-status artifact and serialize as the
+    non-RFC-JSON token NaN, which the store's own reader then rejects on
+    reload. Finite weights still pass."""
+    genotype = [{"gene_id": "parser.matcher", "state_id": "matcher_compiled"}]
+    for bad_weight in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationFailure, match="finite"):
+            parse_frontier_payload(
+                {
+                    "frontier_id": "frontier_bad_weight",
+                    "candidates": [
+                        {
+                            "candidate_id": "cand_ok",
+                            "genotype": genotype,
+                            "budget_weight": bad_weight,
+                        }
+                    ],
+                }
+            )
+
+    document = parse_frontier_payload(
+        {
+            "frontier_id": "frontier_good_weight",
+            "candidates": [
+                {
+                    "candidate_id": "cand_ok",
+                    "genotype": genotype,
+                    "budget_weight": 2.5,
+                }
+            ],
+        }
+    )
+    assert document.candidates[0].budget_weight == 2.5
+
+
+def test_write_frontier_status_refuses_non_finite_allocation(tmp_path: Path) -> None:
+    """Belt-and-braces on the write path: even a non-finite value that reached
+    a frontier summary by some route can never be emitted as non-RFC JSON —
+    _json_dump passes allow_nan=False, so the store raises instead of writing a
+    bare NaN token that it could not read back."""
+    from autoclanker.bayes_layer.types import FrontierSummary
+
+    store = FilesystemSessionStore(root=tmp_path / "sessions")
+    summary = FrontierSummary(
+        frontier_id="frontier_nan",
+        candidate_count=0,
+        family_count=0,
+        family_representatives=(),
+        dropped_family_reasons={},
+        pending_queries=(),
+        pending_merge_suggestions=(),
+        budget_allocations={"family_nan": float("nan")},
+    )
+    with pytest.raises(ValueError, match="Out of range float|not JSON compliant"):
+        store.write_frontier_status("session_nan", summary)

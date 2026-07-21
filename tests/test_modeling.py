@@ -2208,3 +2208,67 @@ def test_fit_objective_surrogate_records_fallback_for_non_finite_utilities() -> 
     assert (
         "non_finite_observation_metrics_excluded" in infinite_posterior.fallback_reason
     )
+
+
+def test_fit_objective_surrogate_records_fallback_for_non_finite_noise_floor() -> None:
+    """A NaN observation-noise floor (a direct library caller building its own
+    config that bypassed load-time validation) must not crash the exact
+    posterior: numpy.linalg.cond runs an SVD that raises LinAlgError on a
+    non-finite precision matrix *before* the condition-number check can route
+    to a fallback. The pre-cond finiteness screen routes to the recorded
+    heuristic backend instead, keeping fallbacks recorded, never a crash."""
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    finite = adapter.evaluate_candidate(
+        era_id="era_003",
+        candidate_id="cand_finite",
+        genotype=_candidate_with_overrides(
+            adapter,
+            optim_lr="matcher_compiled",
+            model_depth="plan_context_pair",
+        ),
+        seed=1,
+    )
+    assert math.isfinite(finite.utility) and math.isfinite(finite.delta_perf)
+
+    base_config = load_bayes_layer_config()
+    nan_floor_surrogate = replace(
+        base_config.objective_surrogate,
+        observation_noise_floor=float("nan"),
+    )
+    nan_floor_config = replace(
+        base_config,
+        objective_surrogate=nan_floor_surrogate,
+    )
+
+    posterior = fit_objective_surrogate(
+        (finite,),
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=EraState(era_id="era_003", observation_count=1),
+        config=nan_floor_config,
+    )
+
+    assert posterior.fallback_reason == "exact_joint_linear_non_finite_precision"
+    assert math.isfinite(posterior.baseline_utility)
+    for feature in posterior.features:
+        assert math.isfinite(feature.posterior_mean)
+        assert math.isfinite(feature.posterior_variance)
+
+
+def test_load_bayes_layer_config_rejects_non_finite_noise_floor(tmp_path: Path) -> None:
+    """A non-finite numeric in the bayes-layer config (a YAML ``.nan`` noise
+    floor) is refused at load: _require_float enforces finiteness, so a NaN
+    floor can never be stored on the config and later crash the exact posterior
+    in numpy.linalg.cond before its recorded fallback runs."""
+    from autoclanker.bayes_layer.config import DEFAULT_BAYES_LAYER_CONFIG_PATH
+    from autoclanker.bayes_layer.types import ValidationFailure as _ValidationFailure
+
+    base_text = DEFAULT_BAYES_LAYER_CONFIG_PATH.read_text(encoding="utf-8")
+    for bad_token in (".nan", ".inf", "-.inf"):
+        poisoned = base_text.replace("floor: 1.0e-4", f"floor: {bad_token}")
+        assert poisoned != base_text
+        bad_path = tmp_path / f"config_{bad_token.strip('.-')}.yaml"
+        bad_path.write_text(poisoned, encoding="utf-8")
+        with pytest.raises(_ValidationFailure, match="finite"):
+            load_bayes_layer_config(bad_path)

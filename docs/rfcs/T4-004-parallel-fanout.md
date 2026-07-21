@@ -128,9 +128,18 @@ run_id = "sha256:" + hashlib.sha256(rendered.encode("utf-8")).hexdigest()
 
 (The plan document sketched `"run:" + sha256(session_id|era_id|sorted
 genotype keys|seed|replication_index)[:16]`; the landed identity supersedes
-that sketch. It keys on `candidate_id` rather than genotype — candidate ids
-are pool-stable and sanitized to a single path component per T0-007 — and on
-`contract_digest`, so an intentional relock yields fresh identities.)
+that sketch. It keys on `candidate_id` rather than genotype — T0-007 sanitizes
+that id to a single safe path component, but sanitization alone does not make
+an id pool-stable, and the auto pool's positional ids (`cand_auto_{n:03d}`)
+shift when the compiled pool changes while `contract_digest` stays fixed. So a
+reused id could otherwise alias a changed candidate onto a stored measurement.
+The dedup path closes that gap by enforcing an id↔genotype consistency check:
+when a computed `run_id` hits a stored observation, the requested genotype is
+compared against that observation's recorded `intended_genotype`
+(`_require_dedup_genotype_match` in `cli_session.py`) and a reuse-with-changed-
+genotype is refused fail-closed (exit 3) rather than silently deduplicated.
+The identity also keys on `contract_digest`, so an intentional relock yields
+fresh identities.)
 
 Idempotency consequences the protocol inherits for free:
 

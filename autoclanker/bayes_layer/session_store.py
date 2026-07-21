@@ -292,9 +292,13 @@ class SessionStore(Protocol):
 
 
 def _json_dump(path: Path, payload: Mapping[str, JsonValue]) -> Path:
+    # allow_nan=False: no session artifact (frontier status, query, commit)
+    # may ever be emitted as non-RFC JSON. A non-finite value that escaped
+    # intake validation is a raised ValueError here, never a bare NaN token
+    # that the store's own reader would later reject on reload.
     return atomic_write_text(
         path,
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
     )
 
 

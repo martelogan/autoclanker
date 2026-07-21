@@ -110,7 +110,7 @@ Requirements:
 - default root `.autoclanker/`;
 - support alternate placement under another tool’s session directory;
 - `session_id` (like `candidate_id` for `eval_runs/` records) is validated as a single safe path component: traversal (`..`), separator-bearing, or absolute-path ids are rejected fail-closed with a validation error at session init and defensively in the store itself, so session artifacts can never be placed outside the configured root;
-- append-only observation logging via `observations.jsonl`, idempotent by a content-derived `run_id` (hash of session, candidate, seed, replication index, and locked contract digest) deduplicated on ingest; `session ingest-eval` always recomputes this identity from the result's own fields and rejects a caller-supplied `run_id` that disagrees (fail closed — a caller key is never adopted as observation identity); the dedup membership check and the append are one atomic operation under the observations-file advisory lock, so concurrent writers can never both append the same `run_id`; corrupt lines are quarantined to `observations.quarantine.jsonl` and surfaced in status, never fatal;
+- append-only observation logging via `observations.jsonl`, idempotent by a content-derived `run_id` (hash of session, candidate, seed, replication index, and locked contract digest) deduplicated on ingest; `session ingest-eval` always recomputes this identity from the result's own fields and rejects a caller-supplied `run_id` that disagrees (fail closed — a caller key is never adopted as observation identity); because `run_id` hashes the `candidate_id` but not the genotype, a dedup hit that reuses an id for a *different* genotype is refused fail-closed — the requested genotype is compared against the stored observation's `intended_genotype` in both the execution-side and ingest-side dedup paths, so a changed candidate under a reused id can never be silently skipped and aliased onto the stored measurement; the dedup membership check and the append are one atomic operation under the observations-file advisory lock, so concurrent writers can never both append the same `run_id`; corrupt lines are quarantined to `observations.quarantine.jsonl` and surfaced in status, never fatal;
 - all session artifacts are written atomically (temp file + rename); observation appends are single-write and advisory-locked;
 - structured JSON or YAML artifacts for session manifest, locked eval contract, belief batch, preview, compiled priors, posterior summary, belief-delta summary, query, frontier status, proposal ledger, and commit decision;
 - an append-only `contract_events.jsonl` provenance log recording forced re-initializations and contract relocks with both digests, a timestamp, and actor attribution;
@@ -241,8 +241,14 @@ Requirements:
   lines), non-finite numeric fields (including YAML `.nan`/`.inf` and values
   nested anywhere inside the `raw_metrics`, `failure_metadata`, or
   `evidence_metadata` containers) are refused at validation time with a
-  recorded reason, and neither the CLI nor the observation store ever emits
-  a payload as non-RFC JSON (`allow_nan=False`);
+  recorded reason, non-finite numerics in the bayes-layer config and frontier
+  payloads (e.g. a `.nan` observation-noise floor or candidate `budget_weight`)
+  are refused at load — so a NaN precision can never crash the exact posterior
+  before its recorded fallback runs — the objective fit screens its precision
+  matrix for non-finite entries and routes to the recorded heuristic fallback
+  rather than crashing in `numpy.linalg.cond`, and no session artifact (the
+  observation store, frontier status, query, or commit files) is ever emitted
+  as non-RFC JSON (`allow_nan=False`);
 - preserve intended and realized genotypes;
 - preserve `patch_hash`;
 - preserve the optional content-derived `run_id` used for idempotent observation ingest;
@@ -600,8 +606,11 @@ their first commit rather than retrofitting later.
    to a sidecar and surfaced in session status; status and fit never fail
    because of a corrupt line.
 4. **Idempotent executions.** Observations carry a content-derived `run_id`
-   deduplicated on ingest, and goalloop audit ingestion is findings-digest
-   idempotent and crash-resumable.
+   deduplicated on ingest; a dedup hit that reuses a `candidate_id` for a
+   different genotype (which the id-keyed `run_id` cannot distinguish) is
+   refused fail-closed rather than silently aliased onto the stored
+   measurement, and goalloop audit ingestion is findings-digest idempotent
+   and crash-resumable.
 5. **Honest provenance.** Every new observation records `metric_provenance`
    and truthful isolation metadata; failed-gate and non-real rows are excluded
    from objective aggregation while remaining visible to feasibility.
