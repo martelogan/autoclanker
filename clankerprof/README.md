@@ -28,7 +28,10 @@ and `selector`; older `boundary`, `category`, `bucket`, `domain`,
 ## Start With Defaults
 
 Start with a broad profile read. Add config only when the useful projection is
-clear.
+clear. No profile handy? The repo ships a deterministic sample pair under
+`examples/clankerprof/profiles/` (`before.pb.gz` / `after.pb.gz` with a
+matching `slices.yml` and a documented facts → slices → compare walk), so
+every command below is runnable straight from a checkout.
 
 ```bash
 # Broad "what frames own CPU?" view. No slice config required.

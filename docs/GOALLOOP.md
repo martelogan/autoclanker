@@ -481,7 +481,13 @@ status `runtime_fail` with a truthful negative `delta_perf`. The companion
 `GOALLOOP_EVIDENCE=` line lands the row-level compare envelope in the
 observation's `evidence_metadata` as the schema-validated
 `clankerprof_compare` key, preserved verbatim through run-eval hardening
-beside the loop's recorded provenance.
+beside the loop's recorded provenance. The reference recipe for the whole
+composition — profile A/B → slice reports → compare-as-charter-gate →
+adapter observation with two-digest provenance → `session next` → `fit` →
+`suggest` — is the end-to-end acceptance test
+`tests/test_adapter_protocols.py::test_profile_compare_evidence_flows_into_session_posterior`
+(compliance ID `M4-010`); the shipped deterministic profile pair under
+`examples/clankerprof/profiles/` walks the same scenario by hand.
 
 ## Operator skill
 

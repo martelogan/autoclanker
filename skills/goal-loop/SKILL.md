@@ -123,7 +123,12 @@ the observation's `evidence_metadata` — the reserved provenance keys
 `goalloop_loop_name` and `goalloop_contract_digest` can never be overridden
 by gate evidence, and `--emit-eval-evidence` emits the line natively as the
 schema-validated `clankerprof_compare` envelope. See docs/GOALLOOP.md and
-`examples/adapters/goalloop.local.yaml`.
+`examples/adapters/goalloop.local.yaml`; the runnable reference recipe for
+the full profile-A/B → compare-gate → observation → fit → suggest
+composition is
+`tests/test_adapter_protocols.py::test_profile_compare_evidence_flows_into_session_posterior`,
+with a hand-runnable twin documented in
+`examples/clankerprof/profiles/README.md`.
 
 ## Rules
 

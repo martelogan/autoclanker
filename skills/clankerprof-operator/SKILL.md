@@ -138,8 +138,15 @@ make the compare gate the only metrics-emitting gate. A regressing compare
 still exits `5` and the adapter still parses the failed gate's stdout, so the
 observation records a truthful negative `delta_perf`.
 
+For a self-contained training example of the whole gate (uniformly faster
+profile whose app share still climbs — stable under the dual-axis gate), use
+the shipped deterministic pair `examples/clankerprof/profiles/before.pb.gz` /
+`after.pb.gz` with its `slices.yml`; `examples/clankerprof/profiles/README.md`
+documents the expected outputs, exit codes, and regeneration snippet.
+
 When real-profile reference artifacts are available locally, use the parity
-helper. Do not commit profiles or private reference outputs.
+helper. Do not commit real profiles or private reference outputs (the
+synthetic committed pair above is the only exception).
 
 ```bash
 CLANKERPROF_REAL_PROFILE_PARITY=1 \

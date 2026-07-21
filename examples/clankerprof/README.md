@@ -1,8 +1,11 @@
 # clankerprof examples
 
-These files are copyable config shapes for `clankerprof`. They intentionally do
-not include a profile fixture: use any pprof CPU profile exported as raw `.pb` or
-gzipped `.pb.gz`.
+These files are copyable config shapes for `clankerprof`. Use any pprof CPU
+profile exported as raw `.pb` or gzipped `.pb.gz` — or start with the shipped
+deterministic sample pair under
+[`profiles/`](profiles/README.md) (`before.pb.gz` / `after.pb.gz` plus a
+matching `slices.yml`), which walks facts → slices → compare with expected
+outputs and exit codes.
 
 ## Target attribution
 
@@ -71,3 +74,6 @@ clankerprof compare \
 The compare command accepts slice or boundary/scope JSON. It exits `5` when a focused
 row regresses beyond both share thresholds while its absolute time also grows
 (`--threshold-time-ns`, default 0); validation errors exit `2`.
+
+For a runnable end-to-end compare (including the goalloop machine lines), use
+the shipped profile pair: see [`profiles/README.md`](profiles/README.md).

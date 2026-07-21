@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 
 from collections.abc import Callable
@@ -8645,3 +8646,95 @@ def test_clankerprof_decoder_rejects_over_maximum_field_numbers() -> None:
         decode_profile_bytes(b"\x80\x80\x80\x80\x10\x00")
     profile = decode_profile_bytes(b"\xf8\xff\xff\xff\x0f\x00")
     assert profile.to_sample_facts().samples == ()
+
+
+def _example_profile_payload(app_ns: int, runtime_ns: int) -> bytes:
+    """The examples/clankerprof/profiles regeneration recipe, ungzipped.
+
+    Keep this in lockstep with the snippet documented verbatim in
+    examples/clankerprof/profiles/README.md: the shipped binaries are pinned
+    to this builder output below.
+    """
+    builder = PprofFixtureBuilder.create()
+    app_parse = builder.function("app_parse", "/srv/app/parse.py")
+    runtime_loop = builder.function("runtime_eval_loop", "/opt/runtime/eval_loop.c")
+    builder.sample((builder.location(app_parse),), app_ns)
+    builder.sample((builder.location(runtime_loop),), runtime_ns)
+    return builder.encode()
+
+
+def test_clankerprof_example_profiles_decode_and_compare(tmp_path: Path) -> None:
+    """The shipped example profiles stay decodable, regenerable, and stable.
+
+    The committed before/after pair encodes the canonical dual-axis scenario:
+    uniformly faster (10s -> 5s) while the app share climbs 50% -> 60%, so a
+    share-only gate would false-flag a regression the v2 dual-axis gate
+    correctly reports as stable.
+    """
+    root = Path(__file__).resolve().parents[1]
+    profiles_dir = root / "examples" / "clankerprof" / "profiles"
+    before_path = profiles_dir / "before.pb.gz"
+    after_path = profiles_dir / "after.pb.gz"
+    slices_config = profiles_dir / "slices.yml"
+
+    # The committed binaries are exactly the documented regeneration
+    # snippet's output; the pin compares gunzipped payloads so it is
+    # independent of the platform's compressed-byte choices.
+    assert gzip.decompress(before_path.read_bytes()) == _example_profile_payload(
+        5_000_000_000, 5_000_000_000
+    )
+    assert gzip.decompress(after_path.read_bytes()) == _example_profile_payload(
+        3_000_000_000, 2_000_000_000
+    )
+
+    facts_payload = sample_facts_to_jsonable(
+        load_profile(str(before_path)).to_sample_facts()
+    )
+    assert facts_payload["schema_version"] == SAMPLE_FACTS_SCHEMA_VERSION
+    assert facts_payload["schema_version"] == "clankerprof.sample_facts.v2"
+    facts_summary = cast("dict[str, Any]", facts_payload["summary"])
+    assert facts_summary["total_primary_value"] == 10_000_000_000
+
+    reports: dict[str, dict[str, Any]] = {}
+    for name, profile_path in (("before", before_path), ("after", after_path)):
+        output_path = tmp_path / f"{name}.json"
+        assert (
+            clankerprof_main(
+                [
+                    "slices",
+                    "--profile",
+                    str(profile_path),
+                    "--slices",
+                    str(slices_config),
+                    "--output",
+                    str(output_path),
+                ]
+            )
+            == 0
+        )
+        reports[name] = cast(
+            "dict[str, Any]", json.loads(output_path.read_text(encoding="utf-8"))
+        )
+
+    assert reports["before"]["summary"]["total_time_ns"] == 10_000_000_000
+    assert reports["after"]["summary"]["total_time_ns"] == 5_000_000_000
+
+    verdict = compare_json(reports["before"], reports["after"])
+    assert verdict["has_regression"] is False
+    assert verdict["before_total_ns"] == 10_000_000_000
+    assert verdict["after_total_ns"] == 5_000_000_000
+    rows = {
+        cast(str, row["name"]): row
+        for row in cast("list[dict[str, Any]]", verdict["slices"])
+    }
+    app = rows["app"]
+    assert (app["before_pct"], app["after_pct"]) == (50.0, 60.0)
+    # Share-only (pre-v2) semantics would have gated this row: both share
+    # thresholds are exceeded ...
+    assert app["delta_abs"] == 10.0
+    assert app["delta_rel"] == 20.0
+    # ... but the absolute time fell, so the dual-axis gate holds it stable.
+    assert app["delta_time_ns"] == -2_000_000_000
+    assert app["gate_basis"] == "share_and_time"
+    assert app["status"] == "stable"
+    assert rows["default"]["status"] == "improvement"

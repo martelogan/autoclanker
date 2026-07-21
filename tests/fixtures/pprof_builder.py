@@ -192,7 +192,11 @@ class PprofFixtureBuilder:
         for value in self.strings:
             payload.extend(_field_string(6, value))
         data = bytes(payload)
-        return gzip.compress(data) if gzipped else data
+        # mtime=0 keeps gzipped fixture bytes deterministic: the shipped
+        # example profiles under examples/clankerprof/profiles/ are committed
+        # binaries regenerated from this builder, so the encoder must never
+        # embed the current time.
+        return gzip.compress(data, mtime=0) if gzipped else data
 
 
 # Public aliases for tests that hand-encode raw pprof messages directly.

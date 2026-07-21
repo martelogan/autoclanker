@@ -18,6 +18,7 @@ from autoclanker.bayes_layer.belief_io import (
     validate_adapter_config,
     validate_eval_result,
 )
+from autoclanker.bayes_layer.session_store import FilesystemSessionStore
 from autoclanker.bayes_layer.timeouts import (
     DEFAULT_GIT_TIMEOUT_SEC,
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
@@ -37,8 +38,11 @@ from autoclanker.bayes_layer.types import (
     ValidationFailure,
 )
 from autoclanker.cli import main as autoclanker_main
+from clankerprof.cli import main as clankerprof_main
 from goalloop.cli import main as goalloop_main
+from goalloop.model import LoopPaths, contract_digest, load_charter
 from tests.compliance import covers
+from tests.fixtures.pprof_builder import PprofFixtureBuilder
 
 
 def _fixture_config() -> ValidAdapterConfig:
@@ -1172,6 +1176,311 @@ def test_eval_result_designated_compare_evidence_shape_fails_closed() -> None:
     }
     with pytest.raises(ValidationFailure, match="clankerprof.compare.v2"):
         validate_eval_result(wrong_version)
+
+
+def _compare_profile_bytes(app_ns: int, runtime_ns: int) -> bytes:
+    """A two-frame cpu/nanoseconds profile (app vs runtime cost)."""
+    builder = PprofFixtureBuilder.create()
+    app_parse = builder.function("app_parse", "/srv/app/parse.py")
+    runtime_loop = builder.function("runtime_eval_loop", "/opt/runtime/eval_loop.c")
+    builder.sample((builder.location(app_parse),), app_ns)
+    builder.sample((builder.location(runtime_loop),), runtime_ns)
+    return builder.encode(gzipped=True)
+
+
+def _read_observations(session_root: Path, session_id: str) -> list[dict[str, object]]:
+    lines = (
+        (session_root / session_id / "observations.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    return [cast("dict[str, object]", json.loads(line)) for line in lines]
+
+
+@covers("M4-010")
+def test_profile_compare_evidence_flows_into_session_posterior(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Profile evidence flows through the whole socket with verifiable
+    provenance at every hop: profile A/B -> slice reports -> a `clankerprof
+    compare --emit-goalloop-metrics --emit-eval-evidence` charter gate -> the
+    goalloop adapter -> an observation whose utility derives from
+    GOALLOOP_METRICS and whose evidence_metadata carries the schema-validated
+    clankerprof_compare envelope next to the loop's contract digest -> session
+    next -> fit -> suggest. Uses the shipped example scenario's numbers: the
+    fast variant is uniformly faster (10s -> 5s, delta_perf 0.5) while the
+    slow variant is a genuine dual-axis regression (app time AND share up)."""
+    # (1) Deterministic profiles and in-process slice reports.
+    slices_config = tmp_path / "slices.yml"
+    slices_config.write_text(
+        "slices:\n"
+        "  - name: app\n"
+        "    paths:\n"
+        "      - srv/app/**\n"
+        "  - name: default\n"
+        "    default: true\n",
+        encoding="utf-8",
+    )
+    scenarios: tuple[tuple[str, int, int], ...] = (
+        ("before", 5_000_000_000, 5_000_000_000),
+        ("after_variant_fast", 3_000_000_000, 2_000_000_000),
+        ("after_variant_slow", 9_000_000_000, 3_000_000_000),
+    )
+    for name, app_ns, runtime_ns in scenarios:
+        profile_path = tmp_path / f"{name}.pb.gz"
+        profile_path.write_bytes(_compare_profile_bytes(app_ns, runtime_ns))
+        assert (
+            clankerprof_main(
+                [
+                    "slices",
+                    "--profile",
+                    str(profile_path),
+                    "--slices",
+                    str(slices_config),
+                    "--output",
+                    str(tmp_path / f"{name}.json"),
+                ]
+            )
+            == 0
+        )
+
+    # (2) A goal loop whose single charter gate compares against the report
+    # selected by the candidate's genotype (locked from birth by init).
+    loop_root = tmp_path / "loop"
+    assert (
+        goalloop_main(
+            [
+                "init",
+                "--name",
+                "profile-compare-demo",
+                "--root",
+                str(loop_root),
+                "--gate",
+                "sh gate.sh",
+            ]
+        )
+        == 0
+    )
+    (loop_root / "gate.sh").write_text(
+        "#!/bin/sh\n"
+        f'exec "{sys.executable}" -m clankerprof.cli compare'
+        f' --before "{tmp_path / "before.json"}"'
+        f' --after "{tmp_path}/after_$GOALLOOP_GENE_TUNING_VARIANT.json"'
+        " --emit-goalloop-metrics --emit-eval-evidence\n",
+        encoding="utf-8",
+    )
+    loop_digest = contract_digest(load_charter(LoopPaths(root=loop_root)))
+
+    # (3) + (4) goalloop adapter config and session init.
+    session_root = tmp_path / "sessions"
+    session_id = "session_profile_e2e"
+    adapter_config_path = tmp_path / "adapter.json"
+    adapter_config_path.write_text(
+        json.dumps(
+            {
+                "adapter": {
+                    "kind": "goalloop",
+                    "mode": "local_repo_path",
+                    "repo_path": str(loop_root),
+                    "session_root": str(session_root),
+                    "metadata": {
+                        "genes": {
+                            "tuning.variant": {
+                                "states": ["variant_fast", "variant_slow"],
+                                "default_state": "variant_fast",
+                            }
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                session_id,
+                "--era-id",
+                "era_001",
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # (5) run-eval of the fast candidate: the compare gate passes (exit 0)
+    # and the observation carries real, fully attributed provenance.
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text(
+        json.dumps(
+            {
+                "candidate_id": "cand-fast",
+                "genotype": [{"gene_id": "tuning.variant", "state_id": "variant_fast"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "run-eval",
+                "--session-id",
+                session_id,
+                "--candidate-input",
+                str(candidate_path),
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    observations = _read_observations(session_root, session_id)
+    assert len(observations) == 1
+    fast_observation = observations[0]
+    assert fast_observation["candidate_id"] == "cand-fast"
+    assert fast_observation["status"] == "valid"
+    # utility == delta_perf == (10e9 - 5e9) / 10e9 straight from the gate's
+    # GOALLOOP_METRICS line.
+    assert fast_observation["utility"] == 0.5
+    assert fast_observation["delta_perf"] == 0.5
+    assert fast_observation["metric_provenance"] == "real"
+    raw_metrics = cast("dict[str, object]", fast_observation["raw_metrics"])
+    assert raw_metrics["metrics_reported"] is True
+    assert raw_metrics["delta_time_ns:app"] == -2_000_000_000
+    evidence = cast("dict[str, object]", fast_observation["evidence_metadata"])
+    compare_evidence = cast("dict[str, object]", evidence["clankerprof_compare"])
+    assert compare_evidence["has_regression"] is False
+    assert compare_evidence["schema_version"] == "clankerprof.compare.v2"
+    # Two-digest provenance: the loop's charter contract digest rides the
+    # evidence, and the eval contract matches the session's locked digest.
+    assert evidence["goalloop_contract_digest"] == loop_digest
+    store = FilesystemSessionStore(root=session_root)
+    locked_contract = store.load_eval_contract(session_id)
+    assert locked_contract is not None
+    eval_contract = cast("dict[str, object]", fast_observation["eval_contract"])
+    assert eval_contract["contract_digest"] == locked_contract.contract_digest
+
+    # (6) session next over a two-candidate frontier: the unexplored slow
+    # variant is selected, its compare gate finds a genuine dual-axis
+    # regression and exits with the distinct code 5, and the appended
+    # observation records the failure with a truthful NEGATIVE delta_perf.
+    frontier_path = tmp_path / "frontier.json"
+    frontier_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "candidate_id": "cand-fast",
+                        "genotype": [
+                            {"gene_id": "tuning.variant", "state_id": "variant_fast"}
+                        ],
+                    },
+                    {
+                        "candidate_id": "cand-slow",
+                        "genotype": [
+                            {"gene_id": "tuning.variant", "state_id": "variant_slow"}
+                        ],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "next",
+                "--session-id",
+                session_id,
+                "--candidates-input",
+                str(frontier_path),
+                "--seed",
+                "1",
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    next_payload = cast("dict[str, object]", json.loads(capsys.readouterr().out))
+    assert next_payload["evaluated"] is True
+    assert next_payload["observation_count"] == 2
+    selected = cast("dict[str, object]", next_payload["selected_candidate"])
+    ranked = cast("list[dict[str, object]]", next_payload["ranked_candidates"])
+    assert selected["candidate_id"] == ranked[0]["candidate_id"]
+    assert selected["candidate_id"] == "cand-slow"
+    observations = _read_observations(session_root, session_id)
+    assert len(observations) == 2
+    slow_observation = observations[1]
+    assert slow_observation["candidate_id"] == "cand-slow"
+    assert slow_observation["status"] == "runtime_fail"
+    failure_metadata = cast("dict[str, object]", slow_observation["failure_metadata"])
+    assert failure_metadata["reason"] == "gate_failed"
+    assert failure_metadata["exit_code"] == 5
+    # (10e9 - 12e9) / 10e9: the crashed gate's stdout is still parsed, so
+    # the recorded slowdown is truthful, not a fabricated zero.
+    assert slow_observation["delta_perf"] == -0.2
+    slow_evidence = cast("dict[str, object]", slow_observation["evidence_metadata"])
+    assert (
+        cast("dict[str, object]", slow_evidence["clankerprof_compare"])[
+            "has_regression"
+        ]
+        is True
+    )
+
+    # (7) The observations feed the posterior: fit succeeds and suggest
+    # still ranks the frontier.
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "fit",
+                "--session-id",
+                session_id,
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (session_root / session_id / "posterior_summary.json").exists()
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "suggest",
+                "--session-id",
+                session_id,
+                "--candidates-input",
+                str(frontier_path),
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    suggest_payload = cast("dict[str, object]", json.loads(capsys.readouterr().out))
+    assert cast("list[object]", suggest_payload["ranked_candidates"])
 
 
 def test_json_subprocess_adapter_maps_timeout_to_timeout_status(
