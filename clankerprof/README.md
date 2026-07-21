@@ -9,6 +9,52 @@ gates.
   <img src="./sample-facts-hero.png" width="840" alt="clankerprof call graph to sample facts visual">
 </p>
 
+## 60-Second Quickstart
+
+No profile required: the repo ships a deterministic sample pair under
+`examples/clankerprof/profiles/`, so these commands run from a fresh checkout.
+Paths are relative to the repository root (this README is packaged with the
+wheel, but the sample profiles live in the repo's `examples/` tree only).
+
+```bash
+# 1. Who owns the CPU? Slice the shipped sample profile.
+clankerprof slices \
+  --profile examples/clankerprof/profiles/before.pb.gz \
+  --slices examples/clankerprof/profiles/slices.yml
+```
+
+Two slices split the 10s profile evenly: `app` and `default`, each at
+`"pct": 50.0` / `"time_ns": 5000000000`.
+
+```bash
+# 2. Explain the CPU below one parent frame.
+clankerprof targets \
+  --profile examples/clankerprof/profiles/before.pb.gz \
+  --target app_parse
+```
+
+The `app_parse` boundary reports `"total_time_ns": 5000000000` with all cost
+accounted for as `Other` until you configure category labels.
+
+```bash
+# 3. Decode once into versioned sample facts, then replay projections.
+clankerprof facts \
+  --profile examples/clankerprof/profiles/before.pb.gz \
+  --output tmp/sample-facts.json
+clankerprof slices \
+  --facts tmp/sample-facts.json \
+  --slices examples/clankerprof/profiles/slices.yml
+```
+
+The facts receipt reports `"schema_version": "clankerprof.sample_facts.v2"`
+and `"total_primary_value": 10000000000`; the replayed slice report is
+identical to step 1 without touching the raw profile again.
+
+Next step: the before/after dual-axis compare walk — exit code `5` on a real
+regression, plus the goalloop machine lines — is documented with expected
+outputs in
+[`examples/clankerprof/profiles/README.md`](../examples/clankerprof/profiles/README.md).
+
 `clankerprof` is call-graph first: keep the sampled stack intact, then choose
 the attribution level that answers the question.
 

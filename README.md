@@ -45,6 +45,16 @@ getting buried inside prompt history.
 - Persist surface snapshots, append-only eval observations, canonicalization summaries, and influence summaries to disk.
 - Work with generic external adapters, plus built-in `autoresearch` and `cevolve` integrations.
 
+The through-line is a measurement thesis. Unattended agent loops routinely
+self-report success, and even dedicated performance-optimization benchmarks
+have been shown to conflate runtime instability, benchmark-specific scoring
+rules, and already-solved tasks into their leaderboards
+([arXiv:2607.01211](https://arxiv.org/abs/2607.01211)). This repo treats
+completion and improvement claims as unproven until they carry measured,
+contract-locked evidence: locked eval contracts with drift refusal,
+digest-gated priors behind an explicit preview-then-apply step, exit-code
+regression gates, and adversarial audit rounds that must converge.
+
 ## How It Works
 
 <p align="center">
@@ -233,6 +243,12 @@ call graph language-neutral, and project the same sample facts into target
 attribution, slice attribution, runtime-semantic caller evidence, and
 before/after comparison gates.
 
+New to the tool? The 60-second quickstart in
+[`clankerprof/README.md`](clankerprof/README.md) runs three copy-paste
+commands against the shipped deterministic sample profiles in
+[`examples/clankerprof/profiles`](examples/clankerprof/profiles) — no profile
+of your own required.
+
 ```bash
 clankerprof targets \
   --profile profile.pb.gz \
@@ -325,7 +341,10 @@ compares with the harness-native goal modes (with honest limitations), see
 `goalloop` also builds as a standalone distribution whose only third-party
 dependency is PyYAML: `./bin/dev build-goalloop` stages and emits
 `dist/goalloop-<version>-py3-none-any.whl` plus the sdist, installable with
-`pip install dist/goalloop-*.whl`. The release checklist (versioned in
+`pip install dist/goalloop-*.whl`. A `pip install goalloop` from PyPI is
+forthcoming (pending the first release and the name-availability check);
+until that release lands, the wheel built above is the supported install
+path. The release checklist (versioned in
 lockstep with the monorepo, including the PyPI name-availability caveat)
 lives in [`docs/RELEASING.md`](docs/RELEASING.md).
 
