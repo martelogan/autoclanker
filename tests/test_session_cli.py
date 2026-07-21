@@ -11,8 +11,15 @@ import pytest
 
 from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
 from autoclanker.bayes_layer.cli_session import handle_ingest_eval, handle_run_eval
-from autoclanker.bayes_layer.types import JsonValue, ValidAdapterConfig, to_json_value
-from autoclanker.cli import EXIT_SESSION_ERROR, main
+from autoclanker.bayes_layer.session_store import FilesystemSessionStore
+from autoclanker.bayes_layer.types import (
+    JsonValue,
+    ValidAdapterConfig,
+    ValidationFailure,
+    to_json_value,
+)
+from autoclanker.cli import EXIT_SESSION_ERROR, EXIT_VALIDATION_ERROR, main
+from tests.compliance import covers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -659,3 +666,88 @@ def test_session_init_force_archives_observations_and_records_event(
     assert isinstance(event["new_contract_digest"], str)
     assert isinstance(event["at"], str)
     assert isinstance(event["actor"], str) and event["actor"]
+
+
+@covers("M11-008")
+def test_session_init_rejects_traversal_and_absolute_session_ids(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_root = tmp_path / "outer" / "root"
+    for bad_session_id in ("../../escape", "/absolute/escape"):
+        exit_code = main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                bad_session_id,
+                "--era-id",
+                "era_traversal_v1",
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        captured = capsys.readouterr()
+        assert exit_code == EXIT_VALIDATION_ERROR
+        assert "session_id" in captured.err
+        assert "single path component" in captured.err
+    # Nothing escaped the root and nothing was written at all.
+    assert not (tmp_path / "escape").exists()
+    assert not session_root.exists()
+    assert list(tmp_path.rglob("session_manifest.yaml")) == []
+
+
+@covers("M11-008")
+def test_session_init_round_trips_a_normal_session_id(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_root = tmp_path / "outer" / "root"
+    _init_plain_session(
+        session_root=session_root,
+        session_id="normal_session-1.2",
+        capsys=capsys,
+    )
+    session_path = session_root / "normal_session-1.2"
+    assert (session_path / "session_manifest.yaml").exists()
+
+    assert (
+        main(
+            [
+                "session",
+                "status",
+                "--session-id",
+                "normal_session-1.2",
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    status_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert status_payload["session_id"] == "normal_session-1.2"
+    assert status_payload["session_path"] == str(session_path)
+
+
+@covers("M11-008")
+def test_session_store_refuses_unsafe_session_ids(tmp_path: Path) -> None:
+    store = FilesystemSessionStore(root=tmp_path / "sessions")
+    for bad_session_id in (
+        "../../escape",
+        "/absolute/escape",
+        "a/b",
+        "a\\b",
+        "..",
+        ".",
+        "",
+        " ",
+    ):
+        with pytest.raises(ValidationFailure, match="single path component"):
+            store.session_path(bad_session_id)
+        with pytest.raises(ValidationFailure, match="single path component"):
+            store.artifact_path(bad_session_id, "session_manifest.yaml")
+    assert not (tmp_path / "sessions").exists()
+    assert list(tmp_path.rglob("*")) == []
+
+    good_path = store.session_path("sess_ok")
+    assert good_path == tmp_path / "sessions" / "sess_ok"

@@ -181,7 +181,7 @@ The same beginner shapes also exist as commented YAML teaching files, including
 | Field | Required | Allowed values | Free-form? |
 | --- | --- | --- | --- |
 | `session_context.era_id` | yes | non-empty string | yes |
-| `session_context.session_id` | no, but recommended for `session init` | non-empty string | yes |
+| `session_context.session_id` | no, but recommended for `session init` | non-empty single path component (no `/` or `\`, not `.` or `..`) | yes |
 | `session_context.author` | no | non-empty string | yes |
 | `session_context.user_profile` | no | `basic`, `expert` | no |
 | `beliefs[].id` | yes | unique non-empty string within the file | yes |

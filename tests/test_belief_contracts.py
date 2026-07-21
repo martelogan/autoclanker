@@ -186,6 +186,32 @@ def test_codebase_patterns_reject_empty_pattern_payloads() -> None:
         ingest_human_beliefs(payload)
 
 
+@covers("M1-001", "M11-008")
+def test_session_context_session_id_rejects_path_components() -> None:
+    def _payload(session_id: str) -> dict[str, object]:
+        return {
+            "session_context": {
+                "era_id": "era_traversal_v1",
+                "session_id": session_id,
+            },
+            "beliefs": [
+                {
+                    "id": "traversal_probe",
+                    "kind": "proposal",
+                    "confidence_level": 2,
+                    "proposal_text": "Probe belief for session_id validation.",
+                }
+            ],
+        }
+
+    for bad_session_id in ("../../escape", "/absolute/escape", "a/b", "a\\b", ".."):
+        with pytest.raises(ValidationFailure, match="session_id"):
+            ingest_human_beliefs(_payload(bad_session_id))
+
+    batch = ingest_human_beliefs(_payload("safe_session-1.2"))
+    assert batch.session_context.session_id == "safe_session-1.2"
+
+
 @covers("M1-001")
 def test_belief_input_rejects_malformed_inline_payloads() -> None:
     with pytest.raises(ValidationFailure, match="was empty"):

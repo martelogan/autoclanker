@@ -64,7 +64,10 @@ from autoclanker.bayes_layer.review_bundle import (
     build_review_bundle,
     normalized_session_status,
 )
-from autoclanker.bayes_layer.session_store import FilesystemSessionStore
+from autoclanker.bayes_layer.session_store import (
+    FilesystemSessionStore,
+    require_safe_session_id,
+)
 from autoclanker.bayes_layer.surrogate_feasibility import fit_feasibility_surrogate
 from autoclanker.bayes_layer.surrogate_objective import fit_objective_surrogate
 from autoclanker.bayes_layer.types import (
@@ -741,6 +744,9 @@ def handle_init(args: argparse.Namespace) -> dict[str, JsonValue]:
         raise ValidationFailure(
             "session init requires a session id and era id, directly or via beliefs."
         )
+    # Intake validation: the store's session_path re-checks defensively, but
+    # rejecting here fails a traversal/absolute id before any store call.
+    require_safe_session_id(session_id)
     reinitializing = store.manifest_exists(session_id)
     if reinitializing and not bool(getattr(args, "force", False)):
         raise SessionFailure(

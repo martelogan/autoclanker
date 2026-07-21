@@ -1222,6 +1222,7 @@ def test_worktree_add_and_remove_timeouts_degrade_safely(
         assert root is not None
 
 
+@covers("M11-008")
 def test_run_eval_rejects_path_traversal_candidate_id(tmp_path: Path) -> None:
     workspace_root = tmp_path / "workspace"
     workspace_root.mkdir()
@@ -1275,6 +1276,7 @@ def test_run_eval_rejects_path_traversal_candidate_id(tmp_path: Path) -> None:
     assert not eval_runs_dir.exists() or not any(eval_runs_dir.iterdir())
 
 
+@covers("M11-008")
 def test_frontier_payload_rejects_separator_candidate_ids() -> None:
     genotype = [{"gene_id": "parser.matcher", "state_id": "matcher_compiled"}]
     for bad_candidate_id in ("../../escape", "a/b", "a\\b", "..", ".", "", " "):
@@ -1289,6 +1291,7 @@ def test_frontier_payload_rejects_separator_candidate_ids() -> None:
             )
 
 
+@covers("M11-008")
 def test_write_eval_run_record_refuses_multi_component_ids(tmp_path: Path) -> None:
     store = FilesystemSessionStore(root=tmp_path / "sessions")
     for bad_candidate_id in ("../../escape", "nested/id", "..", ".", ""):

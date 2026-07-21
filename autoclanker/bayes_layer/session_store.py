@@ -113,6 +113,32 @@ def _optional_string(value: object) -> str | None:
     return trimmed or None
 
 
+def require_safe_session_id(session_id: str) -> str:
+    """Require a session id that is a single safe path component.
+
+    Session ids name the on-disk session directory under the configured
+    session root, so a traversal (``..``), separator-bearing, or
+    absolute-path id could steer artifacts outside the root. Mirrors the
+    candidate_id sanitization guarding ``eval_runs/`` records; enforced
+    fail-closed in ``session_path`` so every store operation is covered
+    regardless of caller.
+    """
+    if (
+        not session_id.strip()
+        or session_id in {".", ".."}
+        or "/" in session_id
+        or "\\" in session_id
+        or Path(session_id).is_absolute()
+        or Path(session_id).name != session_id
+    ):
+        raise ValidationFailure(
+            f"session_id {session_id!r} must be a single path component "
+            "(no separators, '.', '..', or absolute paths); refusing to "
+            "place session artifacts outside the session root."
+        )
+    return session_id
+
+
 def _comparison_focus_from_query_mapping(
     query_mapping: Mapping[str, object],
 ) -> str | None:
@@ -297,7 +323,9 @@ class FilesystemSessionStore:
         return self._artifacts
 
     def session_path(self, session_id: str) -> Path:
-        return self.root / session_id
+        # Fail-closed choke point: every store operation derives its paths
+        # from here, so an unsafe id can never place artifacts outside root.
+        return self.root / require_safe_session_id(session_id)
 
     def artifact_path(self, session_id: str, filename: str) -> Path:
         return self._artifact_path(session_id, filename)

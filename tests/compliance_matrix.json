@@ -508,5 +508,11 @@
     "gate": "required",
     "description": "Every shell=True subprocess invocation in shipped package code appears in the robustness allowlist (tests/robustness_baseline.json) with a recorded justification; entries that no longer match a call site must be removed, so the allowlist only shrinks.",
     "status": "active"
+  },
+  {
+    "requirement_id": "M11-008",
+    "gate": "required",
+    "description": "Identifiers that name on-disk session artifacts (session_id and candidate_id) are validated as single safe path components; traversal, separator-bearing, or absolute ids are rejected fail-closed with a validation error, so session artifacts can never escape the configured session root.",
+    "status": "active"
   }
 ]
