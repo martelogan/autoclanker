@@ -110,7 +110,13 @@ loop's gates become the session's locked eval surface, candidates arrive as
 gates never print it is recorded as a failure with `metric_provenance:
 absent`, not a silent zero; binary-gate loops opt out with
 `metadata.allow_missing_metrics: true` in the adapter config (a digested
-contract choice). See docs/GOALLOOP.md and
+contract choice). For profile-based loops, don't hand-roll the line: a gate
+of `clankerprof compare --before A --after B --emit-goalloop-metrics
+--emit-eval-evidence` emits it natively (`delta_perf` positive = faster; a
+regressing compare exits 5 and the failed gate's stdout still carries a
+truthful negative `delta_perf`). Because the adapter accepts exactly one
+`GOALLOOP_METRICS` line across all gates, keep the compare gate the loop's
+only metrics-emitting gate. See docs/GOALLOOP.md and
 `examples/adapters/goalloop.local.yaml`.
 
 ## Rules

@@ -135,14 +135,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _emit_json(payload: dict[str, JsonValue], output_path: str | None) -> None:
+    # emit_lines ('pprof compare' goalloop machine lines) always print AFTER
+    # the JSON — and never into the --output artifact — so the verdict or
+    # receipt stays a parseable prefix of stdout, byte-identical to the
+    # standalone clankerprof CLI.
+    emit_lines = cast(list[str], payload.pop("emit_lines", None) or [])
     raw_output = payload.pop("raw_output", None)
     if raw_output is not None:
         print(raw_output)
-        return
-    rendered = json.dumps(payload, indent=2, sort_keys=True)
-    if output_path is not None:
-        Path(output_path).write_text(rendered + "\n", encoding="utf-8")
-    print(rendered)
+    else:
+        rendered = json.dumps(payload, indent=2, sort_keys=True)
+        if output_path is not None:
+            Path(output_path).write_text(rendered + "\n", encoding="utf-8")
+        print(rendered)
+    for line in emit_lines:
+        print(line)
 
 
 def _emit_error(message: str) -> None:

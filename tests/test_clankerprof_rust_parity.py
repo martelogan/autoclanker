@@ -714,6 +714,119 @@ def test_clankerprof_rust_compare_multi_run_matches_python(tmp_path: Path) -> No
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_emit_lines_match_python(tmp_path: Path) -> None:
+    # --emit-goalloop-metrics/--emit-eval-evidence stdout (verdict or receipt
+    # JSON, then the machine lines) must be byte-identical across languages:
+    # integer single-run deltas, f64 multi-run means, paired blocks, and
+    # boundary '<kind>/<boundary>/<name>' row ids all ride the lines.
+    before_path = tmp_path / "gl-before.json"
+    after_path = tmp_path / "gl-after.json"
+    before_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 10_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 50.0, "time_ns": 5_000_000_000},
+                    {"name": "other", "pct": 50.0, "time_ns": 5_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 5_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 60.0, "time_ns": 3_000_000_000},
+                    {"name": "other", "pct": 40.0, "time_ns": 2_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    single_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+        "--emit-goalloop-metrics",
+        "--emit-eval-evidence",
+    ]
+    python_single = _run_python_cli_raw(single_argv)
+    rust_single = _run_rust_cli_raw(single_argv)
+    assert python_single.returncode == 0, python_single.stderr
+    assert rust_single.returncode == 0, rust_single.stderr
+    assert rust_single.stdout == python_single.stdout
+    lines = python_single.stdout.splitlines()
+    assert lines[-2].startswith("GOALLOOP_METRICS=")
+    assert lines[-1].startswith("GOALLOOP_EVIDENCE=")
+    metrics = json.loads(lines[-2].removeprefix("GOALLOOP_METRICS="))
+    assert metrics["delta_perf"] == 0.5
+    assert metrics["utility"] == 0.5
+    assert metrics["has_regression"] is False
+
+    # Two-run boundary aggregate: f64 mean totals and per-row deltas, paired
+    # blocks in the evidence rows, kind/boundary identities in the flattened
+    # metrics keys — plus the --output receipt-then-lines shape.
+    def boundary(total: int, pct: float, time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_boundaries",
+            "summary": {"total_time_ns": total},
+            "boundaries": [
+                {
+                    "name": "render",
+                    "pct_of_profile": pct,
+                    "total_time_ns": time,
+                    "buckets": [
+                        {"name": "app", "pct": pct - 10.0, "time_ns": time - 100}
+                    ],
+                }
+            ],
+        }
+
+    multi_argv = ["compare", "--emit-goalloop-metrics", "--emit-eval-evidence"]
+    runs = [
+        (boundary(1000, 50.0, 500), boundary(900, 52.0, 468)),
+        (boundary(1100, 49.0, 539), boundary(950, 51.0, 484)),
+    ]
+    for index, (before_report, after_report) in enumerate(runs):
+        run_before = tmp_path / f"gl-bd-before-{index}.json"
+        run_after = tmp_path / f"gl-bd-after-{index}.json"
+        run_before.write_text(json.dumps(before_report), encoding="utf-8")
+        run_after.write_text(json.dumps(after_report), encoding="utf-8")
+        multi_argv += ["--before", str(run_before), "--after", str(run_after)]
+    output_path = tmp_path / "gl-verdict.json"
+    receipt_argv = [*multi_argv, "--output", str(output_path)]
+
+    python_multi = _run_python_cli_raw(multi_argv)
+    rust_multi = _run_rust_cli_raw(multi_argv)
+    assert python_multi.returncode == 0, python_multi.stderr
+    assert rust_multi.returncode == 0, rust_multi.stderr
+    assert rust_multi.stdout == python_multi.stdout
+    multi_metrics = json.loads(
+        python_multi.stdout.splitlines()[-2].removeprefix("GOALLOOP_METRICS=")
+    )
+    assert "delta_time_ns:boundary/render/render" in multi_metrics
+    assert "delta_time_ns:bucket/render/app" in multi_metrics
+
+    python_receipt = _run_python_cli_raw(receipt_argv)
+    python_artifact = output_path.read_text(encoding="utf-8")
+    rust_receipt = _run_rust_cli_raw(receipt_argv)
+    assert python_receipt.returncode == 0, python_receipt.stderr
+    assert rust_receipt.returncode == 0, rust_receipt.stderr
+    assert rust_receipt.stdout == python_receipt.stdout
+    # The artifact bytes are identical across languages and never carry the
+    # machine lines.
+    assert output_path.read_text(encoding="utf-8") == python_artifact
+    assert "emit_lines" not in json.loads(python_artifact)
+    assert python_receipt.stdout.splitlines()[-1].startswith("GOALLOOP_EVIDENCE=")
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
 def test_clankerprof_rust_compare_dual_axis_gate_matches_python(
     tmp_path: Path,
 ) -> None:

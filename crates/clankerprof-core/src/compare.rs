@@ -1249,6 +1249,202 @@ pub fn compare_runs_json(
     }
 }
 
+/// Machine-line prefixes for the goalloop conduit (mirror the Python
+/// `GOALLOOP_METRICS_LINE_PREFIX` / `GOALLOOP_EVIDENCE_LINE_PREFIX`): the
+/// metrics line is the adapter-facing contract, the evidence envelope's
+/// prefix is unknown to the adapter and skipped until its parser lands.
+pub const GOALLOOP_METRICS_LINE_PREFIX: &str = "GOALLOOP_METRICS=";
+pub const GOALLOOP_EVIDENCE_LINE_PREFIX: &str = "GOALLOOP_EVIDENCE=";
+
+/// Flattened per-row absolute deltas: at most this many resolvable rows,
+/// ranked by |delta_time_ns| descending (ties by row id ascending).
+/// Flattening is mandatory: eval-result raw_metrics values must be scalars,
+/// never objects.
+const METRICS_ROW_CAP: usize = 8;
+/// Evidence rows ride the verdict's own |delta_abs|-descending order.
+const EVIDENCE_ROW_CAP: usize = 32;
+
+fn verdict_rows(payload: &Value) -> &[Value] {
+    let key = if payload.get("projection").and_then(Value::as_str) == Some("boundaries") {
+        "rows"
+    } else {
+        "slices"
+    };
+    payload
+        .get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Stable row id: the slice name, or `<kind>/<boundary>/<name>` for
+/// boundary-projection rows (mirrors Python `_row_identity`).
+fn row_identity(row: &Value) -> String {
+    let name = row.get("name").and_then(Value::as_str).unwrap_or_default();
+    match row.get("kind").and_then(Value::as_str) {
+        Some(kind) => {
+            let boundary = row
+                .get("boundary")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            format!("{kind}/{boundary}/{name}")
+        }
+        None => name.to_string(),
+    }
+}
+
+/// Exact integer |delta_time_ns| magnitude when the value is a JSON integer
+/// (u64 covers the full aggregate range), None for the multi-run f64 means.
+fn integer_magnitude(value: &Value) -> Option<u64> {
+    if let Some(number) = value.as_i64() {
+        return Some(number.unsigned_abs());
+    }
+    value.as_u64()
+}
+
+/// |delta_time_ns| ordering, matching Python's exact-int / finite-f64 keys: a
+/// payload never mixes the two (single-run deltas are integers, multi-run
+/// means are floats), and integer magnitudes are never squeezed through f64.
+fn magnitude_cmp(left: &Value, right: &Value) -> std::cmp::Ordering {
+    match (integer_magnitude(left), integer_magnitude(right)) {
+        (Some(left_int), Some(right_int)) => left_int.cmp(&right_int),
+        _ => {
+            let left_abs = left.as_f64().unwrap_or(0.0).abs();
+            let right_abs = right.as_f64().unwrap_or(0.0).abs();
+            left_abs
+                .partial_cmp(&right_abs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }
+    }
+}
+
+/// Render the `GOALLOOP_METRICS=` machine line for a compare verdict
+/// (byte-identical to Python `goalloop_metrics_line`). `delta_perf` is
+/// `(before_total - after_total) / before_total` (0.0 when the before total
+/// is zero) — positive means the profile got FASTER — and `utility` repeats
+/// it explicitly; `peak_vram_mb` is intentionally omitted (the adapter
+/// defaults it). Per-row absolute deltas flatten to scalar
+/// `delta_time_ns:<row-id>` keys because eval-result raw_metrics values must
+/// be scalars, never objects.
+pub fn goalloop_metrics_line(payload: &Value) -> String {
+    let before_total = payload
+        .get("before_total_ns")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let after_total = payload
+        .get("after_total_ns")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let delta_perf = if before_total == 0.0 {
+        0.0
+    } else {
+        (before_total - after_total) / before_total
+    };
+    let rows = verdict_rows(payload);
+    let count_status = |status: &str| -> u64 {
+        rows.iter()
+            .filter(|row| row.get("status").and_then(Value::as_str) == Some(status))
+            .count() as u64
+    };
+    let mut metrics = serde_json::Map::new();
+    metrics.insert(
+        "after_total_ns".to_string(),
+        payload["after_total_ns"].clone(),
+    );
+    metrics.insert(
+        "before_total_ns".to_string(),
+        payload["before_total_ns"].clone(),
+    );
+    metrics.insert(
+        "compare_schema_version".to_string(),
+        payload["schema_version"].clone(),
+    );
+    metrics.insert("delta_perf".to_string(), json!(delta_perf));
+    metrics.insert(
+        "has_regression".to_string(),
+        payload["has_regression"].clone(),
+    );
+    metrics.insert(
+        "improved_rows".to_string(),
+        json!(count_status("improvement")),
+    );
+    metrics.insert(
+        "regressed_rows".to_string(),
+        json!(count_status("regression")),
+    );
+    metrics.insert("utility".to_string(), json!(delta_perf));
+    let mut resolvable: Vec<(&Value, String)> = rows
+        .iter()
+        .filter(|row| !row["delta_time_ns"].is_null())
+        .map(|row| (row, row_identity(row)))
+        .collect();
+    // Stable sort with the same input order as Python keeps ties byte-stable.
+    resolvable.sort_by(|left, right| {
+        magnitude_cmp(&right.0["delta_time_ns"], &left.0["delta_time_ns"])
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    for (row, identity) in resolvable.into_iter().take(METRICS_ROW_CAP) {
+        metrics.insert(
+            format!("delta_time_ns:{identity}"),
+            row["delta_time_ns"].clone(),
+        );
+    }
+    format!(
+        "{GOALLOOP_METRICS_LINE_PREFIX}{}",
+        crate::pyjson::dumps_compact(&Value::Object(metrics))
+    )
+}
+
+/// Render the `GOALLOOP_EVIDENCE=` machine line (byte-identical to Python
+/// `goalloop_evidence_line`): a compact envelope of the verdict's top rows
+/// (the verdict's own |delta_abs|-descending order) plus the thresholds the
+/// gate ran with.
+pub fn goalloop_evidence_line(payload: &Value, options: &CompareOptions) -> String {
+    let is_boundaries = payload.get("projection").and_then(Value::as_str) == Some("boundaries");
+    let mut evidence_rows: Vec<Value> = Vec::new();
+    for row in verdict_rows(payload).iter().take(EVIDENCE_ROW_CAP) {
+        let mut entry = serde_json::Map::new();
+        for key in [
+            "after_pct",
+            "before_pct",
+            "delta_abs",
+            "delta_time_ns",
+            "gate_basis",
+            "name",
+            "status",
+        ] {
+            entry.insert(key.to_string(), row[key].clone());
+        }
+        if is_boundaries {
+            entry.insert("boundary".to_string(), row["boundary"].clone());
+            entry.insert("kind".to_string(), row["kind"].clone());
+        }
+        if let Some(paired) = row.get("paired") {
+            entry.insert("paired".to_string(), paired.clone());
+        }
+        evidence_rows.push(Value::Object(entry));
+    }
+    let envelope = json!({
+        "clankerprof_compare": {
+            "after_total_ns": payload["after_total_ns"].clone(),
+            "before_total_ns": payload["before_total_ns"].clone(),
+            "has_regression": payload["has_regression"].clone(),
+            "options": {
+                "threshold_abs": options.threshold_abs,
+                "threshold_rel": options.threshold_rel,
+                "threshold_time_ns": options.threshold_time_ns,
+            },
+            "projection": if is_boundaries { "boundaries" } else { "slices" },
+            "rows": evidence_rows,
+            "schema_version": payload["schema_version"].clone(),
+        }
+    });
+    format!(
+        "{GOALLOOP_EVIDENCE_LINE_PREFIX}{}",
+        crate::pyjson::dumps_compact(&envelope)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1799,5 +1995,99 @@ mod tests {
         // No multi-run-only keys leak into the n==1 verdict.
         assert!(via_runs.get("runs").is_none());
         assert!(via_runs["slices"][0].get("paired").is_none());
+    }
+
+    #[test]
+    fn goalloop_metrics_line_flattens_ranked_scalar_deltas() {
+        // 10 resolvable rows: only the 8 largest |delta_time_ns| survive the
+        // flattening cap, share-only rows are excluded, and delta_perf is
+        // positive for a faster after profile.
+        let rows: Vec<Value> = (0..10)
+            .map(|index| {
+                json!({
+                    "name": format!("row{index:02}"),
+                    "pct": 10.0,
+                    "time_ns": 1_000 * (index + 1),
+                })
+            })
+            .chain(std::iter::once(json!({"name": "share-only", "pct": 5.0})))
+            .collect();
+        let before = timed_report(10_000_000_000, Value::Array(rows));
+        let after = timed_report(5_000_000_000, json!([]));
+        let payload =
+            compare_json(&before, &after, &CompareOptions::default()).expect("compare runs");
+        let line = goalloop_metrics_line(&payload);
+        let rendered = line
+            .strip_prefix(GOALLOOP_METRICS_LINE_PREFIX)
+            .expect("metrics prefix");
+        let metrics: Value = serde_json::from_str(rendered).expect("metrics JSON");
+        let object = metrics.as_object().expect("metrics object");
+        assert_eq!(object["delta_perf"], json!(0.5));
+        assert_eq!(object["utility"], json!(0.5));
+        assert_eq!(
+            object["compare_schema_version"],
+            json!(COMPARE_SCHEMA_VERSION)
+        );
+        let flattened: Vec<&String> = object
+            .keys()
+            .filter(|key| key.starts_with("delta_time_ns:"))
+            .collect();
+        assert_eq!(flattened.len(), METRICS_ROW_CAP);
+        // Largest magnitudes (rows 09..02) survive; row00/row01 and the
+        // share-only row do not.
+        assert!(object.contains_key("delta_time_ns:row09"));
+        assert!(object.contains_key("delta_time_ns:row02"));
+        assert!(!object.contains_key("delta_time_ns:row01"));
+        assert!(!object.contains_key("delta_time_ns:share-only"));
+        assert_eq!(object["delta_time_ns:row09"], json!(-10_000));
+    }
+
+    #[test]
+    fn goalloop_metrics_line_zero_before_total_records_zero_delta_perf() {
+        let before = timed_report(0, json!([]));
+        let after = timed_report(0, json!([]));
+        let payload =
+            compare_json(&before, &after, &CompareOptions::default()).expect("compare runs");
+        let line = goalloop_metrics_line(&payload);
+        let metrics: Value = serde_json::from_str(
+            line.strip_prefix(GOALLOOP_METRICS_LINE_PREFIX)
+                .expect("metrics prefix"),
+        )
+        .expect("metrics JSON");
+        assert_eq!(metrics["delta_perf"], json!(0.0));
+        assert_eq!(metrics["utility"], json!(0.0));
+    }
+
+    #[test]
+    fn goalloop_evidence_line_caps_rows_and_names_projection() {
+        let rows: Vec<Value> = (0..40)
+            .map(|index| {
+                json!({
+                    "name": format!("row{index:02}"),
+                    "pct": f64::from(index),
+                    "time_ns": 100 * (index + 1),
+                })
+            })
+            .collect();
+        let before = timed_report(100_000, Value::Array(rows.clone()));
+        let after = timed_report(100_000, Value::Array(rows));
+        let payload =
+            compare_json(&before, &after, &CompareOptions::default()).expect("compare runs");
+        let line = goalloop_evidence_line(&payload, &CompareOptions::default());
+        let envelope: Value = serde_json::from_str(
+            line.strip_prefix(GOALLOOP_EVIDENCE_LINE_PREFIX)
+                .expect("evidence prefix"),
+        )
+        .expect("evidence JSON");
+        let compare = &envelope["clankerprof_compare"];
+        assert_eq!(compare["projection"], json!("slices"));
+        assert_eq!(compare["schema_version"], json!(COMPARE_SCHEMA_VERSION));
+        assert_eq!(
+            compare["options"],
+            json!({"threshold_abs": 2.0, "threshold_rel": 15.0, "threshold_time_ns": 0})
+        );
+        let evidence_rows = compare["rows"].as_array().expect("evidence rows");
+        assert_eq!(evidence_rows.len(), EVIDENCE_ROW_CAP);
+        assert_eq!(evidence_rows[0]["gate_basis"], json!("share_and_time"));
     }
 }

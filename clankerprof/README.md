@@ -550,6 +550,37 @@ arrays, and `before_total_ns`/`after_total_ns` as run means (widened to float).
 Zero-variance runs report `t_stat: null` and stay significant in the shared
 direction. Recommended: three or more runs so the paired test has power.
 
+### Goal-loop machine lines
+
+`--emit-goalloop-metrics` and `--emit-eval-evidence` (combinable, in Python,
+the umbrella alias, and `clankerprof-rs` byte-identically) append machine
+lines to stdout AFTER the verdict — or, with `--output`, after the receipt —
+so the JSON stays a parseable prefix and the artifact bytes are unchanged:
+
+```bash
+clankerprof compare \
+  --before before-slices.json \
+  --after after-slices.json \
+  --emit-goalloop-metrics --emit-eval-evidence
+```
+
+The first line, `GOALLOOP_METRICS={...}`, is the goalloop adapter's gate
+metrics contract: `delta_perf` is
+`(before_total - after_total) / before_total` (0.0 when the before total is
+zero) so a genuinely faster profile reports POSITIVE `delta_perf`/`utility`,
+alongside `before_total_ns`/`after_total_ns`, `has_regression`,
+`regressed_rows`/`improved_rows` counts, `compare_schema_version`, and up to 8
+flattened scalar `delta_time_ns:<row-id>` keys (row id = slice name, or
+`<kind>/<boundary>/<name>` for boundary rows) ranked by absolute delta —
+scalars only, because eval-result raw_metrics reject objects. `peak_vram_mb`
+is intentionally omitted. The second line, `GOALLOOP_EVIDENCE={...}`, wraps a
+`clankerprof_compare` envelope (schema_version, projection, totals, the
+threshold options, and up to 32 rows with `gate_basis` and any `paired`
+block); the adapter skips unknown prefixes, so it is inert until its parser
+lands. When a compare gate regresses, the gate still exits `5` and the
+adapter still parses the metrics line from the failed gate's stdout, so the
+observation records a truthful negative `delta_perf`.
+
 ## Library Map
 
 | Module | Purpose |

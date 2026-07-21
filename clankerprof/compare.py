@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 
 from dataclasses import dataclass
@@ -1070,3 +1071,118 @@ def compare_runs_json(
         "Compare inputs must be clankerprof_slices or clankerprof_boundaries "
         f"reports; got tool {tool!r}."
     )
+
+
+# Machine-line prefixes for the goalloop conduit: `compare
+# --emit-goalloop-metrics` / `--emit-eval-evidence` append these lines to
+# stdout AFTER the verdict (or --output receipt) JSON. The metrics line is the
+# adapter-facing contract (goalloop gates report measurements as exactly one
+# GOALLOOP_METRICS= line on stdout); the evidence envelope's prefix is unknown
+# to the adapter and skipped — inert until its parser lands. Both are compact
+# sorted-keys JSON, rendered byte-identically by clankerprof-rs.
+GOALLOOP_METRICS_LINE_PREFIX: Final = "GOALLOOP_METRICS="
+GOALLOOP_EVIDENCE_LINE_PREFIX: Final = "GOALLOOP_EVIDENCE="
+
+# Flattened per-row absolute deltas: at most this many resolvable rows, ranked
+# by |delta_time_ns| descending (ties by row id ascending). Flattening is
+# mandatory: eval-result raw_metrics values must be scalars, never objects.
+_METRICS_ROW_CAP: Final = 8
+# Evidence rows ride the verdict's own |delta_abs|-descending order.
+_EVIDENCE_ROW_CAP: Final = 32
+
+
+def _verdict_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    key = "rows" if payload.get("projection") == "boundaries" else "slices"
+    return cast(list[dict[str, Any]], payload[key])
+
+
+def _row_identity(row: dict[str, Any]) -> str:
+    """Stable row id: the slice name, or ``<kind>/<boundary>/<name>`` for
+    boundary-projection rows."""
+    if "kind" in row:
+        return f"{row['kind']}/{row['boundary']}/{row['name']}"
+    return cast(str, row["name"])
+
+
+def goalloop_metrics_line(payload: dict[str, Any]) -> str:
+    """Render the ``GOALLOOP_METRICS=`` machine line for a compare verdict.
+
+    ``delta_perf`` is ``(before_total - after_total) / before_total`` (0.0 when
+    the before total is zero) — positive means the profile got FASTER, so a
+    real speedup reaches a goalloop session's posterior as positive utility;
+    ``utility`` repeats it explicitly (the adapter's default made visible).
+    ``peak_vram_mb`` is intentionally omitted: the adapter defaults it to 0.0.
+    Per-row absolute deltas flatten to scalar ``delta_time_ns:<row-id>`` keys
+    because eval-result raw_metrics values must be scalars, never objects.
+    """
+    before_total = float(cast(float, payload["before_total_ns"]))
+    after_total = float(cast(float, payload["after_total_ns"]))
+    delta_perf = (
+        0.0 if before_total == 0.0 else (before_total - after_total) / before_total
+    )
+    rows = _verdict_rows(payload)
+    statuses = [cast(str, row["status"]) for row in rows]
+    metrics: dict[str, Any] = {
+        "after_total_ns": payload["after_total_ns"],
+        "before_total_ns": payload["before_total_ns"],
+        "compare_schema_version": payload["schema_version"],
+        "delta_perf": delta_perf,
+        "has_regression": payload["has_regression"],
+        "improved_rows": statuses.count("improvement"),
+        "regressed_rows": statuses.count("regression"),
+        "utility": delta_perf,
+    }
+    resolvable = [row for row in rows if row["delta_time_ns"] is not None]
+    # Integer magnitudes compare exactly (never squeezed through f64) and the
+    # multi-run means are finite f64s, so this order is byte-stable across
+    # languages; both sorts are stable with the same input order.
+    resolvable.sort(
+        key=lambda row: (-abs(cast(float, row["delta_time_ns"])), _row_identity(row))
+    )
+    for row in resolvable[:_METRICS_ROW_CAP]:
+        metrics[f"delta_time_ns:{_row_identity(row)}"] = row["delta_time_ns"]
+    return GOALLOOP_METRICS_LINE_PREFIX + json.dumps(metrics, sort_keys=True)
+
+
+def goalloop_evidence_line(
+    payload: dict[str, Any], options: CompareOptions | None = None
+) -> str:
+    """Render the ``GOALLOOP_EVIDENCE=`` machine line: a compact envelope of
+    the verdict's top rows (the verdict's own ``|delta_abs|``-descending
+    order) plus the thresholds the gate ran with. The goalloop adapter skips
+    unknown line prefixes, so the envelope is inert until its parser lands."""
+    resolved = _validated_options(options)
+    is_boundaries = payload.get("projection") == "boundaries"
+    evidence_rows: list[dict[str, Any]] = []
+    for row in _verdict_rows(payload)[:_EVIDENCE_ROW_CAP]:
+        entry: dict[str, Any] = {
+            "after_pct": row["after_pct"],
+            "before_pct": row["before_pct"],
+            "delta_abs": row["delta_abs"],
+            "delta_time_ns": row["delta_time_ns"],
+            "gate_basis": row["gate_basis"],
+            "name": row["name"],
+            "status": row["status"],
+        }
+        if is_boundaries:
+            entry["boundary"] = row["boundary"]
+            entry["kind"] = row["kind"]
+        if "paired" in row:
+            entry["paired"] = row["paired"]
+        evidence_rows.append(entry)
+    envelope: dict[str, Any] = {
+        "clankerprof_compare": {
+            "after_total_ns": payload["after_total_ns"],
+            "before_total_ns": payload["before_total_ns"],
+            "has_regression": payload["has_regression"],
+            "options": {
+                "threshold_abs": resolved.threshold_abs,
+                "threshold_rel": resolved.threshold_rel,
+                "threshold_time_ns": resolved.threshold_time_ns,
+            },
+            "projection": "boundaries" if is_boundaries else "slices",
+            "rows": evidence_rows,
+            "schema_version": payload["schema_version"],
+        }
+    }
+    return GOALLOOP_EVIDENCE_LINE_PREFIX + json.dumps(envelope, sort_keys=True)

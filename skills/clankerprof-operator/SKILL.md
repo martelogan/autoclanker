@@ -115,6 +115,27 @@ Multi-run verdicts add a per-row `"paired"` block (`n`, `mean_delta_pct`,
 totals. Unequal or zero counts exit `2` with
 `Compare requires the same number of --before and --after reports.`
 
+To wire the verdict into a goalloop charter gate, add
+`--emit-goalloop-metrics` (and optionally `--emit-eval-evidence`): machine
+lines print to stdout after the verdict or receipt JSON, byte-identical in
+Python, the umbrella alias, and `clankerprof-rs`:
+
+```bash
+clankerprof compare \
+  --before before-slices.json --after after-slices.json \
+  --emit-goalloop-metrics --emit-eval-evidence
+```
+
+`GOALLOOP_METRICS={...}` carries `delta_perf`/`utility` =
+`(before_total - after_total) / before_total` (positive = faster), totals,
+`has_regression`, row status counts, and up to 8 flattened scalar
+`delta_time_ns:<row-id>` keys; `GOALLOOP_EVIDENCE={...}` carries the row-level
+envelope (inert to the adapter until its parser lands). The goalloop adapter
+accepts exactly one `GOALLOOP_METRICS` line across all of a loop's gates, so
+make the compare gate the only metrics-emitting gate. A regressing compare
+still exits `5` and the adapter still parses the failed gate's stdout, so the
+observation records a truthful negative `delta_perf`.
+
 When real-profile reference artifacts are available locally, use the parity
 helper. Do not commit profiles or private reference outputs.
 

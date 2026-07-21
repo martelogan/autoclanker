@@ -47,7 +47,12 @@ from clankerprof.analysis import (
     runtime_rules_from_file,
     validate_slice_definitions,
 )
-from clankerprof.compare import CompareOptions, compare_runs_json
+from clankerprof.compare import (
+    CompareOptions,
+    compare_runs_json,
+    goalloop_evidence_line,
+    goalloop_metrics_line,
+)
 from clankerprof.facts import (
     SampleFactsInput,
     dumps_sample_facts,
@@ -1426,30 +1431,41 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     # verdict; unequal or zero counts fail closed with the shared message.
     befores = [_load_compare_report(path) for path in args.before]
     afters = [_load_compare_report(path) for path in args.after]
-    payload = compare_runs_json(
-        befores,
-        afters,
-        CompareOptions(
-            threshold_abs=_compare_threshold(args.threshold_abs),
-            threshold_rel=_compare_threshold(args.threshold_rel),
-            threshold_time_ns=_compare_time_threshold(args.threshold_time_ns),
-            focus_slices=_focus_slices(args.focus_slices),
-            focus_boundaries=_focus_slices(args.focus_boundaries),
-        ),
+    options = CompareOptions(
+        threshold_abs=_compare_threshold(args.threshold_abs),
+        threshold_rel=_compare_threshold(args.threshold_rel),
+        threshold_time_ns=_compare_time_threshold(args.threshold_time_ns),
+        focus_slices=_focus_slices(args.focus_slices),
+        focus_boundaries=_focus_slices(args.focus_boundaries),
     )
+    payload = compare_runs_json(befores, afters, options)
+    # Machine lines for the goalloop conduit always ride stdout AFTER the
+    # verdict or receipt JSON: 'emit_lines' is popped by _emit_json before
+    # rendering (and never written to --output), so the artifact bytes are
+    # unchanged by the flags.
+    emit_lines: list[str] = []
+    if args.emit_goalloop_metrics:
+        emit_lines.append(goalloop_metrics_line(payload))
+    if args.emit_eval_evidence:
+        emit_lines.append(goalloop_evidence_line(payload, options))
     if args.output:
         Path(args.output).write_text(
             render_json_payload(payload) + "\n", encoding="utf-8"
         )
         # The receipt keeps the regression gate intact: main() reads the tool
         # and has_regression keys to decide the exit code.
-        return {
+        receipt: dict[str, Any] = {
             "tool": "clankerprof_compare",
             "ok": True,
             "output": args.output,
             "schema_version": payload["schema_version"],
             "has_regression": payload["has_regression"],
         }
+        if emit_lines:
+            receipt["emit_lines"] = emit_lines
+        return receipt
+    if emit_lines:
+        payload["emit_lines"] = emit_lines
     return payload
 
 
@@ -1697,6 +1713,23 @@ def register_commands(subparsers: Any) -> None:
         "--focus-scopes",
         dest="focus_boundaries",
     )
+    compare.add_argument(
+        "--emit-goalloop-metrics",
+        action="store_true",
+        help=(
+            "Print a GOALLOOP_METRICS= machine line after the verdict or "
+            "receipt JSON so a goalloop gate reports the measured deltas."
+        ),
+    )
+    compare.add_argument(
+        "--emit-eval-evidence",
+        action="store_true",
+        help=(
+            "Print a GOALLOOP_EVIDENCE= machine line after the verdict or "
+            "receipt JSON (skipped by the goalloop adapter until its parser "
+            "lands)."
+        ),
+    )
     compare.add_argument("--output")
     compare.set_defaults(handler=_contracted(run_compare))
 
@@ -1728,11 +1761,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
+    # emit_lines (compare's goalloop machine lines) always print AFTER the
+    # JSON so the verdict/receipt stays a parseable prefix of stdout.
+    emit_lines = cast(list[str], payload.pop("emit_lines", None) or [])
     raw_output = payload.pop("raw_output", None)
     if raw_output is not None:
         print(raw_output)
-        return
-    print(render_json_payload(payload))
+    else:
+        print(render_json_payload(payload))
+    for line in emit_lines:
+        print(line)
 
 
 def _hoist_global_output(argv: Sequence[str]) -> list[str]:

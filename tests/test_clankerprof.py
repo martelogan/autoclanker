@@ -1985,6 +1985,270 @@ def test_autoclanker_pprof_compare_output_receipt_both_placements(
     )
 
 
+def _goalloop_probe_paths(tmp_path: Path) -> tuple[Path, Path]:
+    """The T3-001 verifier probe: the profile got 2x absolutely faster
+    (10s -> 5s) while the app slice's share rose — delta_perf must land at a
+    truthful +0.5 (positive = faster) with zero regressed rows."""
+    before_path = tmp_path / "gl-before.json"
+    after_path = tmp_path / "gl-after.json"
+    before_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 10_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 50.0, "time_ns": 5_000_000_000},
+                    {"name": "other", "pct": 50.0, "time_ns": 5_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 5_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 60.0, "time_ns": 3_000_000_000},
+                    {"name": "other", "pct": 40.0, "time_ns": 2_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return before_path, after_path
+
+
+_GOALLOOP_PROBE_METRICS = {
+    "after_total_ns": 5_000_000_000,
+    "before_total_ns": 10_000_000_000,
+    "compare_schema_version": "clankerprof.compare.v2",
+    "delta_perf": 0.5,
+    # Flattened scalar per-row absolute deltas, ranked by |delta_time_ns|.
+    "delta_time_ns:app": -2_000_000_000,
+    "delta_time_ns:other": -3_000_000_000,
+    "has_regression": False,
+    "improved_rows": 1,
+    "regressed_rows": 0,
+    "utility": 0.5,
+}
+
+
+def test_clankerprof_compare_emits_goalloop_metrics_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before_path, after_path = _goalloop_probe_paths(tmp_path)
+    argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+        "--emit-goalloop-metrics",
+    ]
+
+    assert clankerprof_main(argv) == 0
+    standalone_out = capsys.readouterr().out
+    lines = standalone_out.splitlines()
+    metrics_lines = [line for line in lines if line.startswith("GOALLOOP_METRICS=")]
+    # Exactly one machine line, after the verdict JSON: the goalloop adapter
+    # treats multiple GOALLOOP_METRICS lines as a hard failure, and the JSON
+    # must stay a parseable prefix of stdout.
+    assert len(metrics_lines) == 1
+    assert lines[-1] == metrics_lines[0]
+    verdict = json.loads("\n".join(lines[:-1]))
+    assert verdict["tool"] == "clankerprof_compare"
+    assert verdict["has_regression"] is False
+    assert "emit_lines" not in verdict
+    # A truthful positive delta_perf for a 2x speedup — the inverted signal
+    # (share-only regression reading as negative utility) is gone.
+    metrics = json.loads(metrics_lines[0].removeprefix("GOALLOOP_METRICS="))
+    assert metrics == _GOALLOOP_PROBE_METRICS
+
+    # The umbrella shares run_compare and must emit identical bytes.
+    assert autoclanker_main(["pprof", *argv]) == 0
+    assert capsys.readouterr().out == standalone_out
+
+
+def test_clankerprof_compare_emits_eval_evidence_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before_path, after_path = _goalloop_probe_paths(tmp_path)
+
+    assert (
+        clankerprof_main(
+            [
+                "compare",
+                "--before",
+                str(before_path),
+                "--after",
+                str(after_path),
+                "--emit-goalloop-metrics",
+                "--emit-eval-evidence",
+            ]
+        )
+        == 0
+    )
+    lines = capsys.readouterr().out.splitlines()
+    # Combinable flags emit metrics first, then evidence, both after the JSON.
+    assert lines[-2].startswith("GOALLOOP_METRICS=")
+    assert lines[-1].startswith("GOALLOOP_EVIDENCE=")
+    envelope = json.loads(lines[-1].removeprefix("GOALLOOP_EVIDENCE="))
+    assert envelope == {
+        "clankerprof_compare": {
+            "after_total_ns": 5_000_000_000,
+            "before_total_ns": 10_000_000_000,
+            "has_regression": False,
+            "options": {
+                "threshold_abs": 2.0,
+                "threshold_rel": 15.0,
+                "threshold_time_ns": 0,
+            },
+            "projection": "slices",
+            "rows": [
+                {
+                    "after_pct": 60.0,
+                    "before_pct": 50.0,
+                    "delta_abs": 10.0,
+                    "delta_time_ns": -2_000_000_000,
+                    "gate_basis": "share_and_time",
+                    "name": "app",
+                    "status": "stable",
+                },
+                {
+                    "after_pct": 40.0,
+                    "before_pct": 50.0,
+                    "delta_abs": -10.0,
+                    "delta_time_ns": -3_000_000_000,
+                    "gate_basis": "share_and_time",
+                    "name": "other",
+                    "status": "improvement",
+                },
+            ],
+            "schema_version": "clankerprof.compare.v2",
+        }
+    }
+
+    # The envelope caps its rows at 32, keeping the verdict's own
+    # |delta_abs|-descending order.
+    wide_before = tmp_path / "wide-before.json"
+    wide_after = tmp_path / "wide-after.json"
+    wide_before.write_text(
+        json.dumps(
+            _compare_slice_report(
+                [{"name": f"row{index:02}", "pct": 1.0} for index in range(40)]
+            )
+        ),
+        encoding="utf-8",
+    )
+    wide_after.write_text(
+        json.dumps(
+            _compare_slice_report(
+                [
+                    {"name": f"row{index:02}", "pct": 1.0 + index * 0.01}
+                    for index in range(40)
+                ]
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        clankerprof_main(
+            [
+                "compare",
+                "--before",
+                str(wide_before),
+                "--after",
+                str(wide_after),
+                "--emit-eval-evidence",
+            ]
+        )
+        == 0
+    )
+    wide_lines = capsys.readouterr().out.splitlines()
+    wide_envelope = json.loads(wide_lines[-1].removeprefix("GOALLOOP_EVIDENCE="))
+    wide_rows = wide_envelope["clankerprof_compare"]["rows"]
+    assert len(wide_rows) == 32
+    assert wide_rows[0]["name"] == "row39"
+    assert wide_rows[0]["gate_basis"] == "share_only"
+
+
+def test_clankerprof_compare_emit_lines_survive_output_receipt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before_path, after_path = _goalloop_probe_paths(tmp_path)
+    plain_artifact = tmp_path / "verdict-plain.json"
+    flagged_artifact = tmp_path / "verdict-flagged.json"
+    base_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+    ]
+
+    assert clankerprof_main([*base_argv, "--output", str(plain_artifact)]) == 0
+    capsys.readouterr()
+    assert (
+        clankerprof_main(
+            [
+                *base_argv,
+                "--emit-goalloop-metrics",
+                "--emit-eval-evidence",
+                "--output",
+                str(flagged_artifact),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    # Receipt JSON first, then both machine lines on stdout only.
+    assert lines[-2].startswith("GOALLOOP_METRICS=")
+    assert lines[-1].startswith("GOALLOOP_EVIDENCE=")
+    receipt = json.loads("\n".join(lines[:-2]))
+    assert receipt == {
+        "has_regression": False,
+        "ok": True,
+        "output": str(flagged_artifact),
+        "schema_version": "clankerprof.compare.v2",
+        "tool": "clankerprof_compare",
+    }
+    metrics = json.loads(lines[-2].removeprefix("GOALLOOP_METRICS="))
+    assert metrics == _GOALLOOP_PROBE_METRICS
+    # The verdict artifact bytes are unchanged by the emit flags.
+    assert flagged_artifact.read_text(encoding="utf-8") == plain_artifact.read_text(
+        encoding="utf-8"
+    )
+    assert "emit_lines" not in json.loads(flagged_artifact.read_text(encoding="utf-8"))
+
+    # The umbrella receipt path prints the same receipt-then-lines shape.
+    umbrella_artifact = tmp_path / "verdict-umbrella.json"
+    assert (
+        autoclanker_main(
+            [
+                "pprof",
+                *base_argv,
+                "--emit-goalloop-metrics",
+                "--emit-eval-evidence",
+                "--output",
+                str(umbrella_artifact),
+            ]
+        )
+        == 0
+    )
+    umbrella_lines = capsys.readouterr().out.splitlines()
+    assert umbrella_lines[-2] == lines[-2]
+    assert umbrella_lines[-1] == lines[-1]
+    assert umbrella_artifact.read_text(encoding="utf-8") == plain_artifact.read_text(
+        encoding="utf-8"
+    )
+
+
 def test_clankerprof_facts_stdout_matches_artifact_bytes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

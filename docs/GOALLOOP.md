@@ -458,6 +458,21 @@ refusal names the drifted paths). Beliefs about which approaches are risky or pr
 ordinary belief → posterior → suggest pipeline; the loop supplies the durable
 definition of green. See `examples/adapters/goalloop.local.yaml`.
 
+Profile evidence plugs straight into this conduit: a charter gate of the form
+`clankerprof compare --before A --after B --emit-goalloop-metrics
+--emit-eval-evidence` emits the `GOALLOOP_METRICS=` line natively (no
+hand-rolled printf), with `delta_perf`/`utility` =
+`(before_total - after_total) / before_total` — positive = faster, so a real
+speedup reaches the posterior as positive utility — plus totals, row status
+counts, and flattened scalar `delta_time_ns:<row-id>` deltas. WARNING: the
+adapter accepts exactly ONE `GOALLOOP_METRICS` line across all gates (more is
+a hard adapter failure), so the compare gate must be the loop's only
+metrics-emitting gate. A regressing compare exits 5, the gate fails, and the
+adapter still parses the failed gate's stdout — the observation records
+status `runtime_fail` with a truthful negative `delta_perf`. The companion
+`GOALLOOP_EVIDENCE=` line is skipped by the adapter (unknown prefixes are
+ignored) until its parser lands.
+
 ## Operator skill
 
 `skills/goal-loop/SKILL.md` packages this workflow for agent harnesses

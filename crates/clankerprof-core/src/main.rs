@@ -333,6 +333,14 @@ struct CompareArgs {
         overrides_with = "focus_boundaries"
     )]
     focus_boundaries: Option<String>,
+    /// Print a GOALLOOP_METRICS= machine line after the verdict or receipt
+    /// JSON so a goalloop gate reports the measured deltas.
+    #[arg(long, overrides_with = "emit_goalloop_metrics")]
+    emit_goalloop_metrics: bool,
+    /// Print a GOALLOOP_EVIDENCE= machine line after the verdict or receipt
+    /// JSON (skipped by the goalloop adapter until its parser lands).
+    #[arg(long, overrides_with = "emit_eval_evidence")]
+    emit_eval_evidence: bool,
     /// Write the comparison to this path instead of stdout.
     #[arg(long, overrides_with = "output")]
     output: Option<PathBuf>,
@@ -1413,6 +1421,21 @@ fn run_compare(args: CompareArgs) -> Result<i32, String> {
         None => serde_json::Value::Null,
     };
     emit_with_receipt(&rendered, args.output.as_ref(), receipt)?;
+    // Machine lines for the goalloop conduit always print AFTER the verdict
+    // or receipt JSON — never into the --output artifact — byte-identical to
+    // the Python CLIs.
+    if args.emit_goalloop_metrics {
+        println!(
+            "{}",
+            clankerprof_core::compare::goalloop_metrics_line(&payload)
+        );
+    }
+    if args.emit_eval_evidence {
+        println!(
+            "{}",
+            clankerprof_core::compare::goalloop_evidence_line(&payload, &options)
+        );
+    }
     // 5, not 2: a measured regression must stay distinguishable from
     // validation errors for exit-code-only consumers (goalloop gates, CI).
     Ok(if has_regression { 5 } else { 0 })
