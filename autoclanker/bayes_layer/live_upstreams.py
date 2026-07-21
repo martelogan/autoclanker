@@ -17,6 +17,7 @@ from typing import Any, cast
 
 from autoclanker.bayes_layer.adapters.external import resolved_repo_path
 from autoclanker.bayes_layer.adapters.protocols import AdapterProbeResult
+from autoclanker.bayes_layer.proc import run_bounded_argv
 from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.timeouts import subprocess_timeout_sec
 from autoclanker.bayes_layer.types import (
@@ -452,16 +453,17 @@ class AutoresearchUpstreamAdapter:
             metrics: dict[str, JsonValue]
             metric_provenance: MetricProvenance
             try:
-                completed = subprocess.run(
+                # The shared bounded runner kills the run's whole process
+                # group on expiry, so a timed-out train.py cannot leave
+                # workers or wrappers mutating the workspace after the
+                # honest 'timeout' observation is recorded.
+                completed = run_bounded_argv(
                     _subprocess_command(
                         self.config,
                         fallback=(sys.executable, "train.py"),
                     ),
                     cwd=workspace_root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
+                    timeout_sec=timeout_sec,
                 )
             except subprocess.TimeoutExpired:
                 # A timeout must never fall into the heuristic scoring path:
@@ -698,16 +700,17 @@ class CevolveUpstreamAdapter:
             metric_provenance: MetricProvenance
             failure_metadata: dict[str, JsonValue] | None
             try:
-                completed = subprocess.run(
+                # The shared bounded runner kills the run's whole process
+                # group on expiry, so a timed-out benchmark cannot leave
+                # descendants mutating the workspace after the honest
+                # 'timeout' observation is recorded.
+                completed = run_bounded_argv(
                     _subprocess_command(
                         self.config,
                         fallback=(sys.executable, "train.py"),
                     ),
                     cwd=workspace,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
+                    timeout_sec=timeout_sec,
                 )
             except subprocess.TimeoutExpired:
                 # A timeout must never fall into the private-API fallback: that

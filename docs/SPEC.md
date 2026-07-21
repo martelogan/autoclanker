@@ -571,14 +571,25 @@ their first commit rather than retrofitting later.
    packages runs under a bounded timeout; expiry maps to eval status `timeout`
    or goalloop's documented exit-124 convention, never an unbounded hang. An
    AST test scans every subprocess call site in the shipped package trees with
-   a deliberately empty allowlist: fix the call site, never exempt it. A
-   `Popen` site counts as bounded only through a non-None
-   `communicate(timeout=...)` in the same function — the shape of goalloop's
-   shared gate runner (`goalloop/proc.py`), which starts each gate in its own
-   session and kills the whole process group on expiry so a timed-out gate
-   cannot leak still-running descendants. Timeout knobs themselves are
-   bounded: non-finite values (`nan`, `inf`) are rejected wherever a timeout
-   is parsed, because a NaN or infinite deadline never fires.
+   a deliberately empty timeout allowlist: fix the call site, never exempt it.
+   A `Popen` site counts as bounded only through a non-None
+   `communicate(timeout=...)` in the same function — the shape of the two
+   shared bounded runners: goalloop's shell gate runner (`goalloop/proc.py`)
+   and the bayes layer's no-shell argv runner
+   (`autoclanker/bayes_layer/proc.py`, used by the subprocess adapter and the
+   live-upstream eval runs). Both start the command as the leader of its own
+   session and kill the whole process group on expiry, taking with it every
+   descendant that did not itself escape into a new session via `setsid()`;
+   such escapees are the known residual of any process-group-based runner —
+   they are bounded by the post-kill pipe drain, so they can never turn the
+   enforced timeout back into a hang. Direct `subprocess.run(timeout=...)`
+   sites kill only their direct child on expiry, so each remaining one
+   (short-lived git/cargo plumbing) carries a written justification in the
+   `direct_run` allowlist of `tests/robustness_baseline.json` — the ratchet
+   that steers anything able to spawn its own children through the
+   group-killing runners. Timeout knobs themselves are bounded: non-finite
+   values (`nan`, `inf`) are rejected wherever a timeout is parsed, because a
+   NaN or infinite deadline never fires.
 2. **Atomic state writes.** Whole-file session and goalloop state writes are
    atomic (temp file + `os.replace`); shared append-only logs are written as
    single advisory-locked appends. State-writing modules route through the

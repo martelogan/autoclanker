@@ -11,9 +11,12 @@ This module is their enforcement point:
   can never orphan the matrix coverage.
 
 ``tests/robustness_baseline.json`` is the ratchet's paper trail: the
-``missing_timeout`` list is fully shrunk (empty) and must stay that way, and
-the ``shell_true`` allowlist records every permitted ``shell=True`` call site
-with a written justification. Both may only shrink.
+``missing_timeout`` list is fully shrunk (empty) and must stay that way, the
+``shell_true`` allowlist records every permitted ``shell=True`` call site
+with a written justification, and the ``direct_run`` allowlist records every
+``subprocess.run``-family site that kills only its direct child on expiry
+(instead of routing through a group-killing bounded runner) with a written
+justification. All of them may only shrink.
 """
 
 from __future__ import annotations
@@ -227,6 +230,113 @@ def test_all_subprocess_call_sites_declare_timeouts() -> None:
         if violation.split(" ")[0] not in _SUBPROCESS_TIMEOUT_ALLOWLIST
     ]
     assert violations == []
+
+
+class _ScopedDirectRunCollector(ast.NodeVisitor):
+    """Collects (enclosing function, lineno) for ``run``-family subprocess
+    sites. On POSIX, CPython's ``run(timeout=...)`` kills only the DIRECT
+    child on expiry — descendants the command spawned survive — so every
+    such site must either route through a group-killing bounded runner
+    (``goalloop/proc.py`` / ``autoclanker/bayes_layer/proc.py``, which are
+    ``Popen`` shapes and invisible to this collector) or carry a recorded
+    justification in the ``direct_run`` allowlist."""
+
+    def __init__(self, module_aliases: set[str], direct_names: dict[str, str]) -> None:
+        self._module_aliases = module_aliases
+        self._direct_names = direct_names
+        self._functions: list[str] = []
+        self.sites: list[tuple[str, int]] = []
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._functions.append(node.name)
+        self.generic_visit(node)
+        self._functions.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        api = _subprocess_api_name(node, self._module_aliases, self._direct_names)
+        if api is not None and api != "Popen":
+            enclosing = self._functions[-1] if self._functions else "<module>"
+            self.sites.append((enclosing, node.lineno))
+        self.generic_visit(node)
+
+
+def _direct_run_subprocess_sites(path: Path) -> list[tuple[str, int]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    module_aliases, direct_names = _subprocess_name_bindings(tree)
+    collector = _ScopedDirectRunCollector(module_aliases, direct_names)
+    collector.visit(tree)
+    return collector.sites
+
+
+@covers("M11-001")
+def test_direct_run_subprocess_sites_match_the_group_kill_ratchet() -> None:
+    """Every ``run``/``check_*``/``call`` subprocess site in shipped package
+    code appears in the ``direct_run`` allowlist of
+    tests/robustness_baseline.json with a recorded justification, keyed by
+    {repo-relative file, enclosing function}. These sites kill only their
+    direct child on timeout expiry, so anything that may spawn its own
+    children (adapter commands, upstream eval runs, charter gates) must
+    route through the group-killing bounded runners instead —
+    ``goalloop/proc.py`` for shell gates, ``autoclanker/bayes_layer/proc.py``
+    for no-shell argv commands. Exact-match ratchet, same shape as
+    ``shell_true``: an unlisted site fails, a stale or over-counted entry
+    fails demanding the allowlist shrink."""
+
+    baseline = cast(
+        dict[str, Any],
+        json.loads(_ROBUSTNESS_BASELINE_PATH.read_text(encoding="utf-8")),
+    )
+
+    expected: dict[tuple[str, str], int] = {}
+    for raw_entry in cast(list[dict[str, Any]], baseline["direct_run"]):
+        justification = raw_entry["justification"]
+        assert isinstance(justification, str) and justification.strip(), (
+            "every direct_run allowlist entry needs a written justification"
+        )
+        key = (cast(str, raw_entry["file"]), cast(str, raw_entry["function"]))
+        assert key not in expected, f"duplicate direct_run entry for {key}"
+        count = cast(int, raw_entry["count"])
+        assert isinstance(count, int) and count >= 1
+        expected[key] = count
+
+    observed: dict[tuple[str, str], int] = {}
+    for path in _shipped_python_files():
+        relative = str(path.relative_to(ROOT))
+        for function, _lineno in _direct_run_subprocess_sites(path):
+            key = (relative, function)
+            observed[key] = observed.get(key, 0) + 1
+
+    problems: list[str] = []
+    for key in sorted(set(observed) - set(expected)):
+        problems.append(
+            f"{key[0]}:{key[1]} calls subprocess.run/check_*/call directly, "
+            "which kills only the direct child on timeout expiry; route it "
+            "through the group-killing bounded runners (goalloop/proc.py or "
+            "autoclanker/bayes_layer/proc.py), or add a justified entry to "
+            "tests/robustness_baseline.json as a reviewed diff"
+        )
+    for key in sorted(expected):
+        observed_count = observed.get(key, 0)
+        expected_count = expected[key]
+        if observed_count == 0:
+            problems.append(
+                f"{key[0]}:{key[1]} no longer calls subprocess.run directly; "
+                "shrink the direct_run allowlist in tests/robustness_baseline.json"
+            )
+        elif observed_count != expected_count:
+            problems.append(
+                f"{key[0]}:{key[1]} has {observed_count} direct run-family "
+                f"call(s) but the allowlist records {expected_count}; new "
+                "sites need their own reviewed justification, vanished ones "
+                "must shrink the allowlist"
+            )
+    assert problems == []
 
 
 # --- M11-007: shell=True only behind the shrinking, justified allowlist ------

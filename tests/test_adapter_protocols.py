@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import time
 
@@ -23,6 +25,7 @@ from autoclanker.bayes_layer.belief_io import (
     validate_eval_result,
 )
 from autoclanker.bayes_layer.feature_encoder import objective_eligible
+from autoclanker.bayes_layer.proc import kill_process_group, run_bounded_argv
 from autoclanker.bayes_layer.session_store import FilesystemSessionStore
 from autoclanker.bayes_layer.timeouts import (
     DEFAULT_GIT_TIMEOUT_SEC,
@@ -1849,6 +1852,92 @@ def test_json_subprocess_adapter_maps_timeout_to_timeout_status(
     # (exit-4 path) instead of synthesizing results.
     with pytest.raises(AdapterTimeout, match="timed out"):
         adapter.probe()
+
+
+def _spawn_probe_argv(
+    pid_path: Path, *, escape_session: bool = False
+) -> tuple[str, ...]:
+    """An argv command that spawns a grandchild, records its pid, then hangs."""
+    grandchild = "import time; time.sleep(60)"
+    if escape_session:
+        grandchild = "import os, time; os.setsid(); time.sleep(60)"
+    body = (
+        "import subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {grandchild!r}])\n"
+        "with open(sys.argv[1], 'w', encoding='utf-8') as handle:\n"
+        "    handle.write(str(child.pid))\n"
+        "sys.stdout.write('spawned\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(60)\n"
+    )
+    return (sys.executable, "-c", body, str(pid_path))
+
+
+def test_json_subprocess_adapter_timeout_kills_descendant_processes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AdapterTimeout terminates the adapter command's whole process tree.
+
+    Regression: ``subprocess.run(timeout=...)`` killed only the direct child
+    on expiry, so a grandchild the command spawned kept running (and mutating
+    state) after the timeout was reported; the shared bounded runner kills
+    the command's whole process group.
+    """
+    pid_path = tmp_path / "descendant.pid"
+    monkeypatch.setenv(SUBPROCESS_TIMEOUT_ENV, "1")
+    adapter = load_adapter(
+        ValidAdapterConfig(
+            kind="subprocess",
+            mode="subprocess_cli",
+            session_root=".autoclanker",
+            command=_spawn_probe_argv(pid_path),
+        )
+    )
+    with pytest.raises(AdapterTimeout, match="timed out"):
+        adapter.probe()
+    _assert_process_dies(int(pid_path.read_text(encoding="utf-8")))
+
+
+def test_run_bounded_argv_drain_stays_bounded_with_escaped_descendant(
+    tmp_path: Path,
+) -> None:
+    """Even a descendant that setsid()s out of the command's process group
+    (and so survives the group kill while holding the output pipes open)
+    cannot turn the enforced timeout back into a hang: the post-kill drain
+    is bounded and the partial output gathered before expiry is preserved
+    on the raised TimeoutExpired."""
+    pid_path = tmp_path / "escaped.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            run_bounded_argv(
+                _spawn_probe_argv(pid_path, escape_session=True),
+                timeout_sec=1.0,
+                drain_timeout_sec=0.5,
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 10.0
+        assert "spawned" in str(excinfo.value.output)
+    finally:
+        # The escaped probe deliberately survives the group kill; reap it.
+        if pid_path.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_path.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+def test_bayes_layer_kill_process_group_falls_back_when_group_is_gone() -> None:
+    """killpg on an exited, reaped child (never a session leader) raises; the
+    fallback child kill must be a harmless no-op, not an error."""
+    with subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        process.communicate(timeout=30)
+    assert process.returncode == 0
+    kill_process_group(process)  # must not raise
+    assert process.returncode == 0
 
 
 def test_timeout_env_knobs_fall_back_to_defaults(

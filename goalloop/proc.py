@@ -4,9 +4,12 @@ Both gate runners — the goalloop CLI (``gate``/``goal``) and autoclanker's
 goalloop adapter — execute charter gates through this module so the timeout
 semantics can never drift between them. On POSIX each gate runs as the leader
 of its own session, and when the wall-clock budget expires the entire process
-group is killed — not just the shell — so a timed-out gate cannot leak
-descendants (``&&`` chains, backgrounded children, build or test runners)
-that keep running and mutating the workspace after the timeout was reported.
+group is killed — not just the shell — taking with it every descendant
+(``&&`` chains, backgrounded children, build or test runners) that did not
+itself escape into a new session via ``setsid()``. Such escapees are the
+known residual — they defeat any process-group-based runner, coreutils
+``timeout`` included — and are bounded by the post-kill pipe drain below, so
+they can never turn the enforced timeout back into a hang.
 Output is captured as raw bytes and replace-decoded, so a gate killed mid
 UTF-8 sequence still yields a usable forensic tail instead of a decode error.
 """

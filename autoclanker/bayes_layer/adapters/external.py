@@ -24,6 +24,7 @@ from autoclanker.bayes_layer.belief_io import (
     validate_eval_result,
 )
 from autoclanker.bayes_layer.eval_contract import capture_eval_contract
+from autoclanker.bayes_layer.proc import run_bounded_argv
 from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.timeouts import subprocess_timeout_sec
 from autoclanker.bayes_layer.types import (
@@ -293,13 +294,14 @@ class JsonSubprocessAdapter:
     def _run(self, request: Mapping[str, JsonValue]) -> JsonValue:
         timeout_sec = subprocess_timeout_sec()
         try:
-            completed = subprocess.run(
+            # The shared bounded runner kills the command's whole process
+            # group on expiry; a bare subprocess.run(timeout=...) here once
+            # killed only the direct child, leaving its descendants running
+            # after AdapterTimeout was raised.
+            completed = run_bounded_argv(
                 self.config.command,
-                input=json.dumps(request),
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=timeout_sec,
+                input_text=json.dumps(request),
+                timeout_sec=timeout_sec,
             )
         except subprocess.TimeoutExpired as exc:
             raise AdapterTimeout(

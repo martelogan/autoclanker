@@ -97,7 +97,9 @@ from a malformed-report validation failure (2). Also available as
   never fire), else 3600 seconds. A gate that exceeds the budget is killed —
   each gate runs as the leader of its own process group (POSIX session), so
   the kill takes every descendant the gate spawned with it, not just the
-  shell — and reported with
+  shell, except a descendant that itself escaped into a new session via
+  `setsid()`: such escapees are the known residual, bounded only by the
+  runner's post-kill pipe drain — and reported with
   `"timed_out": true` and exit code 124 (the coreutils `timeout` convention) —
   the single exception to verbatim exit-code propagation, since a killed gate
   has no exit code of its own. The same budget and convention apply wherever
@@ -515,8 +517,11 @@ check at parse time: a gate printing schema-invalid `clankerprof_compare`
 evidence refuses the run outright as a recorded adapter failure, instead of
 appending a "valid" observation that later reads would silently quarantine. Gates run under the same per-gate wall-clock
 budget as the CLI (and through the same shared runner, so a timed-out gate's
-whole process group is killed — no leaked descendant can keep mutating the
-workspace after the run is recorded); a timed-out gate maps to eval status
+whole process group is killed — no descendant that stayed in the gate's
+session can keep mutating the workspace after the run is recorded, while a
+descendant that `setsid()`-escaped into its own session is the known
+residual, bounded only by the runner's post-kill drain); a timed-out gate
+maps to eval status
 `timeout` with failure reason `gate_timeout`, and the partial stdout of the
 killed run is never parsed for metrics or evidence. Isolation is honest: when the session pipeline
 provides an isolated workspace snapshot, gates run inside it — side effects
