@@ -151,10 +151,13 @@ Idempotency consequences the protocol inherits for free:
 - `session next --run-id` already demonstrates the replay posture the
   dispatch protocol generalizes: a caller-supplied idempotency key replays
   the stored eval-run record instead of re-evaluating
-  (`cli_session.py:1221-1235`; records via `write_eval_run_record` /
-  `load_eval_run_records`, `session_store.py:1038,1059`). The key is
-  persisted even when observation dedup fires on a retry, so a crash
-  between the observation append and the record write cannot orphan it.
+  (`_replayable_eval_run_record`, `cli_session.py`; records via
+  `write_eval_run_record` / `load_eval_run_records`, `session_store.py`).
+  The key is persisted even when observation dedup fires on a retry, so a
+  crash between the observation append and the record write cannot orphan
+  it; records are stored one file per replay key (`run-<sha256(run_id)>`,
+  the same digest-derived-filename posture as the dispatch ledger below),
+  so distinct keys for the same candidate coexist.
 
 ## Claim/report protocol and crash semantics
 

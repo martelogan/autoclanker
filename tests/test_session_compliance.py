@@ -256,6 +256,33 @@ def _session_next(
     return dict(json.loads(capsys.readouterr().out))
 
 
+def _write_single_candidate_frontier(
+    tmp_path: Path, candidate_id: str
+) -> tuple[str, str]:
+    """Write a one-candidate frontier so retries re-select the same
+    candidate and seed (their content-derived run_id dedups)."""
+    frontier_path = tmp_path / f"{candidate_id}-frontier.json"
+    frontier_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "candidate_id": candidate_id,
+                        "genotype": [
+                            {
+                                "gene_id": "parser.matcher",
+                                "state_id": "matcher_compiled",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return ("--candidates-input", str(frontier_path))
+
+
 @covers("M3-016")
 def test_session_next_chains_suggest_eval_and_fit(
     tmp_path: Path,
@@ -507,3 +534,109 @@ def test_session_next_replay_key_survives_observation_dedup(
 
     observations_path = session_root / session_id / "observations.jsonl"
     assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+@covers("M3-016")
+def test_session_next_distinct_replay_keys_coexist_per_candidate(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A newer ``--run-id`` must not evict an older key for the same
+    candidate: records are stored one per replay key, so a driver retrying
+    an earlier step after a later step still takes the replay path instead
+    of re-evaluating."""
+    session_root = tmp_path / "sessions"
+    session_id = "session_next_replay_coexist"
+    _init_fixture_session(
+        session_root=session_root, session_id=session_id, capsys=capsys
+    )
+    frontier_args = _write_single_candidate_frontier(tmp_path, "cand_replay_coexist")
+
+    first = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1", *frontier_args),
+    )
+    assert first["evaluated"] is True
+    assert first["replayed"] is False
+    assert first["observation_count"] == 1
+
+    # Same candidate and seed: the observation dedups on its content-derived
+    # run_id, and step-2's replay key is persisted alongside step-1's.
+    second = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-2", *frontier_args),
+    )
+    assert second["evaluated"] is True
+    assert second["deduplicated"] is True
+    assert second["observation_count"] == 1
+
+    eval_runs_dir = session_root / session_id / "eval_runs"
+    record_paths = sorted(eval_runs_dir.glob("*.json"))
+    assert all(path.name.startswith("run-") for path in record_paths)
+    records = [json.loads(path.read_text(encoding="utf-8")) for path in record_paths]
+    assert sorted(str(record["run_id"]) for record in records) == [
+        "step-1",
+        "step-2",
+    ]
+
+    # The step-1 retry replays the stored record: no re-evaluation, no
+    # observation growth.
+    retry = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1", *frontier_args),
+    )
+    assert retry["evaluated"] is False
+    assert retry["replayed"] is True
+    assert retry["run_id"] == "step-1"
+    assert retry["observation_count"] == 1
+
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+@covers("M3-016")
+def test_session_next_replays_legacy_candidate_keyed_record(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Sessions written before replay-keyed filenames stored the keyed
+    record at ``<candidate_id>.json``. Replay lookup matches on the embedded
+    run_id across every record file, so the legacy single-record layout
+    keeps replaying without migration."""
+    session_root = tmp_path / "sessions"
+    session_id = "session_next_replay_legacy"
+    _init_fixture_session(
+        session_root=session_root, session_id=session_id, capsys=capsys
+    )
+    frontier_args = _write_single_candidate_frontier(tmp_path, "cand_replay_legacy")
+
+    first = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1", *frontier_args),
+    )
+    assert first["evaluated"] is True
+
+    # Rebuild the pre-coexistence layout: the keyed record lives at
+    # <candidate_id>.json instead of a run-keyed filename.
+    eval_runs_dir = session_root / session_id / "eval_runs"
+    record_paths = sorted(eval_runs_dir.glob("*.json"))
+    assert len(record_paths) == 1
+    record_paths[0].rename(eval_runs_dir / "cand_replay_legacy.json")
+
+    replayed = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1", *frontier_args),
+    )
+    assert replayed["evaluated"] is False
+    assert replayed["replayed"] is True
+    assert replayed["observation_count"] == 1

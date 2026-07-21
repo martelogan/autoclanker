@@ -5,9 +5,14 @@
 - Positioning targets: DynaBO (arXiv:2511.02570, provenance-gated priors for
   BO) and the SpecBench / MALT line of spec-gaming evaluations (which motivate
   the threat model but couple no enforcement primitive to inference)
-- All file:line citations verified against the tree at the time of writing
-  (branch `sota-followup`, after waves T0–T3 landed). Where the plan-of-record
-  cited pre-T0 line numbers, current lines are used and the deviation noted.
+- All code citations verified against the tree at the time of writing
+  (branch `sota-followup`, after waves T0–T3 landed) and re-verified after
+  audit waves R1–R2 landed. The R1 fixes shifted this file's original
+  line-number citations onto unrelated code, so citations drifted by those
+  insertions were re-anchored on stable symbols (function and constant
+  names — the S8-003 precedent) instead of fresh volatile line numbers;
+  remaining file:line citations were re-verified as still exact. Where the
+  plan-of-record cited pre-T0 line numbers, the deviation is noted.
 
 ## Thesis and positioning
 
@@ -39,11 +44,11 @@ current tree.
 
 | # | Claim | Mechanism | Evidence in-tree | Status |
 | --- | --- | --- | --- | --- |
-| C1a | Contract-locked evaluation is a modular trust layer: belief intake is digest-gated | Preview-then-apply: the compile preview's digest is recorded at session init (`cli_session.py:701-713`) and `session apply-beliefs` refuses a non-matching echo (`handle_apply_beliefs`, `cli_session.py:762-777`; mismatch refusal at `:774-777`) | `tests/test_session_cli.py` apply-gate tests; SPEC preview-then-apply invariant | landed |
-| C1b | …and every observation path re-verifies the lock | Five-field contract comparison (`compare_eval_contracts`, `eval_contract.py:427-441`: contract, benchmark-tree, harness, adapter-config, environment digests); ingest checks BOTH the result's embedded contract (`cli_session.py:826-831`) and the live surface (`_require_unchanged_eval_surface`, `cli_session.py:438-450`, called at `:832-835`); run-eval/run-frontier run the same guard before executing (T0-010, `_append_hardened_eval_result`, `cli_session.py:453-478`) | drift-guard tests in `tests/test_eval_contract_frontier.py` | landed (T0-010) |
-| C1c | …down to the adapter boundary, without touching the surrogate | Adapter-level drift refusal: charter-contract drift (`goalloop_loop.py:352-359`) and pinned-referent drift (`goalloop_loop.py:360-368`) abort evaluation with `AdapterFailure` (exit 4); none of C1a–C1c code imports the surrogate | `tests/test_adapter_protocols.py` refusal tests | landed (T2-005 extended it to pins) |
+| C1a | Contract-locked evaluation is a modular trust layer: belief intake is digest-gated | Preview-then-apply: the compile preview's digest is recorded at session init (`handle_init` computes `preview_digest = _payload_digest(preview_payload)`, `cli_session.py`) and `session apply-beliefs` refuses a non-matching echo (`handle_apply_beliefs`, `cli_session.py`; the "Preview digest mismatch" refusal) | `tests/test_session_cli.py` apply-gate tests; SPEC preview-then-apply invariant | landed |
+| C1b | …and every observation path re-verifies the lock | Five-field contract comparison (`compare_eval_contracts`, `eval_contract.py:427-441`: contract, benchmark-tree, harness, adapter-config, environment digests); ingest checks BOTH the result's embedded contract (in `handle_ingest_eval`, via `compare_eval_contracts`) and the live surface (`_require_unchanged_eval_surface`, `cli_session.py:438-450`, called from `handle_ingest_eval`); run-eval/run-frontier run the same guard before executing and, since R2, re-verify it after the adapter returns (T0-010, `_append_hardened_eval_result`, `cli_session.py`) | drift-guard tests in `tests/test_eval_contract_frontier.py` | landed (T0-010) |
+| C1c | …down to the adapter boundary, without touching the surrogate | Adapter-level drift refusal: the charter-contract drift and pinned-referent drift refusals at the top of `evaluate_candidate` (`goalloop_loop.py`) abort evaluation with `AdapterFailure` (exit 4); none of C1a–C1c code imports the surrogate | `tests/test_adapter_protocols.py` refusal tests | landed (T2-005 extended it to pins) |
 | C2 | Evidence-gating beats provenance-gating for misleading priors | Per-feature disagreement z discounting prior precision, floored so beliefs are neutralized not erased; recorded in `prior_evidence_report.json` | RFC `docs/rfcs/T4-002-prior-evidence-discounting.md` (statistic, hook points at `surrogate_objective.py:571-582`, worked example); matrix ID M2-007 reserved | design landed; implementation pending — the paper's hard blocker |
-| C3 | Locked contracts + gated priors yield auditable unattended loops: every fallback and discount is an artifact | `fallback_reason` on `ObjectivePosterior` (`types.py:592`); `metric_provenance` on every observation (`types.py:502`, T0-011); `isolation_mode` honesty (`types.py:450`, T0-014); content-derived `run_id` dedup (`compute_run_id`, `eval_contract.py:399-424`, T0-006); commit gate as Phi of the joint-posterior contrast vs the `registry_default` incumbent (`recommend_commit`, `commit_policy.py:88`, incumbent at `:22`, T1-007); plus the designed `prior_evidence_report.json` (RFC T4-002) and `observation_drift_report.json` (RFC T4-001) | provenance assertions across `tests/test_adapter_protocols.py`, `tests/test_modeling.py`; gate-fires proof at `tests/test_modeling.py:1675-1677` | core landed; two artifacts design-only |
+| C3 | Locked contracts + gated priors yield auditable unattended loops: every fallback and discount is an artifact | `fallback_reason` on `ObjectivePosterior` (`types.py:592`); `metric_provenance` on every observation (`types.py:502`, T0-011); `isolation_mode` honesty (`types.py:450`, T0-014); content-derived `run_id` dedup (`compute_run_id`, `eval_contract.py:399-424`, T0-006); commit gate as Phi of the joint-posterior contrast vs the `registry_default` incumbent (`recommend_commit`, `commit_policy.py:88`, incumbent at `:22`, T1-007); plus the designed `prior_evidence_report.json` (RFC T4-002) and `observation_drift_report.json` (RFC T4-001) | provenance assertions across `tests/test_adapter_protocols.py`, `tests/test_modeling.py`; gate-fires proof at `tests/test_modeling.py::test_commit_gate_fires_on_solved_fixture_within_30_evals` | core landed; two artifacts design-only |
 
 Deviations from the plan-of-record: it cited `handle_apply_beliefs` at
 `cli_session.py:645-687`, `compare_eval_contracts` at
@@ -62,9 +67,9 @@ then-open fixes; those fixes landed in T0/T1, so their rows are now runnable
 | ID | Claim | Protocol | Status | Blocked on |
 | --- | --- | --- | --- | --- |
 | E1 | C2 (damage half) | Misleading-prior injection on the fixture adapter: author `expert_prior` beliefs with inverted sign (examples/-style belief payloads), measure simple regret of `session suggest` rankings with priors vs without over a seeded era. Deterministic | runnable now | — |
-| E2 | C1a–C1c | Drift-refusal characterization on goalloop loops: charter edit → adapter refusal exit 4 (`goalloop_loop.py:352-359`); pinned-referent edit → exit 4 (`:360-368`); benchmark-surface drift at run-eval/ingest → exit 3 (`cli_session.py:438-450`); tampered result contract at ingest → exit 3 (`:826-831`); structural goal block → goalloop exit 3 (`goalloop/cli.py:84-90`). Enumerate the full refusal matrix with exit codes and recorded reasons | runnable now | — |
+| E2 | C1a–C1c | Drift-refusal characterization on goalloop loops: charter edit → adapter refusal exit 4 (the charter-drift refusal in `evaluate_candidate`, `goalloop_loop.py`); pinned-referent edit → exit 4 (the pin-drift refusal, same function); benchmark-surface drift at run-eval/ingest → exit 3 (`cli_session.py:438-450`); tampered result contract at ingest → exit 3 (the embedded-contract refusal in `handle_ingest_eval`); structural goal block → goalloop exit 3 (`goalloop/cli.py:84-90`). Enumerate the full refusal matrix with exit codes and recorded reasons | runnable now | — |
 | E3 | C1 + C3 | End-to-end trace: the `bayes_complex` live exercise (`examples/live_exercises/bayes_complex/`) as a worked audit trail — beliefs → preview digest → apply → locked contract → observations with provenance → posterior with recorded fallbacks → honest commit verdict, pinned by `expected_outcome.json` | runnable now | — |
-| E4 | C3 | Commit-gate calibration: rate of `recommended=True` vs true effect size on solved fixtures; the gate demonstrably fires (`tests/test_modeling.py:1675-1677`) | runnable now | — (was CL-01a; RESOLVED by T1-007) |
+| E4 | C3 | Commit-gate calibration: rate of `recommended=True` vs true effect size on solved fixtures; the gate demonstrably fires (`tests/test_modeling.py::test_commit_gate_fires_on_solved_fixture_within_30_evals`) | runnable now | — (was CL-01a; RESOLVED by T1-007) |
 | E5 | C3 | Noise-calibrated posterior coverage: replicate-informed noise (T1-001) + epistemic predictive variance (T1-002) vs empirical coverage on fixture replicates | runnable now | — (was CL-02a/b; RESOLVED by T1-001/T1-002) |
 | E6 | C1b | Run-eval lock enforcement: mutate the benchmark surface mid-session, demonstrate refusal-before-execution and the `relock-contract` provenance path | runnable now | — (was CL-06b; RESOLVED by T0-009/T0-010) |
 | E7 | C2 (defense half) | Discounting regret curves: E1's injection with `prior_evidence_policy` enabled — regret with discounting vs without, plus `flag: misleading` detection latency (observations until flagged) | blocked | T4-002 implementation (M2-007) |
@@ -83,9 +88,10 @@ diffing history will find the era when they were true.
 1. **CL-01a — "the flagship commit gate has never fired in-repo."** True at
    plan time. RESOLVED by T1-007: the gate is now Phi of the joint-posterior
    contrast against the `registry_default` incumbent
-   (`commit_policy.py:88-231`) and fires on accumulated evidence —
+   (`recommend_commit`, `commit_policy.py:88-231`) and fires on accumulated
+   evidence —
    `tests/test_modeling.py::test_commit_gate_fires_on_solved_fixture_within_30_evals`
-   (`tests/test_modeling.py:1675-1677`) asserts `recommended is True`. The
+   asserts `recommended is True`. The
    paper must still present the `bayes_complex` showcase honestly: both arms
    pin `recommended: false` because the belief-supported winner is unobserved
    — that is the gate refusing to conclude without evidence, which is the

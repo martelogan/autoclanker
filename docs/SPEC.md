@@ -113,7 +113,7 @@ Requirements:
 - all session artifacts are written atomically (temp file + rename); observation appends are single-write and advisory-locked;
 - structured JSON or YAML artifacts for session manifest, locked eval contract, belief batch, preview, compiled priors, posterior summary, belief-delta summary, query, frontier status, proposal ledger, and commit decision;
 - an append-only `contract_events.jsonl` provenance log recording forced re-initializations and contract relocks with both digests, a timestamp, and actor attribution;
-- per-eval execution records under `eval_runs/` when the session itself executes candidates;
+- per-eval execution records under `eval_runs/` when the session itself executes candidates; `session next --run-id` replay records are stored one file per replay key (keyless `run-eval`/`run-frontier` records stay per-candidate), so a newer key never evicts an older key for the same candidate, and replay lookup matches the embedded `run_id` so pre-existing per-candidate keyed records keep replaying without migration;
 - a human-readable `RESULTS.md` artifact describing the current run state, including belief-change and proposal summaries when that evidence exists;
 - a derived `session review-bundle` JSON surface that normalizes Prior / Run / Posterior / Proposal briefs plus lane, proposal, lineage, trust, evidence, and next-action state without creating a default persisted JSON artifact;
 - rendered report artifacts for convergence, candidate rankings, and prior-vs-posterior graph views.

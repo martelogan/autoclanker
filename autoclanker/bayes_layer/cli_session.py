@@ -593,11 +593,15 @@ def _write_eval_run_record(
     record_run_id: str | None,
     skip_without_run_id: bool = True,
 ) -> None:
-    """Persist the per-candidate eval-run record used by ``next --run-id``.
+    """Persist the eval-run record consumed by ``next --run-id`` replay.
 
+    Replay-keyed records are stored under a filename derived from the
+    caller's ``run_id`` (see ``write_eval_run_record``), so distinct replay
+    keys for the same candidate coexist — a newer key never evicts an older
+    one, keeping every previously recorded key replayable as documented.
     When ``skip_without_run_id`` is true and there is no caller-supplied
-    replay key, nothing is written — a deduplicated re-run must not clobber
-    a previously recorded replay key for the same candidate.
+    replay key, nothing is written — a deduplicated keyless re-run must not
+    clobber the candidate's existing record.
     """
     if record_run_id is None and skip_without_run_id:
         return
@@ -611,6 +615,7 @@ def _write_eval_run_record(
         session_id,
         candidate_id=candidate.candidate_id,
         payload=record_payload,
+        run_id=record_run_id,
     )
 
 

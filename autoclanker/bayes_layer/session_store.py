@@ -255,6 +255,7 @@ class SessionStore(Protocol):
         *,
         candidate_id: str,
         payload: Mapping[str, JsonValue],
+        run_id: str | None = None,
     ) -> Path: ...
 
     def load_eval_run_records(
@@ -1050,7 +1051,19 @@ class FilesystemSessionStore:
         *,
         candidate_id: str,
         payload: Mapping[str, JsonValue],
+        run_id: str | None = None,
     ) -> Path:
+        """Persist one eval-run record under ``eval_runs/``.
+
+        Keyless records (``run-eval`` / ``run-frontier``) are per-candidate
+        artifacts at ``<candidate_id>.json``. Replay-keyed records
+        (``next --run-id``) are stored at ``run-<sha256(run_id)>.json`` so
+        distinct replay keys for the same candidate coexist instead of a
+        newer key evicting an older one. Replay lookup matches on the
+        embedded ``run_id`` field across every ``eval_runs/*.json`` file,
+        so legacy sessions whose keyed record still lives at
+        ``<candidate_id>.json`` keep replaying without migration.
+        """
         if (
             not candidate_id
             or candidate_id in {".", ".."}
@@ -1060,15 +1073,21 @@ class FilesystemSessionStore:
                 f"candidate_id {candidate_id!r} must be a single path component; "
                 "refusing to write an eval-run record outside eval_runs/."
             )
+        filename = (
+            f"{candidate_id}.json"
+            if run_id is None
+            else f"run-{hashlib.sha256(run_id.encode('utf-8')).hexdigest()}.json"
+        )
         return _json_dump(
-            self._eval_runs_path(session_id) / f"{candidate_id}.json",
+            self._eval_runs_path(session_id) / filename,
             payload,
         )
 
     def load_eval_run_records(
         self, session_id: str
     ) -> tuple[dict[str, JsonValue], ...]:
-        """Read all persisted per-candidate eval-run records, sorted by filename.
+        """Read all persisted eval-run records (per-candidate and
+        replay-keyed), sorted by filename.
 
         Malformed record files are skipped rather than failing the read, the
         same quarantine-over-brick posture as observation reads; the records

@@ -600,7 +600,9 @@ The key files are:
 - `proposal_ledger.json`: machine-readable per-era proposal state for the
   current best lane, alternatives, blockers, and recommendation linkage
 - `eval_runs/`: per-candidate execution records written by `run-eval` and
-  `run-frontier`, including contract echo and lease/stabilization metadata
+  `run-frontier`, including contract echo and lease/stabilization metadata;
+  `next --run-id` stores its replay-keyed records one file per key, so
+  distinct replay keys for the same candidate coexist
 - `convergence.png`: observed utility over time plus best-so-far progress
 - `candidate_rankings.png`: current ranked candidates with acquisition scores
 - `belief_graph_prior.png`: the prior interaction structure implied by active

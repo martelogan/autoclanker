@@ -3,12 +3,15 @@
 - Status: publication plan for a 6–8 page design note / experience report
 - Subject: goalloop's adversarial-audit convergence mechanism and the
   preserved clankerprof v2 loop record (10 rounds, 101 confirmed findings)
-- All file:line citations verified against the tree at the time of writing
-  (branch `sota-followup`, after waves T0–T3 landed). The plan-of-record
-  cited pre-T0 line numbers throughout (`model.py:331-349`, `:33-36`,
-  `:451-477`, `:38`, `:295-307`); the mechanisms all survived and grew —
-  current lines are used below and each shift is a recorded deviation, not
-  a missing feature.
+- All code citations verified against the tree at the time of writing
+  (branch `sota-followup`, after waves T0–T3 landed) and re-verified after
+  audit waves R1–R2 landed. The R1 fixes shifted this file's original
+  line-number citations onto unrelated code, so citations are now anchored
+  on stable symbols (function and constant names — the S8-003 precedent)
+  rather than volatile line numbers. The plan-of-record cited pre-T0 line
+  numbers throughout (`model.py:331-349`, `:33-36`, `:451-477`, `:38`,
+  `:295-307`); the mechanisms all survived and grew — each shift is a
+  recorded deviation, not a missing feature.
 
 ## Problem
 
@@ -27,14 +30,14 @@ self-certified convergence into a two-role handshake.
 ## Mechanism
 
 The audit policy is part of the loop's locked contract: `contract_digest`
-(`goalloop/model.py:695-739`) folds the audit block — auditor, max rounds,
-and, only-when-set, the convergence policy, countersign flag, and operator
-notes (`model.py:701-715`) — into the digest that `goalloop goal` and the
-autoclanker adapter verify before trusting anything. Changing the audit
-policy mid-loop is therefore itself a recorded drift requiring an explicit
-re-lock (deviation: the plan cited this at `model.py:295-307`; the landed
-function lives at `:695-739` and gained only-when-set keys for
-`gate_timeout_sec`, pins, countersign, and the tracker lock along the way).
+(`goalloop/model.py`) folds the audit block — auditor, max rounds, and,
+only-when-set, the convergence policy, countersign flag, and operator
+notes — into the digest that `goalloop goal` and the autoclanker adapter
+verify before trusting anything. Changing the audit policy mid-loop is
+therefore itself a recorded drift requiring an explicit re-lock (deviation:
+the plan cited this at `model.py:295-307`; the landed `contract_digest`
+gained only-when-set keys for `gate_timeout_sec`, pins, countersign, and
+the tracker lock along the way).
 Convergence gates the goal: `goalloop goal` exits 0 only when rows are
 finished, gates pass, and `audit_converged` holds; structural blocks exit
 with the dedicated `EXIT_GOAL_BLOCKED = 3` (`goalloop/cli.py:84-90`).
@@ -43,14 +46,14 @@ with the dedicated `EXIT_GOAL_BLOCKED = 3` (`goalloop/cli.py:84-90`).
 
 ### N1 — Convergence must be defined over confirmed-severity, not finding count
 
-`CONVERGENCE_POLICIES = {"zero", "no_major"}` (`model.py:44`).
-`round_satisfies_policy` (`model.py:856-870`) is the whole rule: "zero"
-requires a round confirming nothing; "no_major" requires a round confirming
-nothing of blocking severity. The thesis sentence is the comment at
-`model.py:860-863`: a minor-only round converges — *"the lesson of large
-surfaces, where a max-effort auditor can surface esoteric minor findings
-indefinitely."* `audit_converged` (`model.py:873-889`) applies the policy to
-the last completed round. The empirical basis is the case study below: ten
+`CONVERGENCE_POLICIES = {"zero", "no_major"}` (`model.py`).
+`round_satisfies_policy` (`model.py`) is the whole rule: "zero" requires a
+round confirming nothing; "no_major" requires a round confirming nothing of
+blocking severity. The thesis sentence is in `round_satisfies_policy`'s
+docstring: a minor-only round converges — *"the lesson of large surfaces,
+where a max-effort auditor can surface esoteric minor findings
+indefinitely."* `audit_converged` (`model.py`) applies the policy to the
+last completed round. The empirical basis is the case study below: ten
 rounds never produced a zero-confirmation round, while the severity
 trajectory (critical gate bypasses in round 1, input-grammar corner cases by
 round 10) showed the defect classes that matter were exhausted early.
@@ -59,40 +62,44 @@ round 10) showed the defect classes that matter were exhausted early.
 
 An unlabeled finding must never be what lets the audit converge:
 `DEFAULT_FINDING_SEVERITY = "major"` with exactly that rationale in the
-comment (`model.py:46-48`), and `BLOCKING_SEVERITIES = {"critical",
-"major"}` (`model.py:49`). Ingest enforces the vocabulary — an invalid
-severity is a hard error (`goalloop/cli.py:977-986`) — and, landed after
-the plan was written (T2-001), rejects *severity-impersonating titles*: a
-confirmed finding titled "(minor) …" without a structured severity field
-would round-trip through the audit log as minor and flip `no_major`
-convergence, so it is refused at the door (`cli.py:993-1007`). Severity
-round-trips losslessly: tracker Notes carry "audit round N (severity)"
-(`cli.py:1113-1118`), parsed back by `_NOTES_SEVERITY_RE` (`model.py:79`)
-when the audit log is reconstructed (`model.py:649-658`).
+comment above it (`model.py`), and `BLOCKING_SEVERITIES = {"critical",
+"major"}` (`model.py`). Ingest enforces the vocabulary — an invalid
+severity is a hard error (`_parse_triaged_findings`, `goalloop/cli.py`) —
+and, landed after the plan was written (T2-001), rejects
+*severity-impersonating titles*: a confirmed finding titled "(minor) …"
+without a structured severity field would round-trip through the audit log
+as minor and flip `no_major` convergence, so it is refused at the door
+(also in `_parse_triaged_findings`). Severity round-trips losslessly:
+tracker Notes carry "audit round N (severity)" (written by
+`run_audit_ingest`, `goalloop/cli.py`), parsed back by
+`_NOTES_SEVERITY_RE` (`model.py`) when the audit log is reconstructed
+(`audit_round_section`, `model.py`).
 
 ### N3 — Refutation logs turn adversarial review into a monotone process
 
 The auditor prompt embeds the full refutation history and forbids
-re-litigation without new evidence: `AUDIT_PROMPT_TEMPLATE`
-(`model.py:1046-1072`), specifically *"Do not re-raise previously refuted
-findings … if you disagree with a refutation, present NEW evidence"*
-(`model.py:1055-1056`). Landed hardening completes the claim mechanically:
-ingest is a lock-guarded, findings-digest-idempotent transaction — the same
-findings file can never fabricate a second round, and a differing file that
-matches a prior round's digest is rejected (`cli.py:1066-1094`, T0-015) —
-and round headers carry the findings digest with contiguity validation
-(T2-006), so the monotonicity is enforced by state, not etiquette.
+re-litigation without new evidence: `AUDIT_PROMPT_TEMPLATE` (`model.py`),
+specifically *"Do not re-raise previously refuted findings … if you
+disagree with a refutation, present NEW evidence"* (verbatim in the
+template). Landed hardening completes the claim mechanically: ingest is a
+lock-guarded, findings-digest-idempotent transaction — the same findings
+file can never fabricate a second round, and a differing file that matches
+a prior round's digest is rejected (`run_audit_ingest`, `goalloop/cli.py`;
+T0-015) — and round headers carry the findings digest with contiguity
+validation (T2-006), so the monotonicity is enforced by state, not
+etiquette.
 
 ### N4 — Findings-as-tracker-rows make audit output executable state
 
 Confirmed findings are appended as wave `R<N>` tracker rows
-(`cli.py:1109-1137`): each becomes `R<N>-##` with the reproduction evidence
-as its Verify cell, subject to the same done/dropped discipline as every
-other requirement (`FINISHED_STATUSES`, `model.py:43`).
-`REQUIREMENT_ID_RE` (`model.py:64`) admits R-wave IDs by construction, and
+(`run_audit_ingest`, `goalloop/cli.py`): each becomes `R<N>-##` with the
+reproduction evidence as its Verify cell, subject to the same done/dropped
+discipline as every other requirement (`FINISHED_STATUSES`, `model.py`).
+`REQUIREMENT_ID_RE` (`model.py`) admits R-wave IDs by construction, and
 R-waves are reserved for audit ingestion — a colliding hand-written wave is
-an error (`cli.py:1098-1108`). Audit output is thus not a report to read
-but state the loop must clear before `goal` can pass.
+an error (the reserved-wave refusal in `run_audit_ingest`). Audit output is
+thus not a report to read but state the loop must clear before `goal` can
+pass.
 
 ## Shipped trust extensions (post-plan reality, in scope for the note)
 
@@ -100,28 +107,30 @@ The plan predates wave T2; the note describes these as shipped features,
 not future work:
 
 - **Countersigned convergence** (T2-007): with `audit.countersign: true`
-  (`Charter.audit_countersign`, `model.py:100-107`; joins the digest
-  only-when-set, `model.py:712-713`), a policy-satisfying round flips
-  `converged` only after the auditor countersigns its refutations
-  (`audit_converged`, `model.py:887-888`; `countersign_pending`,
-  `model.py:892-904`; `COUNTERSIGN_PROMPT_TEMPLATE`, `model.py:1075-1096`;
-  `run_audit_countersign`, `goalloop/cli.py:1211`). A contested round can
-  never converge. This converts self-certified convergence into a recorded
-  two-role handshake — the honest scope of that guarantee is documented in
-  the "Trust boundary" section of `docs/GOALLOOP.md` (line 345), which the
-  note quotes rather than rewords.
+  (`Charter.audit_countersign`, `model.py`; joins the digest only-when-set
+  in `contract_digest`), a policy-satisfying round flips `converged` only
+  after the auditor countersigns its refutations (`audit_converged` and
+  `countersign_pending`, `model.py`; `COUNTERSIGN_PROMPT_TEMPLATE`,
+  `model.py`; `run_audit_countersign`, `goalloop/cli.py`). A contested
+  round can never converge. This converts self-certified convergence into a
+  recorded two-role handshake — the honest scope of that guarantee is
+  documented in the "Trust boundary" section of `docs/GOALLOOP.md`, which
+  the note quotes rather than rewords.
 - **Referent pinning** (T2-005): `goalloop lock --pin-files` records
   content hashes that join the contract digest only-when-set
-  (`Charter.pins`, `model.py:96-99`; digest at `:726-731`); the autoclanker
-  adapter refuses to evaluate against drifted pins
-  (`autoclanker/bayes_layer/adapters/goalloop_loop.py:360-368`). The audit
-  policy can therefore pin the very scripts its gates run.
+  (`Charter.pins`, `model.py`; only-when-set in `contract_digest`); the
+  autoclanker adapter refuses to evaluate against drifted pins (the
+  pin-drift refusal in `evaluate_candidate`,
+  `autoclanker/bayes_layer/adapters/goalloop_loop.py`). The audit policy
+  can therefore pin the very scripts its gates run.
 - **Tracker lock** (T2-009): opt-in `tracker_locked: true`
-  (`model.py:108-114`; digest flag at `:732-737`) blocks `goal` when the
-  tracker changed outside the CLI, using the baseline digest carried on
-  history events (`last_tracker_digest`, `model.py:841-853`) — R-wave
-  ingestion legitimately advances the baseline (`cli.py:1149-1152`), so
-  audit output never trips the lock it strengthens.
+  (`Charter.tracker_locked`, `model.py`; digest flag only-when-set in
+  `contract_digest`) blocks `goal` when the tracker changed outside the
+  CLI, using the baseline digest carried on history events
+  (`last_tracker_digest`, `model.py`) — R-wave ingestion legitimately
+  advances the baseline (`run_audit_ingest` stamps the post-ingest tracker
+  digest on its history event), so audit output never trips the lock it
+  strengthens.
 - **Provenance everywhere** (T0-016): every history and audit event carries
   `ts` and `actor`, so the convergence record names who did what, when.
 
@@ -187,7 +196,7 @@ fail-closed default):
    could not have terminated the loop.
 2. **`no_major` replay, arrays as preserved** — expected: identical to
    arm 1, because unlabeled findings count as major
-   (`DEFAULT_FINDING_SEVERITY`, `model.py:46-48`). This is N2 demonstrated
+   (`DEFAULT_FINDING_SEVERITY`, `model.py`). This is N2 demonstrated
    mechanically: a severity-blind record cannot converge-launder under the
    severity-aware policy.
 3. **`no_major` replay, severities joined from the auditor's
@@ -219,9 +228,10 @@ network, and mutates only a temp directory.
    ending the mechanism now formalizes
 5. Experiment: the three-arm replay
 6. Related work: kept minimal — the two future-policy sketches already
-   recorded in `docs/GOALLOOP.md:371-388` (KS-stability stopping,
-   arXiv:2510.12697; cross-vendor panels, arXiv:2606.19826) position the
-   convergence-policy design space
+   recorded in the "Future convergence policies" section of
+   `docs/GOALLOOP.md` (KS-stability stopping, arXiv:2510.12697;
+   cross-vendor panels, arXiv:2606.19826) position the convergence-policy
+   design space
 7. Limitations (below), then availability (the tag) and venue-specific
    packaging
 
@@ -243,11 +253,12 @@ network, and mutates only a temp directory.
   findings-digest headers, and countersign — arm 3's severities are
   reconstructed, and the era gap is itself reported (it also demonstrates
   the formats parse forward: legacy plain round headers parse with digest
-  `None`, `model.py:70-75`).
+  `None`, `_AUDIT_ROUND_RE`, `model.py`).
 - The trust boundary is the filesystem: every artifact is a plain local
-  file and any local actor can forge any of them
-  (`docs/GOALLOOP.md:345-358`, quoted not reworded). The note claims audit
-  trails and recorded role-handshakes, never cryptographic guarantees.
+  file and any local actor can forge any of them (the "Trust boundary"
+  section of `docs/GOALLOOP.md`, quoted not reworded). The note claims
+  audit trails and recorded role-handshakes, never cryptographic
+  guarantees.
 
 ## Venue and form
 
