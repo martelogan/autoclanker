@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -291,6 +292,16 @@ def load_charter(paths: LoopPaths) -> Charter:
                 f"{CHARTER_FILENAME} gate_timeout_sec must be a positive "
                 f"integer (seconds), got {raw_timeout!r}."
             )
+        try:
+            # A locked contract must never carry a budget that cannot become
+            # a finite float deadline (OverflowError at gate time otherwise).
+            float(raw_timeout)
+        except OverflowError:
+            raise ValueError(
+                f"{CHARTER_FILENAME} gate_timeout_sec must be a positive "
+                f"integer (seconds) small enough for a finite float budget, "
+                f"got {raw_timeout!r}."
+            ) from None
         gate_timeout_sec = raw_timeout
     pins = _parse_charter_pins(payload.get("pins"))
     raw_tracker_locked = payload.get("tracker_locked", False)
@@ -745,8 +756,10 @@ def effective_gate_timeout_sec(charter: Charter) -> float:
     A charter-carried ``gate_timeout_sec`` wins — it is part of the locked
     contract. When unset, the environmental ``GOALLOOP_GATE_TIMEOUT_SEC``
     applies (digest-neutral), falling back to ``DEFAULT_GATE_TIMEOUT_SEC``.
-    Invalid env values (unparseable, non-positive, empty) fall back to the
-    default so a bad environment can never disable the bound.
+    Invalid env values (unparseable, non-positive, non-finite, empty) fall
+    back to the default so a bad environment can never disable the bound —
+    ``nan`` and ``inf`` are rejected explicitly because a NaN or infinite
+    deadline never fires.
     """
     if charter.gate_timeout_sec is not None:
         return float(charter.gate_timeout_sec)
@@ -757,7 +770,7 @@ def effective_gate_timeout_sec(charter: Charter) -> float:
         value = float(raw)
     except ValueError:
         return DEFAULT_GATE_TIMEOUT_SEC
-    if value <= 0.0:
+    if not math.isfinite(value) or value <= 0.0:
         return DEFAULT_GATE_TIMEOUT_SEC
     return value
 
@@ -765,9 +778,10 @@ def effective_gate_timeout_sec(charter: Charter) -> float:
 def decoded_stream(raw: object) -> str:
     """Decode a subprocess stream that may be str, bytes, or None.
 
-    ``subprocess.TimeoutExpired`` carries partial output as bytes (or None)
-    even when the run was started in text mode; gate runners use this to
-    build an output tail for a killed gate.
+    The shared gate runner (``goalloop.proc``) captures raw bytes and
+    ``subprocess.TimeoutExpired`` carries partial output as bytes (or None);
+    replace-decoding keeps a usable output tail even when a killed gate was
+    cut mid UTF-8 sequence.
     """
     if isinstance(raw, bytes):
         return raw.decode("utf-8", errors="replace")

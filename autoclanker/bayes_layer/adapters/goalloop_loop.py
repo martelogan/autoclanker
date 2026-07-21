@@ -57,13 +57,13 @@ from goalloop.model import (
     Charter,
     LoopPaths,
     contract_digest,
-    decoded_stream,
     effective_gate_timeout_sec,
     load_charter,
     load_requirements,
     locked_contract_digest,
     pin_drift,
 )
+from goalloop.proc import run_bounded_shell
 
 GOALLOOP_METRICS_PREFIX = "GOALLOOP_METRICS="
 GOALLOOP_EVIDENCE_PREFIX = "GOALLOOP_EVIDENCE="
@@ -384,27 +384,23 @@ class GoalloopAdapter:
         timed_out_gate: str | None = None
         started = time.monotonic()
         for gate in charter.gates:
-            try:
-                completed = subprocess.run(
-                    gate,
-                    shell=True,
-                    cwd=run_root,
-                    env=environment,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                )
-            except subprocess.TimeoutExpired as exc:
+            # The shared runner kills the gate's whole process group on
+            # expiry, so a timed-out gate cannot leak descendants that keep
+            # mutating the workspace after the run is recorded.
+            run = run_bounded_shell(
+                gate,
+                cwd=run_root,
+                env=environment,
+                timeout_sec=timeout_sec,
+            )
+            stdout_parts.append(run.stdout)
+            stderr_parts.append(run.stderr)
+            if run.timed_out:
                 timed_out_gate = gate
-                stdout_parts.append(decoded_stream(exc.stdout))
-                stderr_parts.append(decoded_stream(exc.stderr))
                 break
-            stdout_parts.append(completed.stdout)
-            stderr_parts.append(completed.stderr)
-            if completed.returncode != 0:
+            if run.exit_code != 0:
                 failed_gate = gate
-                failed_exit_code = completed.returncode
+                failed_exit_code = run.exit_code
                 break
             gates_passed += 1
         runtime_sec = time.monotonic() - started

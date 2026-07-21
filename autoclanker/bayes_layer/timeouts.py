@@ -7,13 +7,15 @@ knob would join ``adapter_config_digest`` and invalidate every locked session
 whenever an operator tuned a timeout. Values are read at call time so tests
 and operators can shrink them without rebuilding adapters.
 
-Invalid values (unparseable, non-positive, empty) fall back to the generous
-defaults so a bad environment can never disable the bound or turn it into a
-zero-second trip wire.
+Invalid values (unparseable, non-positive, non-finite, empty) fall back to
+the generous defaults so a bad environment can never disable the bound or
+turn it into a zero-second trip wire — ``nan`` and ``inf`` are rejected
+explicitly because a NaN or infinite deadline never fires.
 """
 
 from __future__ import annotations
 
+import math
 import os
 
 from typing import Final
@@ -32,7 +34,7 @@ def _env_timeout_sec(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         return default
-    if value <= 0.0:
+    if not math.isfinite(value) or value <= 0.0:
         return default
     return value
 

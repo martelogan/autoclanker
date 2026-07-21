@@ -80,11 +80,11 @@ def _shipped_python_files() -> list[Path]:
     return files
 
 
-def _subprocess_name_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
-    """(module aliases, from-imported callable aliases) bound to subprocess."""
+def _subprocess_name_bindings(tree: ast.Module) -> tuple[set[str], dict[str, str]]:
+    """(module aliases, from-imported alias -> callable name) for subprocess."""
 
     module_aliases: set[str] = set()
-    direct_names: set[str] = set()
+    direct_names: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -93,20 +93,90 @@ def _subprocess_name_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
         elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
             for alias in node.names:
                 if alias.name in _SUBPROCESS_CALLABLES:
-                    direct_names.add(alias.asname or alias.name)
+                    direct_names[alias.asname or alias.name] = alias.name
     return module_aliases, direct_names
 
 
-def _is_subprocess_call(
-    node: ast.Call, module_aliases: set[str], direct_names: set[str]
-) -> bool:
+def _subprocess_api_name(
+    node: ast.Call, module_aliases: set[str], direct_names: dict[str, str]
+) -> str | None:
+    """The subprocess callable this call invokes (``run``, ``Popen``, ...)."""
+
     func = node.func
-    return (
+    if (
         isinstance(func, ast.Attribute)
         and func.attr in _SUBPROCESS_CALLABLES
         and isinstance(func.value, ast.Name)
         and func.value.id in module_aliases
-    ) or (isinstance(func, ast.Name) and func.id in direct_names)
+    ):
+        return func.attr
+    if isinstance(func, ast.Name) and func.id in direct_names:
+        return direct_names[func.id]
+    return None
+
+
+def _is_subprocess_call(
+    node: ast.Call, module_aliases: set[str], direct_names: dict[str, str]
+) -> bool:
+    return _subprocess_api_name(node, module_aliases, direct_names) is not None
+
+
+def _timeout_keyword(node: ast.Call) -> ast.keyword | None:
+    return next(
+        (keyword for keyword in node.keywords if keyword.arg == "timeout"),
+        None,
+    )
+
+
+class _ScopedPopenAuditor(ast.NodeVisitor):
+    """Collects ``Popen`` call sites left unbounded by their own function.
+
+    ``Popen`` cannot carry ``timeout=`` itself; the only compliant shape is a
+    ``.communicate(timeout=...)`` (non-None) in the SAME enclosing function —
+    the pattern the shared gate runner (goalloop/proc.py) uses so a timed-out
+    gate's whole process group can be killed. A communicate elsewhere never
+    launders an unrelated ``Popen``."""
+
+    def __init__(self, module_aliases: set[str], direct_names: dict[str, str]) -> None:
+        self._module_aliases = module_aliases
+        self._direct_names = direct_names
+        self._popen_linenos: list[list[int]] = [[]]
+        self._bounded: list[bool] = [False]
+        self.unbounded_popen_linenos: list[int] = []
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._popen_linenos.append([])
+        self._bounded.append(False)
+        self.generic_visit(node)
+        self._pop_scope()
+
+    def _pop_scope(self) -> None:
+        linenos = self._popen_linenos.pop()
+        if not self._bounded.pop():
+            self.unbounded_popen_linenos.extend(linenos)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        api = _subprocess_api_name(node, self._module_aliases, self._direct_names)
+        if api == "Popen":
+            self._popen_linenos[-1].append(node.lineno)
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "communicate":
+            timeout = _timeout_keyword(node)
+            if timeout is not None and not (
+                isinstance(timeout.value, ast.Constant) and timeout.value.value is None
+            ):
+                self._bounded[-1] = True
+        self.generic_visit(node)
+
+    def finish(self) -> list[int]:
+        self._pop_scope()
+        return sorted(self.unbounded_popen_linenos)
 
 
 def _subprocess_timeout_violations(path: Path) -> list[str]:
@@ -114,16 +184,21 @@ def _subprocess_timeout_violations(path: Path) -> list[str]:
     module_aliases, direct_names = _subprocess_name_bindings(tree)
 
     violations: list[str] = []
+    auditor = _ScopedPopenAuditor(module_aliases, direct_names)
+    auditor.visit(tree)
+    for lineno in auditor.finish():
+        violations.append(
+            f"{path.relative_to(ROOT)}:{lineno} Popen without a bounded "
+            "communicate(timeout=...) in the same function"
+        )
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        if not _is_subprocess_call(node, module_aliases, direct_names):
+        api = _subprocess_api_name(node, module_aliases, direct_names)
+        if api is None or api == "Popen":
             continue
         location = f"{path.relative_to(ROOT)}:{node.lineno}"
-        timeout = next(
-            (keyword for keyword in node.keywords if keyword.arg == "timeout"),
-            None,
-        )
+        timeout = _timeout_keyword(node)
         if timeout is None:
             violations.append(f"{location} subprocess call without timeout=")
         elif isinstance(timeout.value, ast.Constant) and timeout.value.value is None:
@@ -135,9 +210,14 @@ def _subprocess_timeout_violations(path: Path) -> list[str]:
 def test_all_subprocess_call_sites_declare_timeouts() -> None:
     """Every subprocess call in shipped packages carries a bounded timeout.
 
-    The allowlist is empty by design: the fix for a violation is a bounded
-    timeout at the call site, mapping expiry to eval status ``timeout`` or
-    goalloop's exit-124 convention — never an exemption here.
+    ``run``/``check_*``/``call`` sites must pass a non-None ``timeout=``;
+    a ``Popen`` site is bounded only through a non-None
+    ``communicate(timeout=...)`` in the same enclosing function (the shared
+    gate runner's shape, which exists so a timed-out gate's whole process
+    group is killed). The allowlist is empty by design: the fix for a
+    violation is a bounded timeout at the call site, mapping expiry to eval
+    status ``timeout`` or goalloop's exit-124 convention — never an
+    exemption here.
     """
 
     violations = [
@@ -160,7 +240,7 @@ class _ScopedSubprocessShellCollector(ast.NodeVisitor):
     other than the constants ``False``/``None`` — a dynamic expression counts,
     conservatively, so nobody can dodge the allowlist with ``shell=flag``."""
 
-    def __init__(self, module_aliases: set[str], direct_names: set[str]) -> None:
+    def __init__(self, module_aliases: set[str], direct_names: dict[str, str]) -> None:
         self._module_aliases = module_aliases
         self._direct_names = direct_names
         self._functions: list[str] = []

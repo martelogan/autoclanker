@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
+import shlex
+import signal
+import subprocess
+import sys
 import threading
+import time
 
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,6 +37,7 @@ from goalloop.model import (
     render_tracker_row,
     waves_summary,
 )
+from goalloop.proc import kill_process_group, run_bounded_shell
 from tests.compliance import covers
 
 TRACKER_HEADER = (
@@ -1228,6 +1236,94 @@ def test_gate_timeout_maps_to_exit_124_and_timed_out_flag(
     assert results[1]["output_tail"] == ""
 
 
+def _spawn_probe_command(pid_path: Path, *, escape_session: bool = False) -> str:
+    """A shell snippet that records its pid then sleeps far past any budget."""
+    body = "import os, pathlib, time\n"
+    if escape_session:
+        body += "os.setsid()\n"
+    body += (
+        f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()), "
+        "encoding='utf-8')\n"
+        "time.sleep(60)\n"
+    )
+    return f"{shlex.quote(sys.executable)} -c " + shlex.quote(body)
+
+
+def _assert_process_dies(pid: int, *, deadline_sec: float = 5.0) -> None:
+    """Poll until ``pid`` is gone (reparenting/reaping may lag the kill)."""
+    deadline = time.monotonic() + deadline_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)  # never leak the probe child on failure
+    pytest.fail(f"descendant process {pid} survived the gate timeout")
+
+
+@covers("M10-001")
+def test_gate_timeout_kills_the_gates_whole_process_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A timed-out gate cannot leak descendant processes.
+
+    Regression: killing only the shell left backgrounded children running
+    (and mutating the workspace) after exit 124 was reported; gates now run
+    as their own process group and the whole group is killed on expiry.
+    """
+    pid_path = tmp_path / "descendant.pid"
+    gate = f"{_spawn_probe_command(pid_path)} & wait"
+    _init_loop(tmp_path, gates=(gate,), gate_timeout_sec=1)
+    capsys.readouterr()
+    assert goalloop_main(["gate", "--root", str(tmp_path)]) == 124
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["results"][0]["exit_code"] == 124
+    assert payload["results"][0]["timed_out"] is True
+    _assert_process_dies(int(pid_path.read_text(encoding="utf-8")))
+
+
+@covers("M10-001")
+def test_run_bounded_shell_drain_stays_bounded_with_escaped_descendant(
+    tmp_path: Path,
+) -> None:
+    """Even a descendant that setsid()s out of the gate's process group (and
+    so survives the group kill while holding the output pipes open) cannot
+    turn the enforced timeout back into a hang: the post-kill drain is
+    bounded and the partial output gathered before expiry is preserved."""
+    pid_path = tmp_path / "escaped.pid"
+    escaped = _spawn_probe_command(pid_path, escape_session=True)
+    try:
+        started = time.monotonic()
+        run = run_bounded_shell(
+            f"echo early-output; {escaped} & wait",
+            cwd=tmp_path,
+            timeout_sec=1.0,
+            drain_timeout_sec=0.5,
+        )
+        elapsed = time.monotonic() - started
+        assert run.timed_out is True
+        assert elapsed < 10.0
+        assert "early-output" in run.stdout
+    finally:
+        # The escaped probe deliberately survives the group kill; reap it.
+        if pid_path.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_path.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+@covers("M10-001")
+def test_kill_process_group_falls_back_when_the_group_is_already_gone() -> None:
+    """killpg on an exited, reaped child (never a session leader) raises; the
+    fallback child kill must be a harmless no-op, not an error."""
+    with subprocess.Popen(["sleep", "0"]) as process:
+        process.communicate(timeout=30)
+    assert process.returncode == 0
+    kill_process_group(process)  # must not raise
+    assert process.returncode == 0
+
+
 @covers("M10-004")
 def test_gate_timeout_sec_joins_contract_digest_only_when_set(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1465,9 +1561,10 @@ def test_gate_timeout_sec_validation_and_env_fallback(
     _init_loop(tmp_path)
     charter_path = tmp_path / "goalloop.charter.md"
     original = charter_path.read_text(encoding="utf-8")
-    # Bool (unquoted YAML true), non-positive, and non-int values are all
-    # validation errors — never a silent default or coercion.
-    for bad in ("true", "0", "-5", "fast"):
+    # Bool (unquoted YAML true), non-positive, non-int, and too-large-for-a-
+    # finite-float-budget values are all validation errors — never a silent
+    # default, coercion, or a deferred OverflowError at gate time.
+    for bad in ("true", "0", "-5", "fast", str(10**400)):
         charter_path.write_text(
             original.replace("name: demo\n", f"name: demo\ngate_timeout_sec: {bad}\n"),
             encoding="utf-8",
@@ -1503,7 +1600,9 @@ def test_gate_timeout_sec_validation_and_env_fallback(
     # never disable the bound.
     monkeypatch.delenv(GATE_TIMEOUT_ENV, raising=False)
     assert effective_gate_timeout_sec(charter) == DEFAULT_GATE_TIMEOUT_SEC
-    for bad_env in ("", "not_a_number", "-3", "0"):
+    # Non-finite values parse as floats but would disable the bound outright:
+    # subprocess deadlines computed from nan/inf never fire.
+    for bad_env in ("", "not_a_number", "-3", "0", "nan", "inf", "-inf"):
         monkeypatch.setenv(GATE_TIMEOUT_ENV, bad_env)
         assert effective_gate_timeout_sec(charter) == DEFAULT_GATE_TIMEOUT_SEC
     monkeypatch.setenv(GATE_TIMEOUT_ENV, "12.5")

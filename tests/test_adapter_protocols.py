@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shlex
+import signal
 import sys
+import time
 
 from pathlib import Path
 from typing import cast
@@ -752,6 +756,51 @@ def test_goalloop_adapter_maps_gate_timeout_to_timeout_status(
     assert result.raw_metrics["gates_passed"] == 1
     assert result.raw_metrics["gates_total"] == 2
     assert result.runtime_sec > 0.5
+
+
+def _assert_process_dies(pid: int, *, deadline_sec: float = 5.0) -> None:
+    """Poll until ``pid`` is gone (reparenting/reaping may lag the kill)."""
+    deadline = time.monotonic() + deadline_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)  # never leak the probe child on failure
+    pytest.fail(f"descendant process {pid} survived the gate timeout")
+
+
+@covers("M4-008")
+def test_goalloop_adapter_gate_timeout_kills_descendant_processes(
+    tmp_path: Path,
+) -> None:
+    """A timed-out gate cannot leak descendants into the workspace.
+
+    Regression: killing only the shell left backgrounded children running
+    (and mutating files) after the timeout was recorded; the shared runner
+    kills the gate's whole process group.
+    """
+    pid_path = tmp_path / "descendant.pid"
+    descendant = f"{shlex.quote(sys.executable)} -c " + shlex.quote(
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()), "
+        "encoding='utf-8')\n"
+        "time.sleep(60)\n"
+    )
+    _scaffold_goalloop_loop(
+        tmp_path, gates=[f"{descendant} & wait"], gate_timeout_sec=1
+    )
+    adapter = load_adapter(_goalloop_loop_config(tmp_path))
+    result = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_timeout_tree",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+    assert result.status == "timeout"
+    assert result.failure_metadata is not None
+    assert result.failure_metadata["reason"] == "gate_timeout"
+    _assert_process_dies(int(pid_path.read_text(encoding="utf-8")))
 
 
 @covers("M4-008")
@@ -1545,6 +1594,14 @@ def test_timeout_env_knobs_fall_back_to_defaults(
     monkeypatch.setenv(GIT_TIMEOUT_ENV, "0")
     assert subprocess_timeout_sec() == DEFAULT_SUBPROCESS_TIMEOUT_SEC
     assert git_timeout_sec() == DEFAULT_GIT_TIMEOUT_SEC
+
+    # Non-finite values parse as floats but would silently disable the bound:
+    # a NaN or infinite deadline never fires, so they must fall back too.
+    for non_finite in ("nan", "inf", "-inf", "+inf", "Infinity"):
+        monkeypatch.setenv(SUBPROCESS_TIMEOUT_ENV, non_finite)
+        monkeypatch.setenv(GIT_TIMEOUT_ENV, non_finite)
+        assert subprocess_timeout_sec() == DEFAULT_SUBPROCESS_TIMEOUT_SEC
+        assert git_timeout_sec() == DEFAULT_GIT_TIMEOUT_SEC
 
     monkeypatch.setenv(SUBPROCESS_TIMEOUT_ENV, "12.5")
     monkeypatch.setenv(GIT_TIMEOUT_ENV, "7.5")

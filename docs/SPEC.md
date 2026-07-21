@@ -560,7 +560,14 @@ their first commit rather than retrofitting later.
    packages runs under a bounded timeout; expiry maps to eval status `timeout`
    or goalloop's documented exit-124 convention, never an unbounded hang. An
    AST test scans every subprocess call site in the shipped package trees with
-   a deliberately empty allowlist: fix the call site, never exempt it.
+   a deliberately empty allowlist: fix the call site, never exempt it. A
+   `Popen` site counts as bounded only through a non-None
+   `communicate(timeout=...)` in the same function — the shape of goalloop's
+   shared gate runner (`goalloop/proc.py`), which starts each gate in its own
+   session and kills the whole process group on expiry so a timed-out gate
+   cannot leak still-running descendants. Timeout knobs themselves are
+   bounded: non-finite values (`nan`, `inf`) are rejected wherever a timeout
+   is parsed, because a NaN or infinite deadline never fires.
 2. **Atomic state writes.** Whole-file session and goalloop state writes are
    atomic (temp file + `os.replace`); shared append-only logs are written as
    single advisory-locked appends. State-writing modules route through the

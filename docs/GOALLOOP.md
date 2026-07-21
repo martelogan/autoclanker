@@ -92,8 +92,12 @@ from a malformed-report validation failure (2). Also available as
 - `goalloop gate` — run the charter gates in order, capturing each real exit
   code and output tail; stops at the first failure and propagates its code.
   Every gate runs under a wall-clock budget: the charter's `gate_timeout_sec`
-  when set, else the `GOALLOOP_GATE_TIMEOUT_SEC` environment variable, else
-  3600 seconds. A gate that exceeds the budget is killed and reported with
+  when set, else the `GOALLOOP_GATE_TIMEOUT_SEC` environment variable (invalid
+  or non-finite values fall back to the default — a `nan`/`inf` deadline would
+  never fire), else 3600 seconds. A gate that exceeds the budget is killed —
+  each gate runs as the leader of its own process group (POSIX session), so
+  the kill takes every descendant the gate spawned with it, not just the
+  shell — and reported with
   `"timed_out": true` and exit code 124 (the coreutils `timeout` convention) —
   the single exception to verbatim exit-code propagation, since a killed gate
   has no exit code of its own. The same budget and convention apply wherever
@@ -507,9 +511,11 @@ never override — the adapter refuses the run outright, so a gate cannot
 impersonate charter provenance. The designated `clankerprof_compare` evidence
 key is shape-validated by `schemas/eval_result.schema.json`; all other
 evidence keys stay free-form. Gates run under the same per-gate wall-clock
-budget as the CLI; a timed-out gate maps to eval status `timeout` with
-failure reason `gate_timeout`, and the partial stdout of the killed run is
-never parsed for metrics or evidence. Isolation is honest: when the session pipeline
+budget as the CLI (and through the same shared runner, so a timed-out gate's
+whole process group is killed — no leaked descendant can keep mutating the
+workspace after the run is recorded); a timed-out gate maps to eval status
+`timeout` with failure reason `gate_timeout`, and the partial stdout of the
+killed run is never parsed for metrics or evidence. Isolation is honest: when the session pipeline
 provides an isolated workspace snapshot, gates run inside it — side effects
 never land in the live loop — and the recorded `workspace_root` is the
 directory the gates actually ran in; without one (direct library calls, or a

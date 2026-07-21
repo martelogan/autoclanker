@@ -21,7 +21,6 @@ import argparse
 import hashlib
 import json
 import re
-import subprocess
 import sys
 
 from collections.abc import Callable, Sequence
@@ -51,7 +50,6 @@ from goalloop.model import (
     charter_template,
     contract_digest,
     countersign_pending,
-    decoded_stream,
     effective_gate_timeout_sec,
     findings_digest_matches,
     last_audit_round_section,
@@ -73,6 +71,7 @@ from goalloop.model import (
     waves_summary,
     write_charter_pins,
 )
+from goalloop.proc import run_bounded_shell
 
 _R_WAVE_RE: Final = re.compile(r"^R(\d+)$")
 # A confirmed title beginning with a lowercase-exact severity parenthetical —
@@ -383,40 +382,30 @@ def _run_gates(charter: Charter, paths: LoopPaths) -> tuple[int, list[dict[str, 
     results: list[dict[str, Any]] = []
     timeout_sec = effective_gate_timeout_sec(charter)
     for gate in charter.gates:
-        try:
-            completed = subprocess.run(
-                gate,
-                shell=True,
-                cwd=paths.root,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-        except subprocess.TimeoutExpired as exc:
+        run = run_bounded_shell(gate, cwd=paths.root, timeout_sec=timeout_sec)
+        if run.timed_out:
             # A killed gate has no exit code of its own; 124 (the coreutils
             # timeout convention) is the single exception to verbatim
-            # gate exit-code propagation.
+            # gate exit-code propagation. The runner killed the gate's whole
+            # process group, so nothing it spawned outlives this report.
             results.append(
                 {
                     "gate": gate,
                     "exit_code": GATE_TIMEOUT_EXIT_CODE,
                     "timed_out": True,
-                    "output_tail": (
-                        decoded_stream(exc.stdout) + decoded_stream(exc.stderr)
-                    )[-2000:],
+                    "output_tail": (run.stdout + run.stderr)[-2000:],
                 }
             )
             return GATE_TIMEOUT_EXIT_CODE, results
         results.append(
             {
                 "gate": gate,
-                "exit_code": completed.returncode,
-                "output_tail": (completed.stdout + completed.stderr)[-2000:],
+                "exit_code": run.exit_code,
+                "output_tail": (run.stdout + run.stderr)[-2000:],
             }
         )
-        if completed.returncode != 0:
-            return completed.returncode, results
+        if run.exit_code != 0:
+            return run.exit_code, results
     return 0, results
 
 

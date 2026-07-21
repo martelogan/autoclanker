@@ -3,16 +3,10 @@
   "missing_timeout": [],
   "shell_true": [
     {
-      "file": "autoclanker/bayes_layer/adapters/goalloop_loop.py",
-      "function": "evaluate_candidate",
+      "file": "goalloop/proc.py",
+      "function": "run_bounded_shell",
       "count": 1,
-      "justification": "Charter gates are arbitrary shell commands by the goalloop contract; each gate runs under the charter's bounded gate timeout in the adapter's isolated (or honestly-declared non-isolated) workspace."
-    },
-    {
-      "file": "goalloop/cli.py",
-      "function": "_run_gates",
-      "count": 1,
-      "justification": "Charter gates are arbitrary shell commands by the goalloop contract; each gate runs under the charter's bounded gate timeout and a timed-out gate maps to the documented exit-124 convention."
+      "justification": "Charter gates are arbitrary shell commands by the goalloop contract; this single shared runner (used by both the goalloop CLI and autoclanker's goalloop adapter) executes them in their own session under the caller's bounded gate timeout and kills the whole process group on expiry, with the documented exit-124 convention applied at the call sites."
     }
   ]
 }
