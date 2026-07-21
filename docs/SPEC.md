@@ -224,7 +224,7 @@ Requirements:
   contract with recorded provenance (required `--reason`, both digests,
   timestamp, and actor) instead of forcing a full re-init;
 - expose current-versus-locked drift in session status;
-- reject missing or mismatched digests during `session ingest-eval`, `session run-eval`, and `session run-frontier` for newly hardened sessions.
+- reject missing or mismatched digests during `session ingest-eval`, `session run-eval`, and `session run-frontier` for newly hardened sessions; the execution paths verify the surface both before and after each candidate's adapter run, so a surface mutated mid-evaluation (including mid-batch during `run-frontier`) is refused before any observation is appended rather than stamped with the stale locked contract.
 
 ### 3.5 Eval-result validation
 
@@ -236,9 +236,12 @@ Requirements:
 - validate against `schemas/eval_result.schema.json`;
 - reject non-finite numbers fail-closed so a posterior can never ingest NaN:
   the non-RFC-JSON tokens `NaN`/`Infinity` are refused when a JSON payload is
-  parsed, non-finite numeric fields (including YAML `.nan`/`.inf`) are refused
-  at validation time with a recorded reason, and the CLI never emits a payload
-  as non-RFC JSON (`allow_nan=False`);
+  parsed (including gate-emitted `GOALLOOP_METRICS`/`GOALLOOP_EVIDENCE`
+  lines), non-finite numeric fields (including YAML `.nan`/`.inf` and values
+  nested anywhere inside the `raw_metrics`, `failure_metadata`, or
+  `evidence_metadata` containers) are refused at validation time with a
+  recorded reason, and neither the CLI nor the observation store ever emits
+  a payload as non-RFC JSON (`allow_nan=False`);
 - preserve intended and realized genotypes;
 - preserve `patch_hash`;
 - preserve the optional content-derived `run_id` used for idempotent observation ingest;

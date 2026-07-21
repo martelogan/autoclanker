@@ -108,6 +108,31 @@ def _require_float(mapping: Mapping[str, object], key: str) -> float:
     return result
 
 
+def _require_finite_json_tree(value: JsonValue, label: str) -> None:
+    """Reject non-finite floats anywhere inside a nested JSON container.
+
+    Reserved numeric fields go through ``_require_float``/``_optional_float``,
+    but the free-form containers (``raw_metrics``, ``failure_metadata``,
+    ``evidence_metadata``) can nest arbitrarily deep values that RFC 8259
+    cannot represent. Walking them at validation time keeps the write path
+    fail-closed: a nested NaN/Infinity is a recorded ValidationFailure before
+    any observation is appended, never a serialization error that fires after
+    session state was already mutated.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValidationFailure(
+            f"Expected {label} to be finite, got {value!r}: NaN and infinite "
+            "values are rejected at intake so they can never reach a "
+            "posterior or be written as non-RFC JSON."
+        )
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _require_finite_json_tree(item, f"{label}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _require_finite_json_tree(item, f"{label}[{index}]")
+
+
 def _optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
     value = mapping.get(key)
     if value is None:
@@ -1354,6 +1379,7 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
     raw_metrics = {
         key: to_json_value(value) for key, value in raw_metrics_mapping.items()
     }
+    _require_finite_json_tree(raw_metrics, "raw_metrics")
     failure_metadata_raw = _optional_mapping(
         normalized_payload.get("failure_metadata"), "failure_metadata"
     )
@@ -1362,6 +1388,8 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         if failure_metadata_raw is None
         else {key: to_json_value(value) for key, value in failure_metadata_raw.items()}
     )
+    if failure_metadata is not None:
+        _require_finite_json_tree(failure_metadata, "failure_metadata")
     evidence_metadata_raw = _optional_mapping(
         normalized_payload.get("evidence_metadata"), "evidence_metadata"
     )
@@ -1370,6 +1398,8 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         if evidence_metadata_raw is None
         else {key: to_json_value(value) for key, value in evidence_metadata_raw.items()}
     )
+    if evidence_metadata is not None:
+        _require_finite_json_tree(evidence_metadata, "evidence_metadata")
     eval_contract_raw = _optional_mapping(
         normalized_payload.get("eval_contract"), "eval_contract"
     )

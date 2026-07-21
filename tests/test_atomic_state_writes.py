@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -115,6 +116,33 @@ def test_concurrent_observation_appends_do_not_interleave(tmp_path: Path) -> Non
     observations = store.read_observations("atomic_demo")
     assert len(observations) == 2 * per_worker
     assert len({item.candidate_id for item in observations}) == 2 * per_worker
+
+
+def test_observation_serializers_refuse_non_finite_values(tmp_path: Path) -> None:
+    """Belt and braces under the validation walk: even if a non-finite value
+    escaped every intake check, the observation serializers (allow_nan=False)
+    fail before any bytes are written, so observations.jsonl can never gain
+    a line that strict RFC 8259 readers cannot parse."""
+    store = FilesystemSessionStore(root=tmp_path)
+    store.write_manifest(_manifest(tmp_path, era_id="era_004"))
+    adapter = _fixture_adapter()
+    observation = adapter.evaluate_candidate(
+        era_id="era_004",
+        candidate_id="cand_nan",
+        genotype=adapter.build_registry().default_genotype(),
+        seed=0,
+    )
+    poisoned = replace(
+        observation,
+        raw_metrics={**observation.raw_metrics, "custom": float("nan")},
+        run_id="sha256:" + "cd" * 32,
+    )
+    observations_path = tmp_path / "atomic_demo" / "observations.jsonl"
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        store.append_observation("atomic_demo", poisoned)
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        store.append_observation_if_absent("atomic_demo", poisoned)
+    assert not observations_path.exists()
 
 
 def test_no_tmp_residue_after_session_pipeline(

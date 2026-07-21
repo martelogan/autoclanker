@@ -42,7 +42,7 @@ from autoclanker.bayes_layer.types import (
     ValidAdapterConfig,
     ValidationFailure,
 )
-from autoclanker.cli import main as autoclanker_main
+from autoclanker.cli import EXIT_ADAPTER_ERROR, main as autoclanker_main
 from clankerprof.cli import main as clankerprof_main
 from goalloop.cli import main as goalloop_main
 from goalloop.model import LoopPaths, contract_digest, load_charter
@@ -949,18 +949,54 @@ def test_goalloop_adapter_output_joining_env_collisions_and_nonfinite_metrics(
     with pytest.raises(AdapterFailure, match="distinct name"):
         load_adapter(collision).build_registry()
 
-    # Non-finite metric values are a hard error, never a valid result.
+    # Non-finite metric values are a hard error, never a valid result: the
+    # non-RFC tokens NaN/Infinity are refused at parse time — for reserved
+    # and nested free-form keys alike — before any observation exists.
     nan_root = tmp_path / "nan"
     _scaffold_goalloop_loop(
         nan_root,
         gates=["printf 'GOALLOOP_METRICS={\"delta_perf\": NaN}\n'"],
     )
     nan_adapter = load_adapter(_goalloop_loop_config(nan_root))
-    with pytest.raises(AdapterFailure, match="must be finite"):
+    with pytest.raises(AdapterFailure, match="non-RFC-JSON token NaN"):
         nan_adapter.evaluate_candidate(
             era_id="era_001",
             candidate_id="cand_nan",
             genotype=nan_adapter.build_registry().default_genotype(),
+        )
+
+    # A NaN/Infinity buried in a non-reserved nested container used to slip
+    # past the reserved-key finiteness checks; the parse hook refuses it.
+    nested_root = tmp_path / "nested-nan"
+    _scaffold_goalloop_loop(
+        nested_root,
+        gates=['printf \'GOALLOOP_METRICS={"utility": 1.0, "custom": [Infinity]}\n\''],
+    )
+    nested_adapter = load_adapter(_goalloop_loop_config(nested_root))
+    with pytest.raises(AdapterFailure, match="non-RFC-JSON token Infinity"):
+        nested_adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_nested_nan",
+            genotype=nested_adapter.build_registry().default_genotype(),
+        )
+
+    # The evidence conduit gets the same parse-time refusal.
+    evidence_root = tmp_path / "nan-evidence"
+    _scaffold_goalloop_loop(
+        evidence_root,
+        gates=[
+            "printf 'GOALLOOP_METRICS={\"delta_perf\": 0.5}\n'",
+            'printf \'GOALLOOP_EVIDENCE={"note": {"score": -Infinity}}\n\'',
+        ],
+    )
+    evidence_adapter = load_adapter(_goalloop_loop_config(evidence_root))
+    with pytest.raises(
+        AdapterFailure, match="GOALLOOP_EVIDENCE .* non-RFC-JSON token -Infinity"
+    ):
+        evidence_adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_nan_evidence",
+            genotype=evidence_adapter.build_registry().default_genotype(),
         )
 
 
@@ -1256,6 +1292,71 @@ def test_goalloop_gate_evidence_survives_run_eval_and_round_trips(
     ingest_payload = json.loads(capsys.readouterr().out)
     assert ingest_payload["deduplicated"] is True
     assert ingest_payload["observation_count"] == 1
+
+
+@covers("M4-008")
+def test_goalloop_nan_metrics_refused_before_any_session_state_mutation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A gate emitting NaN inside a nested (non-reserved) metric key fails
+    the run before any state exists: run-eval records the refusal,
+    observations.jsonl never gains a non-RFC line, and session status still
+    reports zero observations."""
+    loop_root = tmp_path / "loop"
+    _scaffold_goalloop_loop(
+        loop_root,
+        gates=['printf \'GOALLOOP_METRICS={"utility": 1.0, "custom": NaN}\n\''],
+    )
+    session_root = tmp_path / "sessions"
+    adapter_config_path = tmp_path / "adapter.json"
+    adapter_config_path.write_text(
+        json.dumps(
+            {
+                "adapter": {
+                    "kind": "goalloop",
+                    "mode": "local_repo_path",
+                    "repo_path": str(loop_root),
+                    "session_root": str(session_root),
+                    "metadata": {"genes": _goalloop_genes()},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text(
+        json.dumps(
+            {
+                "candidate_id": "cand_nan_gate",
+                "genotype": [{"gene_id": "tuning.chunk", "state_id": "chunk_small"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    common = [
+        "--session-id",
+        "session_nan_gate",
+        "--adapter-config",
+        str(adapter_config_path),
+        "--session-root",
+        str(session_root),
+    ]
+    assert autoclanker_main(["session", "init", "--era-id", "era_nan_v1"] + common) == 0
+    capsys.readouterr()
+
+    exit_code = autoclanker_main(
+        ["session", "run-eval", "--candidate-input", str(candidate_path)] + common
+    )
+    captured = capsys.readouterr()
+    assert exit_code == EXIT_ADAPTER_ERROR
+    assert "non-RFC-JSON token NaN" in captured.err
+
+    observations_path = session_root / "session_nan_gate" / "observations.jsonl"
+    assert not observations_path.exists()
+    assert autoclanker_main(["session", "status"] + common) == 0
+    status_payload = json.loads(capsys.readouterr().out)
+    assert status_payload["observation_count"] == 0
 
 
 @covers("M4-009")

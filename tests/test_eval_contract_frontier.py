@@ -708,11 +708,13 @@ def test_run_frontier_checks_drift_once_before_the_batch(
         str(adapter_config),
     ]
 
-    # Clean surface: the whole two-candidate batch performs exactly one
-    # recapture+compare drift check, hoisted before the candidate loop.
+    # Clean surface: one preflight drift check hoisted before the candidate
+    # loop, plus one post-execution recheck per executed candidate (N+1 for
+    # N candidates) — the append path re-verifies the surface after every
+    # adapter run so a mid-batch mutation can never be stamped as locked.
     result = _run_cli(run_frontier_argv)
     assert len(cast(list[object], result["results"])) == 2
-    assert compare_calls["count"] == 1
+    assert compare_calls["count"] == 3
 
     (workspace_root / "benchmarks" / "fixture.txt").write_text(
         "benchmark:v2\n",
@@ -729,6 +731,82 @@ def test_run_frontier_checks_drift_once_before_the_batch(
     assert compare_calls["count"] == 1
     # The batch refused up front: no candidate ran, nothing was appended.
     assert observations_path.read_bytes() == observations_bytes
+
+
+@covers("M3-010")
+def test_run_frontier_refuses_surface_mutated_during_evaluation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A candidate whose evaluation mutates the benchmark surface is refused
+    at append time: the post-execution recheck catches drift the batch
+    preflight cannot see, so neither the mutating candidate nor any
+    successor is recorded against the stale locked contract."""
+    session_id = "frontier_mid_eval_drift"
+    workspace_root, adapter_config, session_root = _drift_session_setup(
+        tmp_path, session_id=session_id
+    )
+    frontier_path = tmp_path / "frontier.json"
+    _write_json(
+        frontier_path,
+        {
+            "candidates": [
+                {
+                    "candidate_id": "cand_mutator",
+                    "genotype": [
+                        {"gene_id": "parser.matcher", "state_id": "matcher_basic"}
+                    ],
+                },
+                {
+                    "candidate_id": "cand_victim",
+                    "genotype": [
+                        {"gene_id": "parser.matcher", "state_id": "matcher_compiled"}
+                    ],
+                },
+            ]
+        },
+    )
+    from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
+
+    real_evaluate = FixtureAdapter.evaluate_candidate
+    evaluate_calls = {"count": 0}
+
+    def _mutating_evaluate(self: FixtureAdapter, **kwargs: Any) -> Any:
+        evaluate_calls["count"] += 1
+        result = real_evaluate(self, **kwargs)
+        # Candidate-controlled code mutates the locked benchmark surface
+        # while its own evaluation is still in flight.
+        (workspace_root / "benchmarks" / "fixture.txt").write_text(
+            "benchmark:poisoned\n",
+            encoding="utf-8",
+        )
+        return result
+
+    monkeypatch.setattr(FixtureAdapter, "evaluate_candidate", _mutating_evaluate)
+    observations_path = session_root / session_id / "observations.jsonl"
+    exit_code, stderr = _run_cli_expect_failure(
+        [
+            "session",
+            "run-frontier",
+            "--session-id",
+            session_id,
+            "--frontier-input",
+            str(frontier_path),
+            "--session-root",
+            str(session_root),
+            "--adapter-config",
+            str(adapter_config),
+        ]
+    )
+    assert exit_code == EXIT_SESSION_ERROR
+    assert "Current evaluation surface drifted from the locked session contract" in (
+        stderr
+    )
+    # The mutating candidate executed, but its post-execution recheck refused
+    # the append: no observation exists, and the second candidate never ran
+    # on the drifted surface.
+    assert evaluate_calls["count"] == 1
+    assert not observations_path.exists()
 
 
 @covers("M4-006")

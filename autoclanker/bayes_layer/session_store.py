@@ -502,7 +502,12 @@ class FilesystemSessionStore:
 
     def append_observation(self, session_id: str, observation: ValidEvalResult) -> Path:
         path = self._artifact_path(session_id, self._artifacts.observations)
-        serialized = json.dumps(to_json_value(observation), sort_keys=True)
+        # allow_nan=False: a non-finite value that somehow escaped validation
+        # fails serialization here, before the file is touched — the log can
+        # never gain a line that strict RFC 8259 readers cannot parse.
+        serialized = json.dumps(
+            to_json_value(observation), sort_keys=True, allow_nan=False
+        )
         return locked_append_line(path, serialized)
 
     def append_observation_if_absent(
@@ -523,7 +528,11 @@ class FilesystemSessionStore:
             self.append_observation(session_id, observation)
             return observation, False
         path = self._artifact_path(session_id, self._artifacts.observations)
-        serialized = json.dumps(to_json_value(observation), sort_keys=True)
+        # allow_nan=False mirrors append_observation: serialization of a
+        # non-finite escapee fails before the locked append can mutate state.
+        serialized = json.dumps(
+            to_json_value(observation), sort_keys=True, allow_nan=False
+        )
         with locked_file(path, mode="a+") as handle:
             handle.seek(0)
             for line in handle.read().splitlines():

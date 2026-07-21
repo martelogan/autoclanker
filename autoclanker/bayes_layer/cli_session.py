@@ -477,6 +477,12 @@ def _append_hardened_eval_result(
     persisted even when observation dedup fires, so a retry after a crash
     between the observation append and the record write still takes the
     replay path.
+
+    ``verify_current_surface`` governs only the pre-execution drift check
+    (``run-frontier`` hoists one preflight for the whole batch). The
+    post-execution recheck below is unconditional: every executed candidate
+    re-verifies the surface before its observation is appended, so a surface
+    mutated *during* evaluation is refused rather than stamped as locked.
     """
     adapter = load_adapter(adapter_config)
     expected_contract = store.load_eval_contract(manifest.session_id)
@@ -545,6 +551,17 @@ def _append_hardened_eval_result(
             run_id=run_id,
             metric_provenance=effective_metric_provenance(result),
         )
+    # The pre-execution check cannot see a surface mutated *while* the
+    # adapter ran (candidate/adapter-controlled code executes arbitrary
+    # gates), so re-verify before the append: a mid-evaluation mutation is
+    # a recorded refusal here, never an observation stamped with the stale
+    # locked contract. This runs even when the caller skipped the preflight
+    # (run-frontier's batch loop), so each candidate's post-check also
+    # shields the next candidate's execution.
+    _require_unchanged_eval_surface(
+        adapter=adapter,
+        expected_contract=expected_contract,
+    )
     # Write paths validate strictly before appending (the session-store
     # quarantine only shields reads from historical corruption): an
     # adapter-produced result that cannot round-trip through the eval-result
@@ -1158,9 +1175,13 @@ def handle_run_frontier(args: argparse.Namespace) -> dict[str, JsonValue]:
         registry=registry,
     )
     frontier = _frontier_from_payload(_load_payload(args.frontier_input))
-    # One recapture+drift check for the whole batch: contract capture
-    # tree-digests the workspace, so a per-candidate recheck would be
-    # O(candidates x repo) for no additional safety.
+    # Batch preflight: refuse up front when the surface has already drifted,
+    # before any candidate executes. It is not the only check — every
+    # executed candidate re-verifies the surface *after* its adapter run and
+    # before its append (see _append_hardened_eval_result), so a benchmark
+    # mutated mid-batch is refused instead of being stamped as locked. Only
+    # the redundant per-candidate *pre*-execution check is skipped below:
+    # each candidate's post-check already shields the next one's execution.
     expected_contract = store.load_eval_contract(args.session_id)
     if expected_contract is not None:
         _require_unchanged_eval_surface(

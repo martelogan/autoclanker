@@ -472,6 +472,27 @@ def test_eval_intake_rejects_non_rfc_nan_and_non_finite_metrics(
 
 
 @covers("M2-003")
+def test_validate_eval_result_rejects_non_finite_nested_containers() -> None:
+    """The finiteness guard walks the free-form containers too: a NaN or
+    Infinity hiding in raw_metrics or nested inside failure_metadata or
+    evidence_metadata is a recorded ValidationFailure at the write path —
+    never a line appended to observations.jsonl that only strict serializers
+    (allow_nan=False) can refuse after session state was already mutated."""
+    payload = load_serialized_payload(
+        ROOT / "examples/eval_results/valid_eval_result.json"
+    )
+    cases: list[tuple[str, dict[str, object]]] = [
+        ("raw_metrics", {"custom": float("nan")}),
+        ("raw_metrics", {"score": 0.5, "overflowed": float("inf")}),
+        ("failure_metadata", {"detail": {"score": float("-inf")}}),
+        ("evidence_metadata", {"free_form": [{"p_value": float("nan")}]}),
+    ]
+    for field, bad_value in cases:
+        with pytest.raises(ValidationFailure, match="finite"):
+            validate_eval_result({**payload, field: bad_value})
+
+
+@covers("M2-003")
 def test_emit_json_never_prints_non_rfc_payloads() -> None:
     """Belt and suspenders for the same invariant: even if a non-finite
     number slipped past validation, the CLI emitter refuses to render it as

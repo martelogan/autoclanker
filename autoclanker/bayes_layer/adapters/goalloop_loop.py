@@ -33,7 +33,7 @@ import os
 import subprocess
 import time
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -98,6 +98,25 @@ def _metric_float(metrics: Mapping[str, JsonValue], key: str, default: float) ->
     return result
 
 
+def _reject_non_rfc_constant(label: str) -> Callable[[str], JsonValue]:
+    """A ``json.loads`` ``parse_constant`` hook that fails closed.
+
+    ``json.loads`` accepts the non-RFC tokens NaN/Infinity/-Infinity by
+    default. A gate emitting one would otherwise flow into nested
+    ``raw_metrics``/``evidence_metadata`` values and only fail once the
+    observation is serialized — after session state exists. Refusing at
+    parse time makes it an AdapterFailure before any observation exists.
+    """
+
+    def _reject(token: str) -> JsonValue:
+        raise AdapterFailure(
+            f"{label} from a gate contains the non-RFC-JSON token {token}; "
+            "NaN and Infinity are refused before any observation is recorded."
+        )
+
+    return _reject
+
+
 def _join_outputs(parts: Sequence[str]) -> str:
     joined: list[str] = []
     for part in parts:
@@ -128,7 +147,9 @@ def _parse_metrics_line(stdout: str) -> tuple[dict[str, JsonValue], int]:
         return {}, 0
     raw = raw_lines[0]
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(
+            raw, parse_constant=_reject_non_rfc_constant("GOALLOOP_METRICS")
+        )
     except json.JSONDecodeError as exc:
         raise AdapterFailure(
             f"Malformed GOALLOOP_METRICS JSON from a gate: {raw!r}"
@@ -172,7 +193,9 @@ def _parse_evidence_line(stdout: str) -> dict[str, JsonValue]:
         return {}
     raw = raw_lines[0]
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(
+            raw, parse_constant=_reject_non_rfc_constant("GOALLOOP_EVIDENCE")
+        )
     except json.JSONDecodeError as exc:
         raise AdapterFailure(
             f"Malformed GOALLOOP_EVIDENCE JSON from a gate: {raw!r}"
