@@ -22,6 +22,7 @@ from autoclanker.bayes_layer.types import (
     GeneStateRef,
     ObjectivePosterior,
     RankedCandidate,
+    SessionFailure,
     ValidationFailure,
 )
 
@@ -510,12 +511,43 @@ def rank_candidates(
             compiled_priors=compiled_priors,
         )
     )
-    if masked_ids:
-        candidates = [
+    if masked_ids and compiled_priors is not None:
+        unmasked = [
             (candidate_id, genotype)
             for candidate_id, genotype in candidates
             if candidate_id not in masked_ids
         ]
+        if not unmasked:
+            # A frontier whose every candidate is hard-masked is a recorded
+            # domain failure naming the masks, never a raw numeric crash:
+            # the operator supplied candidates their own applied beliefs bar.
+            matched_mask_refs = sorted(
+                {
+                    spec.item.target_ref
+                    for spec in compiled_priors.hard_masks
+                    if any(
+                        genotype_matches_pattern_ref(
+                            genotype,
+                            spec.item.target_ref,
+                            registry=registry,
+                        )
+                        for _candidate_id, genotype in candidates
+                    )
+                }
+            )
+            raise SessionFailure(
+                f"All {len(masked_ids)} frontier candidate(s) are excluded by "
+                f"compiled hard masks ({', '.join(matched_mask_refs)}). "
+                "Supply at least one unmasked candidate or revise the mask "
+                "beliefs."
+            )
+        candidates = unmasked
+    if not candidates:
+        # Empty pools rank to an empty tuple (automatic pools filter masked
+        # genotypes before IDs are assigned, so a fully masked registry lands
+        # here); reaching Thompson sampling with zero candidates would crash
+        # in numpy.vstack.
+        return ()
     pair_whitelist = _objective_pair_whitelist(objective_posterior) or {
         feature.feature_name
         for feature in objective_posterior.features

@@ -358,8 +358,11 @@ Requirements:
   semantics (a candidate is masked when it contains every gene-state member of
   the mask pattern), masked genotypes are filtered from automatic pools before
   candidate IDs are assigned, and masked candidates from explicit frontiers
-  are excluded from rankings. Running an eval on a masked candidate explicitly
-  remains allowed as an operator override.
+  are excluded from rankings. A frontier whose candidates are all hard-masked
+  is rejected with a recorded session failure naming the matched mask
+  patterns — never a raw numeric crash — and an empty candidate pool ranks to
+  an empty result. Running an eval on a masked candidate explicitly remains
+  allowed as an operator override.
 
 When the objective posterior is sampleable and the session has observed signal,
 `constrained_thompson_sampling` must perform real finite-pool sampling over the

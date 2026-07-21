@@ -5,6 +5,8 @@ import math
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from pytest import MonkeyPatch
 
 from autoclanker.bayes_layer import (
@@ -47,6 +49,7 @@ from autoclanker.bayes_layer.types import (
     RankedCandidate,
     RelationBelief,
     SessionContext,
+    SessionFailure,
     ValidAdapterConfig,
     ValidatedBeliefBatch,
 )
@@ -538,6 +541,85 @@ def test_hard_exclude_mask_filters_explicit_frontier_ranking() -> None:
 
     assert "cand_masked" not in ranked_ids
     assert ranked_ids == {"cand_default", "cand_a1", "cand_b1"}
+
+
+def _sampleable_fixture_posteriors() -> tuple[
+    GeneRegistry,
+    tuple[GeneStateRef, ...],
+    ObjectivePosterior,
+    FeasibilityPosterior,
+]:
+    """Fit a sampleable exact-joint-linear posterior from fixture evals."""
+
+    adapter = _make_fixture_adapter()
+    registry = adapter.build_registry()
+    genotype = tuple(registry.default_genotype())
+    observations = tuple(
+        adapter.evaluate_candidate(
+            era_id="era_003",
+            candidate_id=f"obs_{index}",
+            genotype=genotype,
+            seed=index + 1,
+        )
+        for index in range(2)
+    )
+    era_state = EraState(era_id="era_003", observation_count=len(observations))
+    objective = fit_objective_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=era_state,
+    )
+    feasibility = fit_feasibility_surrogate(
+        observations,
+        registry=registry,
+        compiled_priors=_empty_bundle(),
+        era_state=era_state,
+    )
+    assert objective.backend == "exact_joint_linear"
+    assert objective.sampleable is True
+    return registry, genotype, objective, feasibility
+
+
+@covers("M2-004")
+def test_all_masked_frontier_raises_recorded_session_failure() -> None:
+    """Regression: with a sampleable exact posterior, a frontier whose every
+    candidate was hard-masked crashed inside numpy.vstack instead of failing
+    as a clean domain error naming the masks."""
+
+    registry, genotype, objective, feasibility = _sampleable_fixture_posteriors()
+    mask_ref = f"pattern:{genotype[0].gene_id}={genotype[0].state_id}"
+
+    with pytest.raises(SessionFailure) as failure:
+        rank_candidates(
+            (("sole_candidate", genotype),),
+            registry=registry,
+            objective_posterior=objective,
+            feasibility_posterior=feasibility,
+            compiled_priors=_mask_bundle(mask_ref),
+        )
+
+    assert mask_ref in str(failure.value)
+
+
+@covers("M2-004")
+def test_rank_candidates_empty_pool_returns_empty_ranking() -> None:
+    """An empty candidate pool (e.g. an automatic pool whose genotypes were
+    all mask-filtered before ID assignment) ranks to an empty tuple instead
+    of crashing in the sampled acquisition path."""
+
+    registry, genotype, objective, feasibility = _sampleable_fixture_posteriors()
+    mask_ref = f"pattern:{genotype[0].gene_id}={genotype[0].state_id}"
+
+    ranked = rank_candidates(
+        (),
+        registry=registry,
+        objective_posterior=objective,
+        feasibility_posterior=feasibility,
+        compiled_priors=_mask_bundle(mask_ref),
+    )
+
+    assert ranked == ()
 
 
 @covers("M2-004")
