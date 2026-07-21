@@ -16,6 +16,7 @@ from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
 from autoclanker.bayes_layer.belief_io import (
     effective_metric_provenance,
     validate_adapter_config,
+    validate_eval_result,
 )
 from autoclanker.bayes_layer.timeouts import (
     DEFAULT_GIT_TIMEOUT_SEC,
@@ -415,6 +416,24 @@ def _scaffold_goalloop_loop(
     if gate_timeout_sec is not None:
         argv.extend(["--gate-timeout-sec", str(gate_timeout_sec)])
     assert goalloop_main(argv) == 0
+
+
+# A schema-valid designated compare-evidence payload (the shape
+# `clankerprof compare --emit-eval-evidence` emits, minus the row detail).
+_COMPARE_EVIDENCE: dict[str, object] = {
+    "after_total_ns": 80,
+    "before_total_ns": 100,
+    "has_regression": False,
+    "projection": "slices",
+    "rows": [],
+    "schema_version": "clankerprof.compare.v2",
+}
+
+
+def _evidence_gate(evidence: dict[str, object]) -> str:
+    """A charter gate that prints the given GOALLOOP_EVIDENCE object."""
+    rendered = json.dumps(evidence, sort_keys=True)
+    return f"printf 'GOALLOOP_EVIDENCE={rendered}\\n'"
 
 
 @covers("M4-008")
@@ -855,6 +874,304 @@ def test_goalloop_adapter_output_joining_env_collisions_and_nonfinite_metrics(
             candidate_id="cand_nan",
             genotype=nan_adapter.build_registry().default_genotype(),
         )
+
+
+@covers("M4-009")
+def test_goalloop_adapter_preserves_gate_evidence_and_metrics_provenance(
+    tmp_path: Path,
+) -> None:
+    """Gate-emitted GOALLOOP_EVIDENCE lands intact in evidence_metadata next
+    to the adapter's reserved provenance keys, every observation records
+    whether any GOALLOOP_METRICS line was reported, and the evidence conduit
+    fails closed on impersonation, malformed JSON, non-objects, and
+    duplicate lines."""
+    metrics_gate = "printf 'GOALLOOP_METRICS={\"delta_perf\": 0.25}\n'"
+    both_root = tmp_path / "both-lines"
+    _scaffold_goalloop_loop(
+        both_root,
+        gates=[
+            metrics_gate,
+            _evidence_gate({"clankerprof_compare": dict(_COMPARE_EVIDENCE)}),
+        ],
+    )
+    adapter = load_adapter(_goalloop_loop_config(both_root))
+    result = adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_evidence",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+    assert result.status == "valid"
+    evidence = dict(result.evidence_metadata or {})
+    assert evidence["clankerprof_compare"] == _COMPARE_EVIDENCE
+    assert evidence["goalloop_loop_name"] == "adapter-demo"
+    assert (
+        evidence["goalloop_contract_digest"]
+        == result.raw_metrics["goalloop_contract_digest"]
+    )
+    assert result.raw_metrics["metrics_reported"] is True
+    assert result.metric_provenance == "real"
+
+    # A run whose gates never print GOALLOOP_METRICS still records
+    # metrics_reported False while carrying the evidence.
+    evidence_only_root = tmp_path / "evidence-only"
+    _scaffold_goalloop_loop(
+        evidence_only_root,
+        gates=[_evidence_gate({"clankerprof_compare": dict(_COMPARE_EVIDENCE)})],
+    )
+    evidence_only_adapter = load_adapter(
+        _goalloop_loop_config(evidence_only_root, allow_missing_metrics=True)
+    )
+    evidence_only = evidence_only_adapter.evaluate_candidate(
+        era_id="era_001",
+        candidate_id="cand_evidence_only",
+        genotype=evidence_only_adapter.build_registry().default_genotype(),
+    )
+    assert evidence_only.status == "valid"
+    assert evidence_only.raw_metrics["metrics_reported"] is False
+    assert evidence_only.metric_provenance == "absent"
+    assert (
+        dict(evidence_only.evidence_metadata or {})["clankerprof_compare"]
+        == _COMPARE_EVIDENCE
+    )
+
+    # A gate cannot impersonate charter provenance.
+    impersonation_root = tmp_path / "impersonation"
+    _scaffold_goalloop_loop(
+        impersonation_root,
+        gates=[
+            metrics_gate,
+            _evidence_gate({"goalloop_contract_digest": "sha256:forged"}),
+        ],
+    )
+    impersonating = load_adapter(_goalloop_loop_config(impersonation_root))
+    with pytest.raises(AdapterFailure, match="reserved provenance keys"):
+        impersonating.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_impersonation",
+            genotype=impersonating.build_registry().default_genotype(),
+        )
+
+    malformed_root = tmp_path / "malformed-evidence"
+    _scaffold_goalloop_loop(
+        malformed_root, gates=[metrics_gate, "echo GOALLOOP_EVIDENCE=notjson"]
+    )
+    malformed = load_adapter(_goalloop_loop_config(malformed_root))
+    with pytest.raises(AdapterFailure, match="Malformed GOALLOOP_EVIDENCE"):
+        malformed.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_malformed_evidence",
+            genotype=malformed.build_registry().default_genotype(),
+        )
+
+    non_object_root = tmp_path / "non-object-evidence"
+    _scaffold_goalloop_loop(
+        non_object_root,
+        gates=[metrics_gate, "printf 'GOALLOOP_EVIDENCE=[1, 2]\\n'"],
+    )
+    non_object = load_adapter(_goalloop_loop_config(non_object_root))
+    with pytest.raises(AdapterFailure, match="JSON object of evidence"):
+        non_object.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_non_object_evidence",
+            genotype=non_object.build_registry().default_genotype(),
+        )
+
+    two_lines_root = tmp_path / "two-evidence-lines"
+    _scaffold_goalloop_loop(
+        two_lines_root,
+        gates=[
+            metrics_gate,
+            _evidence_gate({"first": 1}),
+            _evidence_gate({"second": 2}),
+        ],
+    )
+    two_lines = load_adapter(_goalloop_loop_config(two_lines_root))
+    with pytest.raises(AdapterFailure, match="multiple GOALLOOP_EVIDENCE lines"):
+        two_lines.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_two_evidence_lines",
+            genotype=two_lines.build_registry().default_genotype(),
+        )
+
+
+@covers("M4-009")
+def test_goalloop_gate_evidence_survives_run_eval_and_round_trips(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The hardened run-eval observation keeps gate evidence next to the
+    loop's provenance, revalidates through `autoclanker eval validate`, and
+    re-ingests cleanly (deduplicated by run_id) through the
+    validate_eval_result path."""
+    loop_root = tmp_path / "loop"
+    _scaffold_goalloop_loop(
+        loop_root,
+        gates=[
+            "printf 'GOALLOOP_METRICS={\"delta_perf\": 0.5}\n'",
+            _evidence_gate({"clankerprof_compare": dict(_COMPARE_EVIDENCE)}),
+        ],
+    )
+    session_root = tmp_path / "sessions"
+    adapter_config_path = tmp_path / "adapter.json"
+    adapter_config_path.write_text(
+        json.dumps(
+            {
+                "adapter": {
+                    "kind": "goalloop",
+                    "mode": "local_repo_path",
+                    "repo_path": str(loop_root),
+                    "session_root": str(session_root),
+                    "metadata": {"genes": _goalloop_genes()},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    candidate_path = tmp_path / "candidate.json"
+    candidate_path.write_text(
+        json.dumps(
+            {
+                "candidate_id": "cand_evidence_round_trip",
+                "genotype": [{"gene_id": "tuning.chunk", "state_id": "chunk_large"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                "session_evidence",
+                "--era-id",
+                "era_evidence_v1",
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "run-eval",
+                "--session-id",
+                "session_evidence",
+                "--candidate-input",
+                str(candidate_path),
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    result = cast(dict[str, object], payload["result"])
+    evidence = cast(dict[str, object], result["evidence_metadata"])
+    raw_metrics = cast(dict[str, object], result["raw_metrics"])
+    assert evidence["clankerprof_compare"] == _COMPARE_EVIDENCE
+    assert evidence["goalloop_loop_name"] == "adapter-demo"
+    assert (
+        evidence["goalloop_contract_digest"] == raw_metrics["goalloop_contract_digest"]
+    )
+    assert raw_metrics["metrics_reported"] is True
+    assert result["metric_provenance"] == "real"
+
+    exported = tmp_path / "observation.json"
+    exported.write_text(json.dumps(result), encoding="utf-8")
+    assert autoclanker_main(["eval", "validate", "--input", str(exported)]) == 0
+    revalidated = json.loads(capsys.readouterr().out)
+    assert (
+        cast(dict[str, object], revalidated["evidence_metadata"])["clankerprof_compare"]
+        == _COMPARE_EVIDENCE
+    )
+
+    assert (
+        autoclanker_main(
+            [
+                "session",
+                "ingest-eval",
+                "--session-id",
+                "session_evidence",
+                "--input",
+                str(exported),
+                "--adapter-config",
+                str(adapter_config_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    ingest_payload = json.loads(capsys.readouterr().out)
+    assert ingest_payload["deduplicated"] is True
+    assert ingest_payload["observation_count"] == 1
+
+
+@covers("M4-009")
+def test_eval_result_designated_compare_evidence_shape_fails_closed() -> None:
+    """Free-form evidence keys stay free-form; the designated
+    clankerprof_compare key is shape-validated and fails closed."""
+    payload: dict[str, object] = {
+        "era_id": "era_001",
+        "candidate_id": "cand_designated",
+        "intended_genotype": [{"gene_id": "tuning.chunk", "state_id": "chunk_small"}],
+        "realized_genotype": [{"gene_id": "tuning.chunk", "state_id": "chunk_small"}],
+        "patch_hash": "sha256:abc",
+        "status": "valid",
+        "seed": 0,
+        "runtime_sec": 1.0,
+        "peak_vram_mb": 0.0,
+        "raw_metrics": {},
+        "delta_perf": 0.1,
+        "utility": 0.1,
+        "replication_index": 0,
+        "evidence_metadata": {"clankerprof_compare": dict(_COMPARE_EVIDENCE)},
+    }
+    validated = validate_eval_result(payload)
+    assert (validated.evidence_metadata or {})["clankerprof_compare"] == (
+        _COMPARE_EVIDENCE
+    )
+
+    free_form = {
+        **payload,
+        "evidence_metadata": {"notes": {"anything": True}},
+    }
+    assert validate_eval_result(free_form).evidence_metadata == {
+        "notes": {"anything": True}
+    }
+
+    missing_required = {
+        **payload,
+        "evidence_metadata": {
+            "clankerprof_compare": {
+                key: value
+                for key, value in _COMPARE_EVIDENCE.items()
+                if key != "has_regression"
+            }
+        },
+    }
+    with pytest.raises(ValidationFailure, match="has_regression"):
+        validate_eval_result(missing_required)
+
+    wrong_version = {
+        **payload,
+        "evidence_metadata": {
+            "clankerprof_compare": {
+                **_COMPARE_EVIDENCE,
+                "schema_version": "clankerprof.compare.v1",
+            }
+        },
+    }
+    with pytest.raises(ValidationFailure, match="clankerprof.compare.v2"):
+        validate_eval_result(wrong_version)
 
 
 def test_json_subprocess_adapter_maps_timeout_to_timeout_status(

@@ -116,7 +116,13 @@ of `clankerprof compare --before A --after B --emit-goalloop-metrics
 regressing compare exits 5 and the failed gate's stdout still carries a
 truthful negative `delta_perf`). Because the adapter accepts exactly one
 `GOALLOOP_METRICS` line across all gates, keep the compare gate the loop's
-only metrics-emitting gate. See docs/GOALLOOP.md and
+only metrics-emitting gate. Structured evidence rides the same conduit: at
+most one `GOALLOOP_EVIDENCE={...}` JSON line (stdout only; two lines or
+malformed JSON fail the run, same as metrics) whose keys are preserved into
+the observation's `evidence_metadata` — the reserved provenance keys
+`goalloop_loop_name` and `goalloop_contract_digest` can never be overridden
+by gate evidence, and `--emit-eval-evidence` emits the line natively as the
+schema-validated `clankerprof_compare` envelope. See docs/GOALLOOP.md and
 `examples/adapters/goalloop.local.yaml`.
 
 ## Rules

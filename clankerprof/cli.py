@@ -1726,8 +1726,8 @@ def register_commands(subparsers: Any) -> None:
         action="store_true",
         help=(
             "Print a GOALLOOP_EVIDENCE= machine line after the verdict or "
-            "receipt JSON (skipped by the goalloop adapter until its parser "
-            "lands)."
+            "receipt JSON (merged by the goalloop adapter into the "
+            "observation's evidence_metadata)."
         ),
     )
     compare.add_argument("--output")

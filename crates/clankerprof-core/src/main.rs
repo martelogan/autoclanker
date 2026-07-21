@@ -338,7 +338,8 @@ struct CompareArgs {
     #[arg(long, overrides_with = "emit_goalloop_metrics")]
     emit_goalloop_metrics: bool,
     /// Print a GOALLOOP_EVIDENCE= machine line after the verdict or receipt
-    /// JSON (skipped by the goalloop adapter until its parser lands).
+    /// JSON (merged by the goalloop adapter into the observation's
+    /// evidence_metadata).
     #[arg(long, overrides_with = "emit_eval_evidence")]
     emit_eval_evidence: bool,
     /// Write the comparison to this path instead of stdout.

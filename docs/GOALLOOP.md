@@ -439,10 +439,18 @@ truthfully carrying `metrics_reported: false` and `metric_provenance:
 absent`, so the fabricated-zero utility stays out of the objective. The flag
 joins the adapter-config digest, making the opt-out a session-creation-time
 contract choice; flipping it mid-session is contract drift handled by
-`session relock-contract`. Gates run under the same per-gate wall-clock
+`session relock-contract`. Beyond scalar metrics, gates may print at most one
+`GOALLOOP_EVIDENCE={...}` JSON line (stdout only, same exactly-one hard-failure
+posture as metrics): its object's keys are merged into the observation's
+`evidence_metadata` next to the adapter's reserved provenance keys
+`goalloop_loop_name` and `goalloop_contract_digest`, which gate evidence may
+never override — the adapter refuses the run outright, so a gate cannot
+impersonate charter provenance. The designated `clankerprof_compare` evidence
+key is shape-validated by `schemas/eval_result.schema.json`; all other
+evidence keys stay free-form. Gates run under the same per-gate wall-clock
 budget as the CLI; a timed-out gate maps to eval status `timeout` with
 failure reason `gate_timeout`, and the partial stdout of the killed run is
-never parsed for metrics. Isolation is honest: when the session pipeline
+never parsed for metrics or evidence. Isolation is honest: when the session pipeline
 provides an isolated workspace snapshot, gates run inside it — side effects
 never land in the live loop — and the recorded `workspace_root` is the
 directory the gates actually ran in; without one (direct library calls, or a
@@ -470,8 +478,10 @@ a hard adapter failure), so the compare gate must be the loop's only
 metrics-emitting gate. A regressing compare exits 5, the gate fails, and the
 adapter still parses the failed gate's stdout — the observation records
 status `runtime_fail` with a truthful negative `delta_perf`. The companion
-`GOALLOOP_EVIDENCE=` line is skipped by the adapter (unknown prefixes are
-ignored) until its parser lands.
+`GOALLOOP_EVIDENCE=` line lands the row-level compare envelope in the
+observation's `evidence_metadata` as the schema-validated
+`clankerprof_compare` key, preserved verbatim through run-eval hardening
+beside the loop's recorded provenance.
 
 ## Operator skill
 

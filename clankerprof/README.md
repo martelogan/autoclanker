@@ -576,8 +576,10 @@ scalars only, because eval-result raw_metrics reject objects. `peak_vram_mb`
 is intentionally omitted. The second line, `GOALLOOP_EVIDENCE={...}`, wraps a
 `clankerprof_compare` envelope (schema_version, projection, totals, the
 threshold options, and up to 32 rows with `gate_basis` and any `paired`
-block); the adapter skips unknown prefixes, so it is inert until its parser
-lands. When a compare gate regresses, the gate still exits `5` and the
+block); the adapter merges it into the observation's `evidence_metadata`
+under the schema-validated `clankerprof_compare` key (at most one evidence
+line across all gates, mirroring the metrics contract). When a compare gate
+regresses, the gate still exits `5` and the
 adapter still parses the metrics line from the failed gate's stdout, so the
 observation records a truthful negative `delta_perf`.
 

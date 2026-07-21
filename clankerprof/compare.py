@@ -1077,9 +1077,10 @@ def compare_runs_json(
 # --emit-goalloop-metrics` / `--emit-eval-evidence` append these lines to
 # stdout AFTER the verdict (or --output receipt) JSON. The metrics line is the
 # adapter-facing contract (goalloop gates report measurements as exactly one
-# GOALLOOP_METRICS= line on stdout); the evidence envelope's prefix is unknown
-# to the adapter and skipped — inert until its parser lands. Both are compact
-# sorted-keys JSON, rendered byte-identically by clankerprof-rs.
+# GOALLOOP_METRICS= line on stdout); the evidence envelope is parsed by the
+# adapter into the observation's evidence_metadata under the designated
+# clankerprof_compare key (also exactly one line across all gates). Both are
+# compact sorted-keys JSON, rendered byte-identically by clankerprof-rs.
 GOALLOOP_METRICS_LINE_PREFIX: Final = "GOALLOOP_METRICS="
 GOALLOOP_EVIDENCE_LINE_PREFIX: Final = "GOALLOOP_EVIDENCE="
 
@@ -1149,8 +1150,9 @@ def goalloop_evidence_line(
 ) -> str:
     """Render the ``GOALLOOP_EVIDENCE=`` machine line: a compact envelope of
     the verdict's top rows (the verdict's own ``|delta_abs|``-descending
-    order) plus the thresholds the gate ran with. The goalloop adapter skips
-    unknown line prefixes, so the envelope is inert until its parser lands."""
+    order) plus the thresholds the gate ran with. The goalloop adapter merges
+    the envelope into the observation's ``evidence_metadata`` under the
+    schema-validated ``clankerprof_compare`` key."""
     resolved = _validated_options(options)
     is_boundaries = payload.get("projection") == "boundaries"
     evidence_rows: list[dict[str, Any]] = []

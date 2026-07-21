@@ -1251,8 +1251,9 @@ pub fn compare_runs_json(
 
 /// Machine-line prefixes for the goalloop conduit (mirror the Python
 /// `GOALLOOP_METRICS_LINE_PREFIX` / `GOALLOOP_EVIDENCE_LINE_PREFIX`): the
-/// metrics line is the adapter-facing contract, the evidence envelope's
-/// prefix is unknown to the adapter and skipped until its parser lands.
+/// metrics line is the adapter-facing contract, and the evidence envelope is
+/// parsed by the adapter into the observation's evidence_metadata under the
+/// designated `clankerprof_compare` key (also exactly one line across gates).
 pub const GOALLOOP_METRICS_LINE_PREFIX: &str = "GOALLOOP_METRICS=";
 pub const GOALLOOP_EVIDENCE_LINE_PREFIX: &str = "GOALLOOP_EVIDENCE=";
 

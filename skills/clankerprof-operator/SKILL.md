@@ -130,8 +130,10 @@ clankerprof compare \
 `(before_total - after_total) / before_total` (positive = faster), totals,
 `has_regression`, row status counts, and up to 8 flattened scalar
 `delta_time_ns:<row-id>` keys; `GOALLOOP_EVIDENCE={...}` carries the row-level
-envelope (inert to the adapter until its parser lands). The goalloop adapter
-accepts exactly one `GOALLOOP_METRICS` line across all of a loop's gates, so
+envelope, which the adapter merges into the observation's `evidence_metadata`
+under the schema-validated `clankerprof_compare` key. The goalloop adapter
+accepts exactly one `GOALLOOP_METRICS` line and at most one
+`GOALLOOP_EVIDENCE` line across all of a loop's gates, so
 make the compare gate the only metrics-emitting gate. A regressing compare
 still exits `5` and the adapter still parses the failed gate's stdout, so the
 observation records a truthful negative `delta_perf`.

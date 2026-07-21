@@ -11,6 +11,12 @@ output tails, never metrics). A run whose gates all pass without printing the
 line is recorded as a failure with ``metric_provenance: absent`` — never a
 silently fabricated zero — unless the adapter config opts out with
 ``metadata.allow_missing_metrics: true`` (a digested contract choice).
+Gates may additionally print at most one ``GOALLOOP_EVIDENCE={...}`` JSON
+line (stdout only, same exactly-one fail-closed posture as metrics): its
+object's keys are merged into the observation's ``evidence_metadata`` next
+to the adapter's reserved provenance keys ``goalloop_loop_name`` and
+``goalloop_contract_digest``, which the evidence may never override — a gate
+cannot impersonate charter provenance.
 Evaluation is refused outright when the loop's charter contract has drifted
 from its lock, mirroring the session rule that eval results with a mismatched
 contract are rejected. When the session pipeline provides an isolated
@@ -60,7 +66,11 @@ from goalloop.model import (
 )
 
 GOALLOOP_METRICS_PREFIX = "GOALLOOP_METRICS="
+GOALLOOP_EVIDENCE_PREFIX = "GOALLOOP_EVIDENCE="
 _RESERVED_METRIC_KEYS = ("delta_perf", "utility", "peak_vram_mb")
+# Provenance the adapter stamps onto every observation's evidence_metadata;
+# a gate's GOALLOOP_EVIDENCE object may never override these.
+_RESERVED_EVIDENCE_KEYS = ("goalloop_loop_name", "goalloop_contract_digest")
 
 
 def gene_environment_name(gene_id: str) -> str:
@@ -130,6 +140,44 @@ def _parse_metrics_line(stdout: str) -> tuple[dict[str, JsonValue], int]:
         for key, value in cast(dict[str, object], parsed).items()
     }
     return payload, 1
+
+
+def _parse_evidence_line(stdout: str) -> dict[str, JsonValue]:
+    """Parse the gates' optional structured-evidence output.
+
+    Mirrors ``_parse_metrics_line``: stdout-only scan, and at most one
+    ``GOALLOOP_EVIDENCE=`` line is allowed across all gates — multiple lines
+    are a hard adapter failure (fail-closed) rather than a silent
+    last-line-wins that would discard earlier gates' evidence. Malformed
+    JSON or a non-object payload also fails closed.
+    """
+    raw_lines: list[str] = []
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(GOALLOOP_EVIDENCE_PREFIX):
+            raw_lines.append(stripped[len(GOALLOOP_EVIDENCE_PREFIX) :])
+    if len(raw_lines) > 1:
+        raise AdapterFailure(
+            f"Gates printed multiple GOALLOOP_EVIDENCE lines ({len(raw_lines)}); "
+            "emit exactly one so no evidence is silently discarded."
+        )
+    if not raw_lines:
+        return {}
+    raw = raw_lines[0]
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AdapterFailure(
+            f"Malformed GOALLOOP_EVIDENCE JSON from a gate: {raw!r}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise AdapterFailure(
+            "GOALLOOP_EVIDENCE output must be a JSON object of evidence."
+        )
+    return {
+        str(key): cast(JsonValue, value)
+        for key, value in cast(dict[str, object], parsed).items()
+    }
 
 
 def _git_toplevel(path: Path) -> Path | None:
@@ -364,14 +412,24 @@ class GoalloopAdapter:
         stdout_text = _join_outputs(stdout_parts)
         stderr_text = _join_outputs(stderr_parts)
         # Partial stdout from a killed gate is untrusted: never parse a
-        # metrics line out of a timed-out run. A crashed gate's metrics are
-        # kept for forensics (the runtime_fail record already excludes them
-        # from the objective).
+        # metrics or evidence line out of a timed-out run. A crashed gate's
+        # metrics are kept for forensics (the runtime_fail record already
+        # excludes them from the objective).
         metrics: dict[str, JsonValue] = {}
         metrics_reported = False
+        evidence: dict[str, JsonValue] = {}
         if timed_out_gate is None:
             metrics, metrics_line_count = _parse_metrics_line(stdout_text)
             metrics_reported = metrics_line_count > 0
+            evidence = _parse_evidence_line(stdout_text)
+        overridden_evidence_keys = sorted(
+            key for key in evidence if key in _RESERVED_EVIDENCE_KEYS
+        )
+        if overridden_evidence_keys:
+            raise AdapterFailure(
+                "GOALLOOP_EVIDENCE may not override reserved provenance keys: "
+                + ", ".join(overridden_evidence_keys)
+            )
         delta_perf = _metric_float(metrics, "delta_perf", 0.0)
         utility = _metric_float(metrics, "utility", delta_perf)
         peak_vram_mb = _metric_float(metrics, "peak_vram_mb", 0.0)
@@ -458,6 +516,7 @@ class GoalloopAdapter:
                 contract_digest=contract.contract_digest,
             ),
             evidence_metadata={
+                **evidence,
                 "goalloop_loop_name": charter.name,
                 "goalloop_contract_digest": digest,
             },

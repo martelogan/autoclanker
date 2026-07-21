@@ -248,7 +248,11 @@ Requirements:
   isolated workspace (an additive widening: legacy payloads stay valid);
 - preserve optional structured `evidence_metadata` for paired-test statistics,
   callsite attribution, confidence notes, profiler summaries, or similar
-  non-scalar evidence that should not be modeled as raw metrics;
+  non-scalar evidence; free-form evidence keys are never modeled, but
+  designated evidence keys declared in `schemas/eval_result.schema.json`
+  (currently `clankerprof_compare`) carry a validated shape and MAY inform
+  modeling, provided any consuming artifact records the evidence key it
+  consumed as provenance;
 - support repeated observations of the same realized configuration.
 
 ### 3.6 Adapter-config validation

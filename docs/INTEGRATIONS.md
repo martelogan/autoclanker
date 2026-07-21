@@ -36,7 +36,11 @@ read from `GOALLOOP_GENE_*` environment variables; gates report measurements
 by printing exactly one `GOALLOOP_METRICS={...}` JSON line on stdout (absent
 metrics are a recorded failure unless `metadata.allow_missing_metrics: true`
 opts the loop out), and evaluation is refused while the loop's charter
-contract is drifted from its lock. See
+contract is drifted from its lock. Gates may additionally print at most one
+`GOALLOOP_EVIDENCE={...}` JSON line whose object keys are preserved into the
+observation's `evidence_metadata`; the adapter's reserved provenance keys
+(`goalloop_loop_name`, `goalloop_contract_digest`) can never be overridden by
+gate evidence. See
 `examples/adapters/goalloop.local.yaml`.
 
 ## 3. First-party adapter modes
