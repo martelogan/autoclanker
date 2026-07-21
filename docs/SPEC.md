@@ -109,7 +109,7 @@ Requirements:
 - configurable root directory;
 - default root `.autoclanker/`;
 - support alternate placement under another tool’s session directory;
-- append-only observation logging via `observations.jsonl`, idempotent by a content-derived `run_id` (hash of session, candidate, seed, replication index, and locked contract digest) deduplicated on ingest; corrupt lines are quarantined to `observations.quarantine.jsonl` and surfaced in status, never fatal;
+- append-only observation logging via `observations.jsonl`, idempotent by a content-derived `run_id` (hash of session, candidate, seed, replication index, and locked contract digest) deduplicated on ingest; `session ingest-eval` always recomputes this identity from the result's own fields and rejects a caller-supplied `run_id` that disagrees (fail closed — a caller key is never adopted as observation identity); the dedup membership check and the append are one atomic operation under the observations-file advisory lock, so concurrent writers can never both append the same `run_id`; corrupt lines are quarantined to `observations.quarantine.jsonl` and surfaced in status, never fatal;
 - all session artifacts are written atomically (temp file + rename); observation appends are single-write and advisory-locked;
 - structured JSON or YAML artifacts for session manifest, locked eval contract, belief batch, preview, compiled priors, posterior summary, belief-delta summary, query, frontier status, proposal ledger, and commit decision;
 - an append-only `contract_events.jsonl` provenance log recording forced re-initializations and contract relocks with both digests, a timestamp, and actor attribution;

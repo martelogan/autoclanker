@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import json
+import threading
 
 from pathlib import Path
 from typing import cast
@@ -8,8 +10,9 @@ from typing import cast
 import pytest
 
 from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
-from autoclanker.bayes_layer.types import ValidAdapterConfig, to_json_value
-from autoclanker.cli import main
+from autoclanker.bayes_layer.cli_session import handle_ingest_eval, handle_run_eval
+from autoclanker.bayes_layer.types import JsonValue, ValidAdapterConfig, to_json_value
+from autoclanker.cli import EXIT_SESSION_ERROR, main
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -331,6 +334,213 @@ def test_ingest_eval_dedups_identical_result(
         assert ingest_payload["deduplicated"] is True
         assert ingest_payload["observation_count"] == 1
         assert ingest_payload["run_id"] == run_payload["run_id"]
+
+    # A payload carrying the matching content-derived run_id round-trips:
+    # the caller key agrees with the recomputed identity, so it is accepted
+    # and dedups against the same observation.
+    stamped_payload = dict(cast(dict[str, object], run_payload["result"]))
+    assert stamped_payload["run_id"] == run_payload["run_id"]
+    stamped_path = tmp_path / "eval-dedup-stamped.json"
+    stamped_path.write_text(json.dumps(stamped_payload), encoding="utf-8")
+    assert (
+        main(
+            [
+                "session",
+                "ingest-eval",
+                "--session-id",
+                session_id,
+                "--input",
+                str(stamped_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    stamped_ingest = json.loads(capsys.readouterr().out)
+    assert stamped_ingest["deduplicated"] is True
+    assert stamped_ingest["observation_count"] == 1
+    assert stamped_ingest["run_id"] == run_payload["run_id"]
+
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_ingest_eval_rejects_spoofed_run_id(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A caller-supplied run_id that disagrees with the content-derived
+    identity is rejected fail-closed: byte-identical results can never be
+    split into separate observations by relabeling the run_id."""
+    session_root = tmp_path / "sessions"
+    session_id = "ingest_spoof_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    candidate_path = _write_candidate(tmp_path, "cand_ingest_spoof")
+    run_payload = _run_eval(
+        session_root=session_root,
+        session_id=session_id,
+        candidate_path=candidate_path,
+        capsys=capsys,
+        seed=4,
+    )
+    spoofed_payload = dict(cast(dict[str, object], run_payload["result"]))
+    spoofed_payload["run_id"] = "caller-chosen-alias"
+    spoofed_path = tmp_path / "eval-spoofed.json"
+    spoofed_path.write_text(json.dumps(spoofed_payload), encoding="utf-8")
+
+    exit_code = main(
+        [
+            "session",
+            "ingest-eval",
+            "--session-id",
+            session_id,
+            "--input",
+            str(spoofed_path),
+            "--session-root",
+            str(session_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == EXIT_SESSION_ERROR
+    assert "content-derived" in captured.err
+    assert "caller-chosen-alias" in captured.err
+
+    # The rejected payload appended nothing: the log still holds exactly the
+    # one observation with its content-derived identity.
+    observations_path = session_root / session_id / "observations.jsonl"
+    lines = observations_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert (
+        cast(dict[str, object], json.loads(lines[0]))["run_id"] == run_payload["run_id"]
+    )
+
+
+def _ingest_namespace(
+    *, session_root: Path, session_id: str, input_path: Path
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        adapter_config=None,
+        session_root=str(session_root),
+        session_id=session_id,
+        input=str(input_path),
+    )
+
+
+def test_ingest_eval_dedup_check_and_append_are_atomic(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Two concurrent ingests of the same content race the dedup check: the
+    membership scan and the append happen under one advisory lock, so
+    exactly one appends and the other honestly reports deduplicated."""
+    session_root = tmp_path / "sessions"
+    session_id = "ingest_race_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    candidate_path = _write_candidate(tmp_path, "cand_ingest_race")
+    run_payload = _run_eval(
+        session_root=session_root,
+        session_id=session_id,
+        candidate_path=candidate_path,
+        capsys=capsys,
+        seed=6,
+    )
+    raced_payload = dict(cast(dict[str, object], run_payload["result"]))
+    # A fresh identity not yet in the log: same content, later replication.
+    raced_payload["replication_index"] = 1
+    raced_payload.pop("run_id", None)
+    raced_path = tmp_path / "eval-raced.json"
+    raced_path.write_text(json.dumps(raced_payload), encoding="utf-8")
+
+    barrier = threading.Barrier(2)
+    outputs: list[dict[str, JsonValue]] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def _ingest() -> None:
+        namespace = _ingest_namespace(
+            session_root=session_root, session_id=session_id, input_path=raced_path
+        )
+        barrier.wait()
+        try:
+            payload = handle_ingest_eval(namespace)
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion
+            with lock:
+                errors.append(exc)
+            return
+        with lock:
+            outputs.append(payload)
+
+    threads = [threading.Thread(target=_ingest) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors
+    flags = sorted(bool(payload["deduplicated"]) for payload in outputs)
+    assert flags == [False, True]
+    raced_run_ids = [payload["run_id"] for payload in outputs]
+    assert raced_run_ids[0] == raced_run_ids[1]
+    raced_run_id = raced_run_ids[0]
+    assert isinstance(raced_run_id, str) and raced_run_id.startswith("sha256:")
+
+    observations_path = session_root / session_id / "observations.jsonl"
+    lines = observations_path.read_text(encoding="utf-8").splitlines()
+    logged_run_ids = [
+        cast(dict[str, object], json.loads(line))["run_id"] for line in lines
+    ]
+    assert logged_run_ids.count(raced_run_id) == 1
+    assert len(lines) == 2  # the seeded observation plus exactly one raced append
+
+
+def test_run_eval_concurrent_same_content_appends_once(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The execution path shares the atomic check-then-append: two racing
+    run-eval calls for the same candidate/seed/replication append exactly
+    one observation and the loser reports deduplicated."""
+    session_root = tmp_path / "sessions"
+    session_id = "run_eval_race_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    candidate_path = _write_candidate(tmp_path, "cand_run_race")
+
+    barrier = threading.Barrier(2)
+    outputs: list[dict[str, JsonValue]] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def _run() -> None:
+        namespace = argparse.Namespace(
+            adapter_config=None,
+            session_root=str(session_root),
+            session_id=session_id,
+            candidate_input=str(candidate_path),
+            seed=9,
+            replication_index=0,
+        )
+        barrier.wait()
+        try:
+            payload = handle_run_eval(namespace)
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion
+            with lock:
+                errors.append(exc)
+            return
+        with lock:
+            outputs.append(payload)
+
+    threads = [threading.Thread(target=_run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors
+    flags = sorted(bool(payload["deduplicated"]) for payload in outputs)
+    assert flags == [False, True]
+    run_ids = [payload["run_id"] for payload in outputs]
+    assert run_ids[0] == run_ids[1]
 
     observations_path = session_root / session_id / "observations.jsonl"
     assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1

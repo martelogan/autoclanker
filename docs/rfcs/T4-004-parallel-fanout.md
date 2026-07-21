@@ -136,16 +136,25 @@ Idempotency consequences the protocol inherits for free:
 
 - A crashed executor's retry cannot double-count: execution-side dedup
   returns the stored observation without re-running
-  (`cli_session.py:491-493`), and ingest-side dedup returns
-  `deduplicated: true` without appending (`cli_session.py:854-861`).
-- Results arriving without a `run_id` (legacy executors) have one derived at
-  ingest from the result's own fields, with the sentinel digest `"none"`
-  when no contract is attached (`cli_session.py:837-849`).
+  (`cli_session.py:491-510`), and ingest-side dedup returns
+  `deduplicated: true` without appending. Both paths route the membership
+  check and the append through one atomic operation under the
+  observations-file advisory lock
+  (`append_observation_if_absent`, `session_store.py:508`), so two
+  executors racing the same `run_id` can never both append.
+- Ingest always recomputes the identity from the result's own fields, with
+  the sentinel digest `"none"` when no contract is attached
+  (`cli_session.py:889-915`). Results arriving without a `run_id` (legacy
+  executors) have it stamped from that recomputation; a caller-supplied
+  `run_id` that disagrees with it is rejected fail-closed — a caller key is
+  never adopted as observation identity.
 - `session next --run-id` already demonstrates the replay posture the
   dispatch protocol generalizes: a caller-supplied idempotency key replays
   the stored eval-run record instead of re-evaluating
-  (`cli_session.py:1168-1182`; records via `write_eval_run_record` /
-  `load_eval_run_records`, `session_store.py:984,1005`).
+  (`cli_session.py:1221-1235`; records via `write_eval_run_record` /
+  `load_eval_run_records`, `session_store.py:1038,1059`). The key is
+  persisted even when observation dedup fires on a retry, so a crash
+  between the observation append and the record write cannot orphan it.
 
 ## Claim/report protocol and crash semantics
 

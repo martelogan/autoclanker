@@ -415,3 +415,95 @@ def test_session_next_run_id_replays_without_reevaluating(
 
     observations_path = session_root / session_id / "observations.jsonl"
     assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+@covers("M3-016")
+def test_session_next_replay_key_survives_observation_dedup(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A crash between the observation append and the eval-run record write
+    must not orphan the replay key: when the retry's observation dedups
+    against the already-appended one, the caller-supplied run_id is still
+    persisted so the following retry takes the replay path."""
+    session_root = tmp_path / "sessions"
+    session_id = "session_next_replay_dedup"
+    _init_fixture_session(
+        session_root=session_root, session_id=session_id, capsys=capsys
+    )
+    # A single-candidate frontier makes the retry re-select the same
+    # candidate and seed, so its content-derived run_id dedups.
+    frontier_path = tmp_path / "single-candidate-frontier.json"
+    frontier_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "candidate_id": "cand_replay_dedup",
+                        "genotype": [
+                            {
+                                "gene_id": "parser.matcher",
+                                "state_id": "matcher_compiled",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    frontier_args = ("--candidates-input", str(frontier_path))
+
+    first = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1", *frontier_args),
+    )
+    assert first["evaluated"] is True
+    assert first["replayed"] is False
+    assert first["observation_count"] == 1
+
+    # Simulate a crash after the observation append but before the eval-run
+    # record write: the observation survives, the replay key does not.
+    eval_runs_dir = session_root / session_id / "eval_runs"
+    for record_path in eval_runs_dir.glob("*.json"):
+        record_path.unlink()
+
+    retry = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1", *frontier_args),
+    )
+    # The retry re-evaluates (no record to replay), dedups on the
+    # content-derived run_id, and re-persists the replay key.
+    assert retry["evaluated"] is True
+    assert retry["replayed"] is False
+    assert retry["deduplicated"] is True
+    assert retry["observation_count"] == 1
+    records = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in eval_runs_dir.glob("*.json")
+    ]
+    assert [record["run_id"] for record in records] == ["step-1"]
+
+    # With the key persisted, the next retry takes the replay path.
+    replayed = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1", *frontier_args),
+    )
+    assert replayed["evaluated"] is False
+    assert replayed["replayed"] is True
+    assert replayed["run_id"] == "step-1"
+    assert replayed["observation_count"] == 1
+    replayed_result = replayed["result"]
+    assert isinstance(replayed_result, dict)
+    retry_result = retry["result"]
+    assert isinstance(retry_result, dict)
+    assert replayed_result["run_id"] == retry_result["run_id"]
+
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1

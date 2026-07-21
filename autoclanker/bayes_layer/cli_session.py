@@ -466,10 +466,17 @@ def _append_hardened_eval_result(
     Returns ``(observation, deduplicated)``: when an observation with the
     same content-derived ``run_id`` already exists, the existing observation
     is returned unchanged, nothing is executed, and nothing is appended.
+    The dedup membership check and the append are one atomic operation
+    under the observations-file advisory lock
+    (``append_observation_if_absent``), so concurrent executors racing the
+    same ``run_id`` can never both append.
 
     ``record_run_id`` is an optional caller-supplied idempotency key stamped
     onto the persisted eval-run record; it never participates in observation
-    identity, which stays content-derived via ``compute_run_id``.
+    identity, which stays content-derived via ``compute_run_id``. It is
+    persisted even when observation dedup fires, so a retry after a crash
+    between the observation append and the record write still takes the
+    replay path.
     """
     adapter = load_adapter(adapter_config)
     expected_contract = store.load_eval_contract(manifest.session_id)
@@ -490,6 +497,16 @@ def _append_hardened_eval_result(
     )
     for observation in store.read_observations(manifest.session_id):
         if observation.run_id == run_id:
+            # Dedup still persists the caller's replay key: without this a
+            # retry after a crash between the observation append and the
+            # eval-run record write could never take the replay path.
+            _write_eval_run_record(
+                store=store,
+                session_id=manifest.session_id,
+                candidate=candidate,
+                result=observation,
+                record_run_id=record_run_id,
+            )
             return observation, True
     with (
         isolated_execution_workspace(expected_contract) as (
@@ -528,19 +545,50 @@ def _append_hardened_eval_result(
             run_id=run_id,
             metric_provenance=effective_metric_provenance(result),
         )
-    store.append_observation(manifest.session_id, hardened)
+    stored, deduplicated = store.append_observation_if_absent(
+        manifest.session_id, hardened
+    )
+    _write_eval_run_record(
+        store=store,
+        session_id=manifest.session_id,
+        candidate=candidate,
+        result=stored,
+        record_run_id=record_run_id,
+        # A concurrent executor won the append race: keep its observation
+        # authoritative and only persist a record to carry the replay key.
+        skip_without_run_id=deduplicated,
+    )
+    return stored, deduplicated
+
+
+def _write_eval_run_record(
+    *,
+    store: FilesystemSessionStore,
+    session_id: str,
+    candidate: FrontierCandidate,
+    result: ValidEvalResult,
+    record_run_id: str | None,
+    skip_without_run_id: bool = True,
+) -> None:
+    """Persist the per-candidate eval-run record used by ``next --run-id``.
+
+    When ``skip_without_run_id`` is true and there is no caller-supplied
+    replay key, nothing is written — a deduplicated re-run must not clobber
+    a previously recorded replay key for the same candidate.
+    """
+    if record_run_id is None and skip_without_run_id:
+        return
     record_payload: dict[str, JsonValue] = {
         "candidate": cast(dict[str, JsonValue], to_json_value(candidate)),
-        "result": cast(dict[str, JsonValue], to_json_value(hardened)),
+        "result": cast(dict[str, JsonValue], to_json_value(result)),
     }
     if record_run_id is not None:
         record_payload["run_id"] = record_run_id
     store.write_eval_run_record(
-        manifest.session_id,
+        session_id,
         candidate_id=candidate.candidate_id,
         payload=record_payload,
     )
-    return hardened, False
 
 
 def _suggest_from_frontier(
@@ -833,39 +881,44 @@ def handle_ingest_eval(args: argparse.Namespace) -> dict[str, JsonValue]:
             adapter=load_adapter(adapter_config),
             expected_contract=expected_contract,
         )
-    run_id = result.run_id
-    if run_id is None:
-        run_id = compute_run_id(
-            session_id=manifest.session_id,
-            candidate_id=result.candidate_id,
-            seed=result.seed,
-            replication_index=result.replication_index,
-            contract_digest=(
-                "none"
-                if result.eval_contract is None
-                else result.eval_contract.contract_digest
-            ),
+    # Observation identity is always content-derived (SPEC invariant 4): a
+    # caller-supplied run_id is only accepted when it matches the identity
+    # recomputed from the result's own fields, so a spoofed key can never
+    # split one measurement into two observations or collide two distinct
+    # measurements into one.
+    run_id = compute_run_id(
+        session_id=manifest.session_id,
+        candidate_id=result.candidate_id,
+        seed=result.seed,
+        replication_index=result.replication_index,
+        contract_digest=(
+            "none"
+            if result.eval_contract is None
+            else result.eval_contract.contract_digest
+        ),
+    )
+    if result.run_id is not None and result.run_id != run_id:
+        raise SessionFailure(
+            f"Eval result run_id {result.run_id!r} did not match the "
+            f"content-derived identity {run_id!r} for this session. "
+            "Observation identity is always derived from (session, candidate, "
+            "seed, replication index, contract digest); omit run_id to let "
+            "ingest derive it."
         )
-        result = replace(result, run_id=run_id)
+    result = replace(result, run_id=run_id)
     # Every newly appended observation carries its metric provenance
     # explicitly; the derived value preserves legacy payload semantics.
     result = replace(result, metric_provenance=effective_metric_provenance(result))
-    existing_observations = store.read_observations(args.session_id)
-    if any(observation.run_id == run_id for observation in existing_observations):
-        return {
-            "session_id": args.session_id,
-            "observation_count": len(existing_observations),
-            "patch_hash": result.patch_hash,
-            "run_id": run_id,
-            "deduplicated": True,
-        }
-    store.append_observation(args.session_id, result)
+    # Membership check and append are one atomic operation under the
+    # observations-file lock, so concurrent ingests of the same run_id can
+    # never both append.
+    _stored, deduplicated = store.append_observation_if_absent(args.session_id, result)
     return {
         "session_id": args.session_id,
-        "observation_count": len(existing_observations) + 1,
+        "observation_count": len(store.read_observations(args.session_id)),
         "patch_hash": result.patch_hash,
         "run_id": run_id,
-        "deduplicated": False,
+        "deduplicated": deduplicated,
     }
 
 

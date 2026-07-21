@@ -10,7 +10,11 @@ from typing import Literal, Protocol, cast
 
 import yaml
 
-from autoclanker.bayes_layer.atomic_io import atomic_write_text, locked_append_line
+from autoclanker.bayes_layer.atomic_io import (
+    atomic_write_text,
+    locked_append_line,
+    locked_file,
+)
 from autoclanker.bayes_layer.belief_io import (
     ingest_human_beliefs,
     load_serialized_payload,
@@ -188,6 +192,10 @@ class SessionStore(Protocol):
     def append_observation(
         self, session_id: str, observation: ValidEvalResult
     ) -> Path: ...
+
+    def append_observation_if_absent(
+        self, session_id: str, observation: ValidEvalResult
+    ) -> tuple[ValidEvalResult, bool]: ...
 
     def read_observations(self, session_id: str) -> tuple[ValidEvalResult, ...]: ...
 
@@ -496,6 +504,52 @@ class FilesystemSessionStore:
         path = self._artifact_path(session_id, self._artifacts.observations)
         serialized = json.dumps(to_json_value(observation), sort_keys=True)
         return locked_append_line(path, serialized)
+
+    def append_observation_if_absent(
+        self, session_id: str, observation: ValidEvalResult
+    ) -> tuple[ValidEvalResult, bool]:
+        """Append ``observation`` unless its ``run_id`` is already logged.
+
+        The membership check and the append happen under one exclusive
+        advisory lock on the observations file, so two writers racing the
+        same content-derived ``run_id`` can never both append: the loser
+        observes the winner's line while holding the lock and reports a
+        dedup instead. Returns ``(stored, deduplicated)`` where ``stored``
+        is the pre-existing observation when dedup fires, else
+        ``observation`` itself after a single-write append.
+        """
+        if observation.run_id is None:
+            # No content-derived identity to dedup on; plain locked append.
+            self.append_observation(session_id, observation)
+            return observation, False
+        path = self._artifact_path(session_id, self._artifacts.observations)
+        serialized = json.dumps(to_json_value(observation), sort_keys=True)
+        with locked_file(path, mode="a+") as handle:
+            handle.seek(0)
+            for line in handle.read().splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    payload = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                record = cast(dict[str, object], payload)
+                if record.get("run_id") != observation.run_id:
+                    continue
+                try:
+                    stored = validate_eval_result(record)
+                except ValidationFailure:
+                    # A same-run_id line that fails validation is quarantined
+                    # on the read path; it must not mask a valid append.
+                    continue
+                return stored, True
+            # "a+" mode keeps every write at end-of-file, so this stays a
+            # single-write append under the same lock as the check above.
+            handle.write(serialized + "\n")
+        return observation, False
 
     def _load_quarantined_digests(self, quarantine_path: Path) -> set[str]:
         if not quarantine_path.exists():
