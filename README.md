@@ -501,6 +501,16 @@ outer harness parallelize what it safely can, and let `autoclanker` preserve
 the trust boundary plus the belief-aware ranking and query state around those
 results.
 
+For an unattended inner loop, `session next` chains one full step in a single
+verb: rank the current frontier, evaluate the top acquisition-ranked candidate
+under the locked contract, append the observation, and refresh the posterior
+artifacts. It never bypasses the preview-then-apply gate, `--dry-run` reports
+the selection without evaluating, and `--run-id <key>` makes driver retries
+safe: when a stored eval-run record already carries the same key, the recorded
+result is replayed with `"replayed": true` instead of re-evaluating or
+refitting, while observation identity itself stays content-derived and
+deduplicated either way.
+
 Eval JSON should keep scalar optimization inputs in `raw_metrics`. Put
 structured, non-scalar support such as paired-test statistics, callsite
 attribution, confidence notes, or profiler summaries in `evidence_metadata` so

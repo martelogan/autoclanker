@@ -162,6 +162,12 @@
     "status": "active"
   },
   {
+    "requirement_id": "M3-016",
+    "gate": "required",
+    "description": "session next chains suggest, run-eval, and posterior refresh into one verb: it selects the top acquisition-ranked candidate, evaluates it under the locked eval contract, appends the observation, and refreshes posterior artifacts, without bypassing the preview-then-apply gate.",
+    "status": "active"
+  },
+  {
     "requirement_id": "M4-001",
     "gate": "required",
     "description": "The fixture adapter exercises the full loop without external dependencies.",

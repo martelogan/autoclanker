@@ -459,12 +459,17 @@ def _append_hardened_eval_result(
     seed: int,
     replication_index: int,
     verify_current_surface: bool = True,
+    record_run_id: str | None = None,
 ) -> tuple[ValidEvalResult, bool]:
     """Execute one candidate and append its hardened observation.
 
     Returns ``(observation, deduplicated)``: when an observation with the
     same content-derived ``run_id`` already exists, the existing observation
     is returned unchanged, nothing is executed, and nothing is appended.
+
+    ``record_run_id`` is an optional caller-supplied idempotency key stamped
+    onto the persisted eval-run record; it never participates in observation
+    identity, which stays content-derived via ``compute_run_id``.
     """
     adapter = load_adapter(adapter_config)
     expected_contract = store.load_eval_contract(manifest.session_id)
@@ -524,13 +529,16 @@ def _append_hardened_eval_result(
             metric_provenance=effective_metric_provenance(result),
         )
     store.append_observation(manifest.session_id, hardened)
+    record_payload: dict[str, JsonValue] = {
+        "candidate": cast(dict[str, JsonValue], to_json_value(candidate)),
+        "result": cast(dict[str, JsonValue], to_json_value(hardened)),
+    }
+    if record_run_id is not None:
+        record_payload["run_id"] = record_run_id
     store.write_eval_run_record(
         manifest.session_id,
         candidate_id=candidate.candidate_id,
-        payload={
-            "candidate": cast(dict[str, JsonValue], to_json_value(candidate)),
-            "result": cast(dict[str, JsonValue], to_json_value(hardened)),
-        },
+        payload=record_payload,
     )
     return hardened, False
 
@@ -1131,6 +1139,134 @@ def handle_run_frontier(args: argparse.Namespace) -> dict[str, JsonValue]:
     }
 
 
+def _replayable_eval_run_record(
+    store: FilesystemSessionStore,
+    session_id: str,
+    run_id: str,
+) -> dict[str, JsonValue] | None:
+    for record in store.load_eval_run_records(session_id):
+        if record.get("run_id") == run_id:
+            return record
+    return None
+
+
+def handle_next(args: argparse.Namespace) -> dict[str, JsonValue]:
+    adapter_config = _load_adapter_config(args.adapter_config)
+    store = _store(args.session_root, adapter_config)
+    manifest = store.load_manifest(args.session_id)
+    registry = _registry_from_config(adapter_config)
+    overlay = store.load_surface_overlay(args.session_id)
+    if overlay is not None:
+        registry = registry.with_overlay(overlay)
+    # Preview-then-apply is enforced before anything else happens: a
+    # preview_pending session fails here exactly like fit/suggest would.
+    beliefs, compiled = _load_active_beliefs_and_bundle(
+        store=store,
+        manifest=manifest,
+        registry=registry,
+    )
+    step_run_id = cast(str | None, args.run_id) or None
+    if step_run_id is not None:
+        replayed_record = _replayable_eval_run_record(
+            store, args.session_id, step_run_id
+        )
+        if replayed_record is not None:
+            return {
+                "session_id": args.session_id,
+                "run_id": step_run_id,
+                "selected_candidate": replayed_record.get("candidate"),
+                "result": replayed_record.get("result"),
+                "observation_count": len(store.read_observations(args.session_id)),
+                "evaluated": False,
+                "replayed": True,
+            }
+    observations = store.read_observations(args.session_id)
+    frontier = _load_frontier(
+        args.candidates_input,
+        registry=registry,
+        compiled=compiled,
+    )
+    ranked, queries, frontier_summary = _suggest_from_frontier(
+        store=store,
+        manifest=manifest,
+        registry=registry,
+        beliefs=beliefs,
+        compiled=compiled,
+        frontier=frontier,
+        observations=observations,
+    )
+    if not ranked:
+        raise SessionFailure("Frontier produced no ranked candidates.")
+    selected = ranked[0]
+    candidate = _frontier_lookup(frontier)[selected.candidate_id]
+    payload: dict[str, JsonValue] = {
+        "session_id": args.session_id,
+        "selected_candidate": cast(dict[str, JsonValue], to_json_value(selected)),
+        "ranked_candidates": cast(list[JsonValue], to_json_value(ranked)),
+        "queries": cast(list[JsonValue], to_json_value(queries)),
+        "frontier_summary": cast(dict[str, JsonValue], to_json_value(frontier_summary)),
+        "replayed": False,
+    }
+    if args.dry_run:
+        payload["evaluated"] = False
+        payload["observation_count"] = len(observations)
+        return payload
+    result, deduplicated = _append_hardened_eval_result(
+        store=store,
+        manifest=manifest,
+        adapter_config=adapter_config,
+        candidate=candidate,
+        seed=args.seed,
+        replication_index=args.replication_index,
+        record_run_id=step_run_id,
+    )
+    observations = store.read_observations(args.session_id)
+    era_state = EraState(
+        era_id=manifest.era_id,
+        observation_count=len(observations),
+    )
+    summary = _compute_summary(
+        era_state=era_state,
+        registry=registry,
+        observations=observations,
+        compiled=compiled,
+    )
+    store.write_posterior_summary(args.session_id, summary)
+    store.write_belief_delta_summary(
+        args.session_id,
+        build_belief_delta_summary(
+            compiled=compiled,
+            summary=summary,
+        ),
+    )
+    store.write_influence_summary(
+        args.session_id,
+        payload={
+            "influence_summary": cast(
+                list[JsonValue], to_json_value(summary.influence_summary)
+            )
+        },
+    )
+    report_artifacts = render_session_report_bundle(
+        store=store,
+        session_id=args.session_id,
+        manifest=manifest,
+        adapter_config=adapter_config,
+        compiled=compiled,
+        observations=observations,
+        summary=summary,
+    )
+    payload["result"] = cast(dict[str, JsonValue], to_json_value(result))
+    payload["run_id"] = result.run_id
+    payload["deduplicated"] = deduplicated
+    payload["observation_count"] = len(observations)
+    payload["evaluated"] = True
+    payload["report_artifacts"] = cast(
+        dict[str, JsonValue], to_json_value(report_artifacts)
+    )
+    return payload
+
+
 def handle_frontier_status(args: argparse.Namespace) -> dict[str, JsonValue]:
     adapter_config = _load_adapter_config(args.adapter_config)
     store = _store(args.session_root, adapter_config)
@@ -1457,6 +1593,48 @@ def register_session_commands(subparsers: Any) -> None:
     )
     run_frontier_parser.add_argument("--session-root", help="Override session root.")
     run_frontier_parser.set_defaults(handler=handle_run_frontier)
+
+    next_parser = session_subparsers.add_parser(
+        "next",
+        help=(
+            "Advance one loop step: rank candidates, evaluate the top candidate "
+            "under the locked eval contract, and refresh posterior artifacts."
+        ),
+    )
+    next_parser.add_argument("--session-id", required=True, help="Target session id.")
+    next_parser.add_argument(
+        "--candidates-input",
+        help="Optional candidate pool or frontier payload. Use '-' to read from stdin.",
+    )
+    next_parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Seed to pass through to the adapter.",
+    )
+    next_parser.add_argument(
+        "--replication-index",
+        type=int,
+        default=0,
+        help="Replication index to pass through to the adapter.",
+    )
+    next_parser.add_argument(
+        "--run-id",
+        help=(
+            "Optional caller-supplied idempotency key. When a stored eval-run "
+            "record already carries the same key, the recorded result is "
+            "replayed without re-evaluating or refitting; observation identity "
+            "itself stays content-derived and deduplicated either way."
+        ),
+    )
+    next_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Rank and report the selected candidate without evaluating it.",
+    )
+    next_parser.add_argument("--adapter-config", help="Optional adapter config path.")
+    next_parser.add_argument("--session-root", help="Override session root.")
+    next_parser.set_defaults(handler=handle_next)
 
     fit_parser = session_subparsers.add_parser(
         "fit", help="Refresh posterior summaries."

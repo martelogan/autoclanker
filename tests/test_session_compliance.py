@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -205,3 +206,212 @@ def test_candidate_input_validation_returns_stable_validation_error(
     assert exit_code == EXIT_VALIDATION_ERROR
     assert '"ok": false' in captured.err
     assert "gene_id" in captured.err
+
+
+def _init_fixture_session(
+    *,
+    session_root: Path,
+    session_id: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert (
+        main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                session_id,
+                "--era-id",
+                "era_next_v1",
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+
+def _session_next(
+    *,
+    session_root: Path,
+    session_id: str,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: tuple[str, ...] = (),
+) -> dict[str, object]:
+    assert (
+        main(
+            [
+                "session",
+                "next",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+                *extra_args,
+            ]
+        )
+        == 0
+    )
+    return dict(json.loads(capsys.readouterr().out))
+
+
+@covers("M3-016")
+def test_session_next_chains_suggest_eval_and_fit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_root = tmp_path / "sessions"
+    session_id = "session_next_chain"
+    _init_fixture_session(
+        session_root=session_root, session_id=session_id, capsys=capsys
+    )
+
+    payload = _session_next(
+        session_root=session_root, session_id=session_id, capsys=capsys
+    )
+
+    assert payload["evaluated"] is True
+    assert payload["replayed"] is False
+    assert payload["deduplicated"] is False
+    assert payload["observation_count"] == 1
+    selected = payload["selected_candidate"]
+    assert isinstance(selected, dict)
+    ranked = payload["ranked_candidates"]
+    assert isinstance(ranked, list) and ranked
+    first_ranked = cast("dict[str, object]", ranked[0])
+    assert selected["candidate_id"] == first_ranked["candidate_id"]
+    run_id = payload["run_id"]
+    assert isinstance(run_id, str) and run_id.startswith("sha256:")
+    assert "report_artifacts" in payload
+
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert (session_root / session_id / "posterior_summary.json").exists()
+    assert (session_root / session_id / "frontier_status.json").exists()
+
+    # A deliberate replication advances the loop by exactly one more
+    # observation: the posterior refresh feeds the next selection.
+    second = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--replication-index", "1"),
+    )
+    assert second["evaluated"] is True
+    assert second["observation_count"] == 2
+    assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+@covers("M3-016")
+def test_session_next_respects_preview_gate(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_root = tmp_path / "sessions"
+    session_id = "session_next_preview_gate"
+    beliefs_path = ROOT / "examples/human_beliefs/basic_session.yaml"
+    assert (
+        main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                session_id,
+                "--era-id",
+                "era_next_v1",
+                "--beliefs-input",
+                str(beliefs_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    exit_code = main(
+        [
+            "session",
+            "next",
+            "--session-id",
+            session_id,
+            "--session-root",
+            str(session_root),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == EXIT_SESSION_ERROR
+    assert '"ok": false' in captured.err
+    assert (
+        "Beliefs were previewed but not applied. Run `autoclanker session "
+        "apply-beliefs` with the preview digest." in captured.err
+    )
+    assert not (session_root / session_id / "observations.jsonl").exists()
+
+
+def test_session_next_dry_run_appends_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_root = tmp_path / "sessions"
+    session_id = "session_next_dry_run"
+    _init_fixture_session(
+        session_root=session_root, session_id=session_id, capsys=capsys
+    )
+
+    payload = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--dry-run",),
+    )
+
+    assert payload["evaluated"] is False
+    assert payload["replayed"] is False
+    assert payload["observation_count"] == 0
+    assert "result" not in payload
+    selected = payload["selected_candidate"]
+    assert isinstance(selected, dict) and selected["candidate_id"]
+    assert not (session_root / session_id / "observations.jsonl").exists()
+
+
+def test_session_next_run_id_replays_without_reevaluating(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_root = tmp_path / "sessions"
+    session_id = "session_next_replay"
+    _init_fixture_session(
+        session_root=session_root, session_id=session_id, capsys=capsys
+    )
+
+    first = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1"),
+    )
+    assert first["evaluated"] is True
+    assert first["replayed"] is False
+    assert first["observation_count"] == 1
+    first_result = first["result"]
+    assert isinstance(first_result, dict)
+
+    second = _session_next(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+        extra_args=("--run-id", "step-1"),
+    )
+    assert second["evaluated"] is False
+    assert second["replayed"] is True
+    assert second["run_id"] == "step-1"
+    assert second["observation_count"] == 1
+    second_result = second["result"]
+    assert isinstance(second_result, dict)
+    assert second_result["run_id"] == first_result["run_id"]
+
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert len(observations_path.read_text(encoding="utf-8").splitlines()) == 1

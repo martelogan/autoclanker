@@ -249,6 +249,10 @@ class SessionStore(Protocol):
         payload: Mapping[str, JsonValue],
     ) -> Path: ...
 
+    def load_eval_run_records(
+        self, session_id: str
+    ) -> tuple[dict[str, JsonValue], ...]: ...
+
     def status(self, session_id: str) -> SessionStatus: ...
 
 
@@ -997,6 +1001,28 @@ class FilesystemSessionStore:
             self._eval_runs_path(session_id) / f"{candidate_id}.json",
             payload,
         )
+
+    def load_eval_run_records(
+        self, session_id: str
+    ) -> tuple[dict[str, JsonValue], ...]:
+        """Read all persisted per-candidate eval-run records, sorted by filename.
+
+        Malformed record files are skipped rather than failing the read, the
+        same quarantine-over-brick posture as observation reads; the records
+        are advisory artifacts, never the observation log itself.
+        """
+        eval_runs_path = self._eval_runs_path(session_id, create=False)
+        if not eval_runs_path.is_dir():
+            return ()
+        records: list[dict[str, JsonValue]] = []
+        for record_path in sorted(eval_runs_path.glob("*.json")):
+            try:
+                raw = json.loads(record_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(raw, dict):
+                records.append(cast(dict[str, JsonValue], raw))
+        return tuple(records)
 
     def status(self, session_id: str) -> SessionStatus:
         session_path = self.session_path(session_id)

@@ -53,6 +53,7 @@ At minimum, expose commands or functionally equivalent entry points for:
 - ingesting new eval results,
 - fitting / refreshing the posterior state,
 - suggesting next actions or next candidates,
+- advancing one suggest→evaluate→refit step,
 - recommending commit / no-commit decisions against the incumbent policy,
 - reading session status.
 
@@ -76,6 +77,7 @@ autoclanker session relock-contract
 autoclanker session ingest-eval
 autoclanker session run-eval
 autoclanker session run-frontier
+autoclanker session next
 autoclanker session fit
 autoclanker session suggest
 autoclanker session frontier-status

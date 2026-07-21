@@ -31,6 +31,7 @@ This document mirrors the machine-readable acceptance matrix at [`tests/complian
 | `M3-013` | `required` | session run-eval records contract-scoped lease and soft-stabilization metadata for measured execution when the active eval policy requires it. |
 | `M3-014` | `required` | Session artifacts expose belief-delta and proposal-ledger JSON outputs through status artifact paths, and `RESULTS.md` renders matching belief-change and proposal sections. |
 | `M3-015` | `required` | session review-bundle derives a normalized prior/run/posterior/proposal review model from existing session artifacts, and `RESULTS.md` renders matching review sections without persisting a default review-bundle JSON artifact. |
+| `M3-016` | `required` | session next chains suggest, run-eval, and posterior refresh into one verb: it selects the top acquisition-ranked candidate, evaluates it under the locked eval contract, appends the observation, and refreshes posterior artifacts, without bypassing the preview-then-apply gate. |
 | `M4-001` | `required` | The fixture adapter exercises the full loop without external dependencies. |
 | `M4-002` | `required` | Generic python_module adapters can probe and execute without fixture fallback. |
 | `M4-003` | `required` | Generic subprocess adapters can probe and execute through JSON-over-stdio. |
