@@ -316,6 +316,11 @@ kind lets a session evaluate suggested candidates against the loop's own
 locked gates (see `docs/INTEGRATIONS.md`). The full contract is in
 [`docs/GOALLOOP.md`](docs/GOALLOOP.md), and
 [`skills/goal-loop`](skills/goal-loop) packages the operator workflow.
+Paste-ready harness glue — a Claude Code stop-hook recipe and a Codex driver
+with `goalloop goal` as the exit oracle — ships in
+[`examples/goalloop`](examples/goalloop/README.md); for how this posture
+compares with the harness-native goal modes (with honest limitations), see
+[`docs/GOAL_WITH_RECEIPTS.md`](docs/GOAL_WITH_RECEIPTS.md).
 
 `goalloop` also builds as a standalone distribution whose only third-party
 dependency is PyYAML: `./bin/dev build-goalloop` stages and emits

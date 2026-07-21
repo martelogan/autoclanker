@@ -58,12 +58,18 @@ dependency: PyYAML): `./bin/dev build-goalloop` then
    post-mutation tracker digest; hand edits remain legal unless the charter
    sets `tracker_locked: true`. An interruption should never lose more than
    one cluster.
-4. **Drive the loop from your harness.** Claude Code: schedule a wakeup (or a
-   stop-hook loop such as ralph-loop) whose prompt is the `goalloop handoff`
-   output, with completion promise `goalloop goal` exit 0. Codex: run
-   `codex exec` iterations seeded from `goalloop handoff`, optionally pinned
-   by a native goal. pi: feed `goalloop handoff` as the supervisor handoff
-   prompt each turn. Humans: just read the tracker.
+4. **Drive the loop from your harness.** Shipped, paste-ready glue lives in
+   `examples/goalloop/` (see its README). Claude Code: register the stop-hook
+   script `examples/goalloop/claude-code/goalloop-stop-hook.sh` via the
+   settings snippet `examples/goalloop/claude-code/settings.snippet.json` —
+   it blocks every stop with the `goalloop handoff` output until
+   `goalloop goal` exits 0, with a `GOALLOOP_MAX_ITERATIONS` runaway cap
+   (default 25); or schedule a wakeup whose prompt is the `goalloop handoff`
+   output. Codex: run `bash examples/goalloop/codex/goalloop-codex-driver.sh`
+   — `codex exec` rounds seeded from `goalloop handoff`, final `goalloop
+   goal` check as the exit code — optionally pinned by a native goal. pi:
+   feed `goalloop handoff` as the supervisor handoff prompt each turn.
+   Humans: just read the tracker.
 5. **Check completion.** `goalloop goal` exits 0 only when every row is
    `done` (or `dropped` with a reason), every gate passes, and any configured
    audit has converged. Use `goalloop status` / `goalloop assert <wave-or-id>`

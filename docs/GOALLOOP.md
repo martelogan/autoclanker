@@ -9,7 +9,9 @@ host-neutral subpackage.
 The design bet: the loop state must live in **plain files**, not in any
 harness. A harness contributes only two things — a way to re-invoke the agent
 (scheduler, stop-hook, supervisor turn) and a prompt for each iteration. Both
-are commodity; the contract below is the durable part.
+are commodity; the contract below is the durable part. For how this posture
+compares with the harness-native goal modes (Codex `/goal`, Claude Code
+`/goal`), see [`docs/GOAL_WITH_RECEIPTS.md`](GOAL_WITH_RECEIPTS.md).
 
 Install: inside the monorepo, `goalloop` ships with the `autoclanker` dev
 environment (`./bin/dev setup`). It also builds as a standalone distribution
@@ -317,12 +319,54 @@ countersign.
 
 ## Driving the loop per harness
 
-- **Claude Code** — self-schedule: end each iteration by scheduling a wakeup
-  whose prompt is the `goalloop handoff` output. Or use a stop-hook loop
-  (e.g. the ralph-loop plugin) with `goalloop goal` exit 0 as the completion
-  promise.
-- **Codex** — run `codex exec` iterations seeded from `goalloop handoff`;
-  optionally pin the effort with a native Codex goal whose completion
+Shipped, paste-ready glue lives in
+[`examples/goalloop/`](../examples/goalloop/README.md), exercised end-to-end
+by `tests/test_goalloop_recipes.py`. Every recipe is the same two halves:
+`goalloop goal` as the exit oracle (exit 0 = done; structural blocks exit 3;
+gate exit codes propagate verbatim) and `goalloop handoff` as the iteration
+prompt, regenerated from the loop files each time.
+
+- **Claude Code** — the stop-hook loop: register
+  `examples/goalloop/claude-code/goalloop-stop-hook.sh` as a `Stop` hook by
+  merging `examples/goalloop/claude-code/settings.snippet.json` into your
+  settings:
+
+  ```json
+  {
+    "hooks": {
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "bash examples/goalloop/claude-code/goalloop-stop-hook.sh"
+            }
+          ]
+        }
+      ]
+    }
+  }
+  ```
+
+  On every stop the hook runs `goalloop goal`; exit 0 allows the stop (goal
+  met, counter reset), anything else blocks it with the `goalloop handoff`
+  output as the next-iteration prompt. A counter file
+  (`.goalloop-hook-iterations`, gitignore it) caps runaway loops at
+  `GOALLOOP_MAX_ITERATIONS` (default 25) and then allows the stop with an
+  escalation notice — the cap lives in the hook because the harness meters
+  spend, not the loop. Alternative without hooks: self-schedule a wakeup
+  whose prompt is the `goalloop handoff` output.
+- **Codex** — the driver script:
+
+  ```bash
+  bash examples/goalloop/codex/goalloop-codex-driver.sh
+  ```
+
+  runs `codex exec --sandbox workspace-write` rounds seeded from
+  `goalloop handoff` until `goalloop goal` exits 0 or `GOALLOOP_MAX_ROUNDS`
+  (default 25) is exhausted; the final `goalloop goal` run sets the driver's
+  exit code (0 done, 3 structural block, else the failing gate's own code).
+  Optionally pin the effort with a native Codex goal whose completion
   criterion is `goalloop goal` exiting 0.
 - **pi / pi-autoclanker** — the supervisor pattern: each turn's handoff prompt
   is `goalloop handoff`; the extension's loop continues until `goalloop goal`
@@ -330,6 +374,13 @@ countersign.
   goal/handoff/audit) wrapping these commands exactly as it wraps the
   `autoclanker` CLI.
 - **Human** — read the tracker, do a cluster, flip rows, commit.
+
+Caveats that keep any driver honest: never weaken gates or audit policy to
+make `goal` pass — that is contract drift, caught by the digest and blocked
+until a deliberate re-lock; the hook/driver caps are harness-side spend
+guards, distinct from the audit's `max_rounds`; and interruptions cost at
+most one cluster by design — all state is files, so the next handoff resumes
+from the tracker.
 
 ## Adversarial audit in practice
 

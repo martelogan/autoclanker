@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash examples/goalloop/claude-code/goalloop-stop-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

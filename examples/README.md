@@ -16,6 +16,7 @@ running `autoclanker` actually looks like.
 | `autoresearch_simple` | real-upstream `autoresearch` contrast; mostly additive search | `examples/idea_inputs/autoresearch_simple.json` | `./bin/dev test-upstream-live` |
 | `cevolve_synergy` | real-upstream `cevolve` contrast; interaction-heavy search | `examples/idea_inputs/cevolve_synergy.json` | `./bin/dev test-upstream-live` |
 | `bayes_complex` | advanced Bayes beliefs, decay, and feasibility | `examples/live_exercises/bayes_complex/README.md` | follow the manual workflow in `docs/LIVE_EXERCISES.md` |
+| `goalloop` | driving a goal loop from Claude Code (stop hook) or Codex (exec rounds) with `goalloop goal` as the exit oracle and `goalloop handoff` as the iteration prompt | `examples/goalloop/README.md` | `bash examples/goalloop/codex/goalloop-codex-driver.sh` |
 
 The `bayes_quickstart` row is the main onboarding path. The `autoresearch` and
 `cevolve` rows are contrast exercises on different workloads, not the same demo
