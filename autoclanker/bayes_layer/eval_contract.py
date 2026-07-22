@@ -75,15 +75,71 @@ def _file_digest(path: Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _tree_digest(path: Path) -> str:
-    entries: list[str] = []
-    for candidate in sorted(path.rglob("*")):
-        relative = candidate.relative_to(path)
+def _collect_tree_digest_entries(
+    root: Path,
+    *,
+    logical_prefix: str,
+    entries: list[str],
+    visited: set[Path],
+) -> None:
+    """Append one entry per path the execution copy will materialize.
+
+    ``isolated_execution_workspace`` snapshots with ``shutil.copytree`` in
+    symlink-following mode, so the execution copy contains the *content
+    behind* every symlink. ``Path.rglob`` never descends into directory
+    symlinks and the historical ``is_dir()`` skip discarded them entirely,
+    leaving that materialized content outside the digest. Symlinks are
+    therefore handled before the directory skip: every symlink contributes
+    an entry derived from its readlink target (retargeting the link drifts
+    the digest even when the new target's content matches), and resolved
+    directory targets are recursed into under the link's logical path with
+    ``_COPY_IGNORE_NAMES`` filtering, so the digest covers exactly what the
+    copy materializes. ``visited`` holds resolved directories already
+    walked — cycle protection for links pointing back at an ancestor.
+
+    Symlink-free trees emit the exact historical entry stream, keeping
+    their digests byte-identical (frozen-vector guarded), so existing
+    locked contracts over symlink-free surfaces are unaffected.
+    """
+    for candidate in sorted(root.rglob("*")):
+        relative = candidate.relative_to(root)
         if any(part in _COPY_IGNORE_NAMES for part in relative.parts):
+            continue
+        logical = f"{logical_prefix}{relative.as_posix()}"
+        if candidate.is_symlink():
+            target = os.readlink(candidate)
+            # Hash the readlink target instead of embedding it verbatim: a
+            # crafted target containing newlines could otherwise forge
+            # another tree's joined entry stream.
+            target_digest = hashlib.sha256(target.encode("utf-8")).hexdigest()
+            entries.append(f"{logical}:symlink:sha256:{target_digest}")
+            if candidate.is_dir():
+                resolved = candidate.resolve()
+                if resolved in visited:
+                    continue
+                visited.add(resolved)
+                _collect_tree_digest_entries(
+                    resolved,
+                    logical_prefix=f"{logical}/",
+                    entries=entries,
+                    visited=visited,
+                )
+            elif candidate.is_file():
+                entries.append(f"{logical}:{_file_digest(candidate)}")
             continue
         if candidate.is_dir():
             continue
-        entries.append(f"{relative.as_posix()}:{_file_digest(candidate)}")
+        entries.append(f"{logical}:{_file_digest(candidate)}")
+
+
+def _tree_digest(path: Path) -> str:
+    entries: list[str] = []
+    _collect_tree_digest_entries(
+        path,
+        logical_prefix="",
+        entries=entries,
+        visited={path.resolve()},
+    )
     return "sha256:" + hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
 
 

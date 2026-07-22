@@ -124,6 +124,18 @@ The operations and their response contracts:
 | `evaluate_candidate` | `era_id`, `candidate_id`, `genotype`, `seed`, `replication_index`, `execution_context` (`null` unless the session supplies an isolated execution context) | An object that validates as an eval-result payload against `schemas/eval_result.schema.json` — the same shape as `examples/eval_results/valid_eval_result.json`. |
 | `commit_candidate` | `candidate_id` | Any JSON object. |
 
+Identity echo requirement (applies to every adapter kind, including
+`python_module` delegates): an `evaluate_candidate` response must echo the
+request's identity — `era_id`, `candidate_id`, `seed`, `replication_index`,
+and `intended_genotype` (compared as the order-independent set of gene/state
+pairs). The session execution paths (`session run-eval`,
+`session run-frontier`) verify the echo after the adapter returns and before
+the observation is hardened and appended: a response naming a different
+identity is a recorded refusal (exit surface 3) listing each mismatched
+field, and no observation is appended — mirroring the `session ingest-eval`
+rule that observation identity is always recomputed from the result's own
+fields (SPEC invariant 4).
+
 Failure semantics are typed, never silent:
 
 - nonzero exit status → adapter failure

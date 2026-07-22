@@ -533,6 +533,60 @@ def _require_dedup_genotype_match(
         )
 
 
+def _require_response_echoes_request(
+    *,
+    result: ValidEvalResult,
+    era_id: str,
+    candidate: FrontierCandidate,
+    seed: int,
+    replication_index: int,
+) -> None:
+    """Fail closed when an adapter response lies about which run it measured.
+
+    The execution path stamps the *request*-derived ``run_id`` onto whatever
+    the adapter returns, so a response carrying a different era, candidate,
+    seed, replication index, or intended genotype would persist an
+    observation whose stored fields cannot recompute its own ``run_id`` and
+    whose measurement is attributed to the wrong candidate — exactly the
+    shape ``ingest-eval`` already refuses (SPEC invariant 4). Mirror that
+    posture here: every identity field must echo the request, a mismatch is
+    a recorded refusal naming each lying field, and nothing is appended.
+    Genotype comparison is order-independent (``_genotype_identity``):
+    candidate identity is the *set* of gene/state pairs.
+    """
+    mismatches: list[str] = []
+    if result.era_id != era_id:
+        mismatches.append(f"era_id (requested {era_id!r}, returned {result.era_id!r})")
+    if result.candidate_id != candidate.candidate_id:
+        mismatches.append(
+            f"candidate_id (requested {candidate.candidate_id!r}, "
+            f"returned {result.candidate_id!r})"
+        )
+    if result.seed != seed:
+        mismatches.append(f"seed (requested {seed}, returned {result.seed})")
+    if result.replication_index != replication_index:
+        mismatches.append(
+            f"replication_index (requested {replication_index}, "
+            f"returned {result.replication_index})"
+        )
+    requested_genotype = _genotype_identity(candidate.genotype)
+    returned_genotype = _genotype_identity(result.intended_genotype)
+    if requested_genotype != returned_genotype:
+        mismatches.append(
+            f"intended_genotype (requested {list(requested_genotype)}, "
+            f"returned {list(returned_genotype)})"
+        )
+    if mismatches:
+        raise SessionFailure(
+            "Adapter response did not echo the requested run identity: "
+            + "; ".join(mismatches)
+            + ". Observation identity is content-derived from (session, "
+            "candidate, seed, replication index, contract digest) — SPEC "
+            "invariant 4 — so a response measured for a different identity "
+            "is refused rather than appended under the request's run_id."
+        )
+
+
 def _append_hardened_eval_result(
     *,
     store: FilesystemSessionStore,
@@ -632,6 +686,15 @@ def _append_hardened_eval_result(
                 stabilization_mode=measurement.stabilization_mode,
                 lease_scope=measurement.lease_scope,
             ),
+        )
+        # Refuse a lying response before hardening stamps the request-derived
+        # run_id onto it: a mismatched echo must never become an observation.
+        _require_response_echoes_request(
+            result=result,
+            era_id=manifest.era_id,
+            candidate=candidate,
+            seed=seed,
+            replication_index=replication_index,
         )
         hardened = replace(
             hardened_eval_result(

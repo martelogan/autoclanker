@@ -13,6 +13,7 @@ import pytest
 
 from autoclanker.bayes_layer.eval_contract import (
     capture_eval_contract,
+    compare_eval_contracts,
     isolated_execution_workspace,
 )
 from autoclanker.bayes_layer.frontier import parse_frontier_payload
@@ -1408,3 +1409,177 @@ def test_write_frontier_status_refuses_non_finite_allocation(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="Out of range float|not JSON compliant"):
         store.write_frontier_status("session_nan", summary)
+
+
+# Computed with the pre-R6-01 tree-digest algorithm over the exact tree built
+# in the frozen-vector test below. Symlink-free trees must keep emitting this
+# byte-identical digest forever: existing locked eval contracts over
+# symlink-free surfaces must never drift because the digest algorithm learned
+# about symlinks.
+_R6_01_FROZEN_SYMLINK_FREE_TREE_DIGEST = (
+    "sha256:9bdbab61808b91d69f9e32c97ad88c4f540ce860e33f8afd481dfc67894202a7"
+)
+
+
+def _benchmark_only_config(benchmark_root: Path) -> ValidAdapterConfig:
+    return ValidAdapterConfig(
+        kind="fixture",
+        mode="fixture",
+        session_root=".autoclanker",
+        metadata={"benchmark_root": str(benchmark_root)},
+    )
+
+
+def test_r6_01_symlink_free_tree_digest_frozen_vector(tmp_path: Path) -> None:
+    """R6-01 compatibility guard: the symlink-aware digest emits the exact
+    historical entry stream for symlink-free trees, so this vector — computed
+    with the pre-fix algorithm — must hold byte-for-byte."""
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (tree / "sub" / "b.txt").write_text("bravo\n", encoding="utf-8")
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__" / "skip.txt").write_text("ignored\n", encoding="utf-8")
+
+    snapshot = capture_eval_contract(_benchmark_only_config(tree), kind="fixture")
+    assert snapshot.benchmark_tree_digest == _R6_01_FROZEN_SYMLINK_FREE_TREE_DIGEST
+
+
+def test_r6_01_dir_symlink_tamper_and_retarget_drift_locked_contract(
+    tmp_path: Path,
+) -> None:
+    """R6-01: files reached through a nested directory symlink used to be
+    invisible to the tree digest (``rglob`` never descends into dir symlinks
+    and the ``is_dir()`` skip discarded the link itself), while the copytree
+    execution snapshot materialized exactly that content. Both tampering the
+    file behind the link and retargeting the link — even to a same-content
+    tree — must now drift the locked contract."""
+    bench = tmp_path / "bench"
+    (bench / "cases").mkdir(parents=True)
+    (bench / "cases" / "real.txt").write_text("real\n", encoding="utf-8")
+    dataset_a = tmp_path / "dataset_a"
+    dataset_a.mkdir()
+    (dataset_a / "dataset.txt").write_text("AAA\n", encoding="utf-8")
+    dataset_b = tmp_path / "dataset_b"
+    dataset_b.mkdir()
+    # Same content as dataset_a: retargeting alone must still drift.
+    (dataset_b / "dataset.txt").write_text("AAA\n", encoding="utf-8")
+    link = bench / "cases" / "data"
+    link.symlink_to(dataset_a, target_is_directory=True)
+
+    config = _benchmark_only_config(bench)
+    locked = capture_eval_contract(config, kind="fixture")
+
+    # Tampering the file behind the link drifts the digest.
+    (dataset_a / "dataset.txt").write_text("TAMPERED\n", encoding="utf-8")
+    tampered = capture_eval_contract(config, kind="fixture")
+    assert "benchmark_tree_digest" in compare_eval_contracts(locked, tampered)
+
+    # Restoring the content restores the locked contract exactly.
+    (dataset_a / "dataset.txt").write_text("AAA\n", encoding="utf-8")
+    restored = capture_eval_contract(config, kind="fixture")
+    assert compare_eval_contracts(locked, restored) == ()
+
+    # Retargeting the link to a byte-identical tree still drifts: the link's
+    # readlink target is part of the contract.
+    link.unlink()
+    link.symlink_to(dataset_b, target_is_directory=True)
+    retargeted = capture_eval_contract(config, kind="fixture")
+    assert "benchmark_tree_digest" in compare_eval_contracts(locked, retargeted)
+
+
+def test_r6_01_dir_symlink_cycle_terminates_deterministically(
+    tmp_path: Path,
+) -> None:
+    """R6-01: recursing into resolved dir-symlink targets must not loop when a
+    link points back at an ancestor; the capture terminates and stays
+    deterministic."""
+    bench = tmp_path / "bench"
+    (bench / "inner").mkdir(parents=True)
+    (bench / "inner" / "leaf.txt").write_text("leaf\n", encoding="utf-8")
+    (bench / "inner" / "loop").symlink_to(bench, target_is_directory=True)
+
+    config = _benchmark_only_config(bench)
+    first = capture_eval_contract(config, kind="fixture")
+    second = capture_eval_contract(config, kind="fixture")
+    assert first.benchmark_tree_digest == second.benchmark_tree_digest
+
+
+def test_r6_02_run_eval_refuses_response_that_does_not_echo_request(
+    tmp_path: Path,
+) -> None:
+    """R6-02: the run path used to stamp the request-derived run_id onto
+    whatever the adapter returned, persisting observations whose stored
+    identity fields (era, candidate, seed, replication, genotype) could not
+    recompute their own run_id — the exact shape ingest-eval refuses under
+    SPEC invariant 4. A lying python_module delegate is now a recorded
+    refusal naming every mismatched field, and nothing is appended."""
+    adapter_config = tmp_path / "adapter.json"
+    session_root = tmp_path / "sessions"
+    _write_json(
+        adapter_config,
+        {
+            "adapter": {
+                "kind": "python_module",
+                "mode": "installed_module",
+                "session_root": ".autoclanker",
+                "python_module": (
+                    "tests.fixtures.python_module_lying_identity_adapter"
+                ),
+            }
+        },
+    )
+    session_id = "lying_echo_demo"
+    common_argv = [
+        "--session-id",
+        session_id,
+        "--session-root",
+        str(session_root),
+        "--adapter-config",
+        str(adapter_config),
+    ]
+    _run_cli(["session", "init", "--era-id", "era_contract_v1"] + common_argv)
+    candidate_path = tmp_path / "candidate.json"
+    _write_json(
+        candidate_path,
+        _candidate_payload(
+            "cand_requested",
+            [{"gene_id": "parser.matcher", "state_id": "matcher_basic"}],
+        ),
+    )
+
+    exit_code, stderr = _run_cli_expect_failure(
+        [
+            "session",
+            "run-eval",
+            "--candidate-input",
+            str(candidate_path),
+            "--seed",
+            "3",
+            "--replication-index",
+            "0",
+        ]
+        + common_argv
+    )
+
+    assert exit_code == EXIT_SESSION_ERROR
+    assert "did not echo the requested run identity" in stderr
+    for field_name in (
+        "era_id",
+        "candidate_id",
+        "seed",
+        "replication_index",
+        "intended_genotype",
+    ):
+        assert field_name in stderr
+    # The lied identities are named alongside the requested ones.
+    assert "era-other" in stderr
+    assert "cand-other" in stderr
+    # Fail closed: no observation appended, no eval-run record written, so the
+    # legitimate identity's dedup cell is never poisoned by the lie.
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert not observations_path.exists() or not (
+        observations_path.read_text(encoding="utf-8").strip()
+    )
+    eval_runs_dir = session_root / session_id / "eval_runs"
+    assert not eval_runs_dir.exists() or not any(eval_runs_dir.iterdir())
