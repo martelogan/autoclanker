@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -75,6 +76,36 @@ def _file_digest(path: Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+def _is_executable_file(path: Path) -> bool:
+    """Whether ``path``'s resolved regular-file target carries any exec bit.
+
+    ``os.stat`` follows symlinks, so a symlink-to-file reports the target's
+    mode — matching what ``shutil.copytree``'s ``copy2`` preserves in the
+    execution snapshot. A stat failure (broken link, race) reads as
+    non-executable, keeping the historical entry stream for such paths.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return bool(stat.S_IMODE(mode) & 0o111)
+
+
+def _file_digest_entry(logical: str, path: Path) -> str:
+    """Entry for a materialized regular file, exec-bit aware.
+
+    Non-executable files emit the exact historical
+    ``"{logical}:{_file_digest(path)}"`` stream (frozen-vector guarded);
+    an executable file appends an ``:exec`` marker so flipping the exec bit
+    — which ``copy2`` preserves in the copy-mode snapshot and which changes
+    what candidate code can run — drifts the locked contract.
+    """
+    entry = f"{logical}:{_file_digest(path)}"
+    if _is_executable_file(path):
+        return f"{entry}:exec"
+    return entry
+
+
 def _collect_tree_digest_entries(
     root: Path,
     *,
@@ -105,10 +136,17 @@ def _collect_tree_digest_entries(
     and must drift the digest. Directories with surviving children emit no
     entry of their own (their contents already pin them).
 
-    Trees without symlinks and without empty-materialized directories emit
-    the exact historical entry stream, keeping their digests byte-identical
-    (frozen-vector guarded), so existing locked contracts over such
-    surfaces are unaffected.
+    Regular files (including symlink-to-file targets) whose resolved mode
+    carries any executable bit append an ``:exec`` marker to their entry:
+    ``copy2`` preserves file permissions in the copy-mode snapshot, so
+    flipping the exec bit changes what candidate code can execute and must
+    drift the digest even when the file's bytes are unchanged.
+    Non-executable files emit no marker.
+
+    Trees without symlinks, without empty-materialized directories, and
+    without executable files emit the exact historical entry stream,
+    keeping their digests byte-identical (frozen-vector guarded), so
+    existing locked contracts over such surfaces are unaffected.
     """
     for candidate in sorted(root.rglob("*")):
         relative = candidate.relative_to(root)
@@ -134,7 +172,7 @@ def _collect_tree_digest_entries(
                     visited=visited,
                 )
             elif candidate.is_file():
-                entries.append(f"{logical}:{_file_digest(candidate)}")
+                entries.append(_file_digest_entry(logical, candidate))
             continue
         if candidate.is_dir():
             # R7-01: copytree materializes this directory even when nothing
@@ -147,7 +185,7 @@ def _collect_tree_digest_entries(
             ):
                 entries.append(f"{logical}:dir:empty")
             continue
-        entries.append(f"{logical}:{_file_digest(candidate)}")
+        entries.append(_file_digest_entry(logical, candidate))
 
 
 def _tree_digest(path: Path) -> str:
@@ -168,7 +206,13 @@ def _path_digest(path: Path | None, *, label: str) -> str:
         return _json_digest({"label": label, "state": "missing", "path": str(path)})
     if path.is_dir():
         return _tree_digest(path)
-    return _file_digest(path)
+    # A standalone file (e.g. eval_harness_path) is copy2'd with its mode
+    # preserved, so an executable one must drift the contract when the exec
+    # bit flips. Non-executable files keep the historical bare digest.
+    digest = _file_digest(path)
+    if _is_executable_file(path):
+        return f"{digest}:exec"
+    return digest
 
 
 def _git_root(path: Path | None) -> Path | None:

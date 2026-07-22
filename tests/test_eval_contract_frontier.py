@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 
 from contextlib import redirect_stderr, redirect_stdout
@@ -1718,6 +1719,119 @@ def test_r7_01_empty_dir_add_and_remove_drift_locked_contract(
     restored = capture_eval_contract(config, kind="fixture")
     assert compare_eval_contracts(locked, restored) == ()
     assert drift_status_for_contracts(locked, restored) == "locked"
+
+
+# Computed with the R8-04 exec-aware algorithm over the exact tree built in the
+# frozen-vector test below (the R6-01 symlink-free files plus one executable
+# file carrying an ``:exec`` marker). Trees containing executable files must
+# keep emitting this byte-identical digest forever.
+_R8_04_FROZEN_EXEC_TREE_DIGEST = (
+    "sha256:eb7c65f7296a256c8a8ef142e33e40851c64a69ce06d1c895545eddd4330be56"
+)
+
+
+def test_r8_04_exec_bit_tree_digest_frozen_vector(tmp_path: Path) -> None:
+    """R8-04 compatibility guard: an executable regular file contributes an
+    ``:exec`` marker on its entry, and the resulting digest — computed once at
+    fix time — must hold byte-for-byte. Modes are set explicitly so the vector
+    is independent of the host umask."""
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "a.txt").write_text("alpha\n", encoding="utf-8")
+    os.chmod(tree / "a.txt", 0o644)
+    (tree / "sub" / "b.txt").write_text("bravo\n", encoding="utf-8")
+    os.chmod(tree / "sub" / "b.txt", 0o644)
+    (tree / "run.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    os.chmod(tree / "run.sh", 0o755)
+
+    snapshot = capture_eval_contract(_benchmark_only_config(tree), kind="fixture")
+    assert snapshot.benchmark_tree_digest == _R8_04_FROZEN_EXEC_TREE_DIGEST
+
+
+def test_r8_04_exec_bit_flip_drifts_locked_tree_contract(tmp_path: Path) -> None:
+    """R8-04: the historical entry stream digested only a file's bytes, so
+    ``chmod +x`` on a benchmark script left the locked contract reporting
+    ``locked`` while the copy-mode snapshot — ``copy2`` preserves the mode —
+    materialized an executable candidate code could now run. Setting any exec
+    bit must drift the digest, clearing it must restore the locked contract
+    exactly, and byte-identical non-executable files keep the historical
+    entry stream."""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    script = bench / "run.sh"
+    script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    os.chmod(script, 0o644)
+
+    config = _benchmark_only_config(bench)
+    locked = capture_eval_contract(config, kind="fixture")
+
+    # Flipping on an exec bit — content byte-identical — drifts the contract.
+    os.chmod(script, 0o755)
+    executable = capture_eval_contract(config, kind="fixture")
+    assert "benchmark_tree_digest" in compare_eval_contracts(locked, executable)
+    assert drift_status_for_contracts(locked, executable) == "drifted"
+
+    # A single owner-exec bit (0o744) is enough — any of the 0o111 bits marks
+    # the file executable.
+    os.chmod(script, 0o744)
+    owner_exec = capture_eval_contract(config, kind="fixture")
+    assert owner_exec.benchmark_tree_digest == executable.benchmark_tree_digest
+
+    # Clearing every exec bit restores the locked contract exactly.
+    os.chmod(script, 0o644)
+    restored = capture_eval_contract(config, kind="fixture")
+    assert compare_eval_contracts(locked, restored) == ()
+    assert drift_status_for_contracts(locked, restored) == "locked"
+
+
+def test_r8_04_exec_bit_flip_drifts_standalone_eval_harness(tmp_path: Path) -> None:
+    """R8-04: the ``_path_digest`` single-file branch (a standalone
+    ``eval_harness_path``, digested with no logical prefix) was equally blind
+    to the exec bit. Flipping it must drift the harness digest, clearing it
+    must restore the locked contract."""
+    harness = tmp_path / "harness.py"
+    harness.write_text("print('run')\n", encoding="utf-8")
+    os.chmod(harness, 0o644)
+    config = ValidAdapterConfig(
+        kind="fixture",
+        mode="fixture",
+        session_root=".autoclanker",
+        metadata={"eval_harness_path": str(harness)},
+    )
+    locked = capture_eval_contract(config, kind="fixture")
+
+    os.chmod(harness, 0o755)
+    executable = capture_eval_contract(config, kind="fixture")
+    assert "eval_harness_digest" in compare_eval_contracts(locked, executable)
+    assert drift_status_for_contracts(locked, executable) == "drifted"
+
+    os.chmod(harness, 0o644)
+    restored = capture_eval_contract(config, kind="fixture")
+    assert compare_eval_contracts(locked, restored) == ()
+
+
+def test_r8_04_symlink_to_executable_file_exec_marked(tmp_path: Path) -> None:
+    """R8-04: a symlink whose file target is executable follows the symlink to
+    the target's mode (``os.stat`` follows links, matching ``copy2`` in the
+    execution snapshot), so flipping the exec bit on the target behind the
+    link must drift the locked contract."""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    target = tmp_path / "tool.sh"
+    target.write_text("#!/bin/sh\necho tool\n", encoding="utf-8")
+    os.chmod(target, 0o644)
+    (bench / "tool").symlink_to(target)
+
+    config = _benchmark_only_config(bench)
+    locked = capture_eval_contract(config, kind="fixture")
+
+    os.chmod(target, 0o755)
+    executable = capture_eval_contract(config, kind="fixture")
+    assert "benchmark_tree_digest" in compare_eval_contracts(locked, executable)
+
+    os.chmod(target, 0o644)
+    restored = capture_eval_contract(config, kind="fixture")
+    assert compare_eval_contracts(locked, restored) == ()
 
 
 def test_r6_02_run_eval_refuses_response_that_does_not_echo_request(
