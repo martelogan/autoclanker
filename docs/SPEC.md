@@ -569,10 +569,14 @@ must be explicit and optional tests must skip cleanly.
 
 ## 7. Robustness playbook
 
-These seven invariants are normative for every shipped package, present and
-future. They are encoded as the `M11` compliance-matrix family and enforced by
-`tests/test_robustness_playbook.py`; new subsystems must satisfy them from
-their first commit rather than retrofitting later.
+These eight invariants are normative for every shipped package, present and
+future. They are encoded as the `M11` compliance-matrix family. Invariants 1-7
+are enforced by `tests/test_robustness_playbook.py` (AST checks over the
+shipped trees plus self-contained behavioral re-assertions); invariant 8 is
+enforced by the session-CLI and eval-contract test modules
+(`tests/test_session_cli.py`, `tests/test_eval_contract_frontier.py`) that
+drive the identifier-sanitization paths directly. New subsystems must satisfy
+them from their first commit rather than retrofitting later.
 
 1. **Bounded subprocess timeouts.** Every subprocess execution in shipped
    packages runs under a bounded timeout; expiry maps to eval status `timeout`
@@ -625,3 +629,11 @@ their first commit rather than retrofitting later.
    matches a call site must be removed — the baseline only shrinks. The
    `missing_timeout` list in the same file is the fully-shrunk timeout
    ratchet and is locked empty.
+8. **Safe artifact identifiers.** Identifiers that name on-disk session
+   artifacts (`session_id` and `candidate_id`) are validated as single safe
+   path components; traversal, separator-bearing, or absolute ids are rejected
+   fail-closed with a validation error, so session artifacts can never escape
+   the configured session root. The rejection is enforced at session init and
+   again inside the store on every write, and the schemas pin a matching
+   pattern — a hostile or malformed id is refused before any path is derived
+   from it.

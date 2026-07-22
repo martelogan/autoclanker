@@ -6,23 +6,28 @@
   `autoclanker/bayes_layer/surrogate_feasibility.py`,
   `autoclanker/bayes_layer/config.py`, `configs/default_bayes_layer.yaml`,
   `autoclanker/bayes_layer/session_store.py`, `docs/SPEC.md`
-- All file:line citations verified against the tree at the time of writing
-  (branch `sota-followup`, after waves T0–T3 landed).
+- Code citations are anchored on stable symbols (function, class, and constant
+  names) rather than volatile line numbers, following the T4-006/T4-007
+  precedent. Written against the tree after waves T0–T3 landed and re-verified
+  by symbol against the current tree after audit waves R1–R4 landed — the R1–R3
+  fixes shifted this file's original line numbers, so the citations were
+  re-anchored on symbols to end that drift class. Every cited symbol was
+  confirmed present in the current tree.
 
 Priors currently decay by TIME and ERA only: `_prior_lookup`
-(`surrogate_objective.py:54-90`) multiplies each prior's precision by
+(`surrogate_objective.py`) multiplies each prior's precision by
 `per_eval_multiplier ** observation_count` and by
-`cross_era_transfer ** era_distance` (`configs/default_bayes_layer.yaml:19-22`
+`cross_era_transfer ** era_distance` (`configs/default_bayes_layer.yaml`
 carries the defaults) — never by disagreement with observed evidence. The V1
 audit (CL-01a) confirmed the resulting loophole: prior precision is unbounded
 while data precision is finite, so a sufficiently confident expert prior can
 override any amount of contradicting evidence. Wave T1 has since rebuilt both
 sides of that trade — the commit gate now fires from accumulated evidence
-against a registry-default incumbent (T1-007, `commit_policy.py:88-231`; the
+against a registry-default incumbent (T1-007, `commit_policy.py`; the
 first in-repo `recommended is True` assertion lives at
-`tests/test_modeling.py:1675-1677`), and observation noise is replicate-
+`tests/test_modeling.py`), and observation noise is replicate-
 informed instead of floored at 0.25 (T1-001, `_pooled_observation_noise` and
-`_observation_precision`, `surrogate_objective.py:318-371`). Evidence-gating
+`_observation_precision`, `surrogate_objective.py`). Evidence-gating
 the priors is the remaining closure: a misleading prior must lose influence
 in proportion to how strongly the data contradict it, and the discount must
 be a persisted artifact (the repo's "never silent" idiom). This is also the
@@ -44,16 +49,16 @@ Where, tied to current code:
 
 - `mu_prior_f`, `V_prior_f` come from the compiled spec: `spec.item.mean`
   and `max(spec.item.scale**2, _MIN_PRIOR_VARIANCE)` — exactly the
-  variance rule at `surrogate_objective.py:63` (`_MIN_PRIOR_VARIANCE = 0.05`
-  at `surrogate_objective.py:37`), aggregated across specs sharing a
+  variance rule at `surrogate_objective.py` (`_MIN_PRIOR_VARIANCE = 0.05`
+  at `surrogate_objective.py`), aggregated across specs sharing a
   `target_ref` the same way `_prior_lookup` already precision-weights them.
 - `delta_hat_f` is the precision-weighted mean of centered utilities
   (`utility_mean - baseline`) over aggregates whose encoded features contain
   `f` — the same iteration the exact backend's design-matrix loop performs
-  at `surrogate_objective.py:592-609`, reusing `iter_feature_memberships`
-  (`feature_encoder.py:239`).
+  at `surrogate_objective.py`, reusing `iter_feature_memberships`
+  (`feature_encoder.py`).
 - `s2_f = 1 / sum_a precision_a` over those aggregates, with `precision_a`
-  from `_observation_precision` (`surrogate_objective.py:344-371`) — i.e.
+  from `_observation_precision` (`surrogate_objective.py`) — i.e.
   the replicate-informed, pool-shrunk noise that T1-001 landed, not a flat
   floor.
 - `z_crit` defaults to 2.0; `eps` guards division by zero. The smooth
@@ -73,33 +78,33 @@ that today shows `prior_mean`/`prior_variance` per feature.
 hook lands in the fit functions:
 
 1. Exact backend: in `fit_objective_surrogate`
-   (`surrogate_objective.py:526`), after `aggregates` and `prior_lookup`
-   are built (`surrogate_objective.py:541-543`) and at the point the
+   (`surrogate_objective.py`), after `aggregates` and `prior_lookup`
+   are built (`surrogate_objective.py`) and at the point the
    per-feature prior precisions are assembled into `prior_precision_vector`
-   (`surrogate_objective.py:571-582`), compute `gamma` per feature from the
+   (`surrogate_objective.py`), compute `gamma` per feature from the
    aggregate memberships and scale the corresponding
    `prior_precision_vector` entries. `sigma2_pool` is already computed one
-   line below (`surrogate_objective.py:584-587`); the implementation hoists
+   line below (`surrogate_objective.py`); the implementation hoists
    it above the prior assembly so `s2_f` and the design loop share one
    estimate.
 2. Heuristic fallback backend: `_heuristic_fit_objective_surrogate`
-   (`surrogate_objective.py:394-509`) applies the same `gamma_f` to
+   (`surrogate_objective.py`) applies the same `gamma_f` to
    `prior_precision` in its posterior update
    (`posterior_precision = prior_precision + support / observation_noise`,
-   `surrogate_objective.py:470`). The V1 CL-02a constraint stands: the two
+   `surrogate_objective.py`). The V1 CL-02a constraint stands: the two
    backends must not diverge on discounting, and a shared helper computing
    `(delta_hat_f, s2_f, gamma_f)` per feature is the way to guarantee it.
 3. Feasibility mirror: `surrogate_feasibility.py` consumes its own
-   `_prior_lookup` (`surrogate_feasibility.py:49`) via
-   `_feature_prior_lookup` (`surrogate_feasibility.py:84`) into the update
-   at `surrogate_feasibility.py:138-143`
+   `_prior_lookup` (`surrogate_feasibility.py`) via
+   `_feature_prior_lookup` (`surrogate_feasibility.py`) into the update
+   at `surrogate_feasibility.py`
    (`posterior_precision = support + prior_precision`). The mirrored
    statistic is a Beta-binomial disagreement z on `aggregate.valid_rate`
    versus the prior-implied rate; it scales `prior_precision` the same way.
    Whether feasibility discounting ships in v1 or v2 is an open question
    (its statistic is less settled).
 4. Duplication rule: `_era_distance` is deliberately duplicated between
-   `surrogate_objective.py:43` and `surrogate_feasibility.py:38` with the
+   `surrogate_objective.py` and `surrogate_feasibility.py` with the
    CLAUDE.md lockstep note. The discount helper faces the same choice;
    decision: extract ONE shared helper into a neutral module (e.g.
    `feature_encoder.py` or a new `prior_evidence.py`) rather than
@@ -139,12 +144,12 @@ New session artifact `prior_evidence_report.json` — never silent:
   specs, so a flagged prior is traceable to the belief that authored it.
 - Wiring follows the established artifact pattern: filename key
   `prior_evidence_report` in `session_store.artifact_filenames`
-  (`configs/default_bayes_layer.yaml:106-130`) + a field on
-  `SessionArtifactConfig` (`config.py:165-189`) + write/load methods on
+  (`configs/default_bayes_layer.yaml`) + a field on
+  `SessionArtifactConfig` (`config.py`) + write/load methods on
   `FilesystemSessionStore`. Written by `handle_fit`, `handle_suggest`, and
   `handle_recommend_commit` alongside `posterior_summary`
-  (`cli_session.py:912`, `cli_session.py:1006`,
-  `cli_session.py:1296`).
+  (`cli_session.py`, `cli_session.py`,
+  `cli_session.py`).
 - Decision (flagged): `ObjectivePosterior` stays untouched in v1 to avoid
   churning pinned expectation JSONs (`tests/test_bayes_showcase.py`,
   `examples/live_exercises/bayes_complex/expected_outcome.json`) and the
@@ -166,7 +171,7 @@ beliefs:
 ```
 
 `PriorEvidencePolicyConfig` joins `BeliefCompilerConfig` in `config.py`;
-`load_bayes_layer_config` (`config.py:241`) raises on missing keys, so the
+`load_bayes_layer_config` (`config.py`) raises on missing keys, so the
 yaml and dataclass land in the same commit. Determinism: the discount is a
 pure function of the observations and the compiled bundle — same inputs,
 same `gamma` — safe for the required gate.
@@ -202,10 +207,10 @@ reality, not future work:
 
 | Interaction | Plan-time status | Current status |
 | --- | --- | --- |
-| CL-02a noise floor (`_MIN_OBSERVATION_NOISE = 0.25` clamping `s2_f`, deflating z) | implementation-blocking | RESOLVED by T1-001: `_pooled_observation_noise` + `_observation_precision` (`surrogate_objective.py:318-371`), floor now `observation_noise.floor: 1.0e-4` (`configs/default_bayes_layer.yaml:34-38`) |
-| CL-01a commit gate (fired only via prior override) | gate had never fired in-repo | RESOLVED by T1-007: gate is Phi of the joint-posterior contrast vs the registry-default incumbent (`commit_policy.py:88-231`, `predict_utility_contrast` at `surrogate_objective.py:879-930`); fires on evidence at `tests/test_modeling.py:1675-1677`. Discounting closes the remaining loophole from the other side: a misleading prior can no longer hold `predicted_gain` up against the data |
-| Replicate double-counting inflating `support` | not addressed | RESOLVED by T0-006: content-derived `run_id` dedup (`compute_run_id`, `eval_contract.py:399-425`) keeps aggregate counts honest |
-| Cross-era decay | composes | unchanged: `gamma_f` composes multiplicatively with `decay_factor` (`surrogate_objective.py:65-75`); order irrelevant |
+| CL-02a noise floor (`_MIN_OBSERVATION_NOISE = 0.25` clamping `s2_f`, deflating z) | implementation-blocking | RESOLVED by T1-001: `_pooled_observation_noise` + `_observation_precision` (`surrogate_objective.py`), floor now `observation_noise.floor: 1.0e-4` (`configs/default_bayes_layer.yaml`) |
+| CL-01a commit gate (fired only via prior override) | gate had never fired in-repo | RESOLVED by T1-007: gate is Phi of the joint-posterior contrast vs the registry-default incumbent (`commit_policy.py`, `predict_utility_contrast` at `surrogate_objective.py`); fires on evidence at `tests/test_modeling.py`. Discounting closes the remaining loophole from the other side: a misleading prior can no longer hold `predicted_gain` up against the data |
+| Replicate double-counting inflating `support` | not addressed | RESOLVED by T0-006: content-derived `run_id` dedup (`compute_run_id`, `eval_contract.py`) keeps aggregate counts honest |
+| Cross-era decay | composes | unchanged: `gamma_f` composes multiplicatively with `decay_factor` (`surrogate_objective.py`); order irrelevant |
 
 ## Compliance obligations
 
@@ -224,7 +229,7 @@ Implementation (not this RFC) must land together:
   (deviation: the plan said "section 4.5", which now names the commit
   policy — sections are never renumbered).
 - `test_runtime_prior_decay_and_observation_weight_shape_posteriors`
-  (`@covers("M2-002")`, `tests/test_modeling.py:987-988`) must keep
+  (`@covers("M2-002")`, `tests/test_modeling.py`) must keep
   passing: discounting defaults must not alter zero-observation posteriors
   (guaranteed by `gamma = 1` at zero support).
 - Pinned expectation files (`tests/test_bayes_showcase.py`,

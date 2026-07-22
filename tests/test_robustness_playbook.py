@@ -1,7 +1,9 @@
 """Institutional teeth for the robustness playbook (the M11 matrix family).
 
-SPEC.md section 7 makes seven invariants normative for every shipped package.
-This module is their enforcement point:
+SPEC.md section 7 makes eight invariants normative for every shipped package.
+This module is the enforcement point for invariants 1-7 (the eighth, M11-008
+safe artifact identifiers, is enforced by the session-CLI and eval-contract
+test modules that drive the sanitization paths directly):
 
 - M11-001/M11-002/M11-007 are structural AST checks over the shipped source
   trees, so a FUTURE subsystem that copies the old unbounded/non-atomic/

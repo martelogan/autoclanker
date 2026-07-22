@@ -9,18 +9,24 @@
   session root, new `session claim` / `session report` subcommands, plus a
   new `skills/fanout-executor` pack and executor drivers in pi-autoclanker
   (external repo)
-- All file:line citations below were verified against the tree at the time
-  of writing (branch `sota-followup`, after waves T0–T3 landed).
+- Code citations are anchored on stable symbols (function, class, and constant
+  names) rather than volatile line numbers, following the T4-006/T4-007
+  precedent. Written against the tree after waves T0–T3 landed and re-verified
+  by symbol against the current tree after audit waves R1–R4 landed — the R1–R3
+  fixes shifted this file's original line numbers onto unrelated code (and
+  moved the goalloop gate execution from a bare `subprocess.run` to the bounded
+  runner), so the citations were re-anchored on symbols to end that drift
+  class. Every cited symbol was confirmed present in the current tree.
 
 Asynchronous parallel Thompson sampling is near-lossless in regret
 (Kandasamy et al., arXiv:1705.09236), and since T1-006 the repo does not
 merely *compute* a 32-column posterior draw matrix per ranking
-(`_THOMPSON_DRAW_COUNT = 32`, `acquisition.py:28`; `_thompson_scores`,
-`acquisition.py:328-396`) — it already consumes one independent draw column
-per ranking slot (`_thompson_slot_selection`, `acquisition.py:399-428`), and
-slot order IS the returned ranking (`acquisition.py:689-692`, pinned by
+(`_THOMPSON_DRAW_COUNT = 32`, `acquisition.py`; `_thompson_scores`,
+`acquisition.py`) — it already consumes one independent draw column
+per ranking slot (`_thompson_slot_selection`, `acquisition.py`), and
+slot order IS the returned ranking (`acquisition.py`, pinned by
 `test_rank_candidates_uses_sampled_draw_order_for_thompson_selection`,
-`tests/test_modeling.py:1225`). Batch fan-out is therefore no longer latent
+`tests/test_modeling.py`). Batch fan-out is therefore no longer latent
 math: the top N of every ranking already IS a valid size-N asynchronous
 Thompson batch. What is missing is the surface around it — a batch verb that
 turns ranked slots into dispatchable work units, a ledger giving each unit a
@@ -32,28 +38,29 @@ The plan-era blockers for this RFC have all landed; this document records
 them as current reality rather than future work:
 
 - `run_id` exists and is content-derived: `compute_run_id`
-  (`eval_contract.py:399-424`) hashes
+  (`eval_contract.py`) hashes
   `(session_id, candidate_id, seed, replication_index, contract_digest)`;
-  execution dedups on it before running (`cli_session.py:484-493`) and
-  ingest dedups on it before appending (`cli_session.py:836-861`).
+  execution dedups on it before running (`cli_session.py`) and
+  ingest dedups on it before appending (`cli_session.py`).
   `eval_result.schema.json` already carries the optional `run_id` field
-  (line 50) with legacy payloads staying valid.
+  (the `"run_id"` property) with legacy payloads staying valid.
 - Observation appends are locked: `append_observation`
-  (`session_store.py:495-498`) goes through `locked_append_line`
-  (`atomic_io.py:114-126`), a single `write()` under a bounded exclusive
+  (`session_store.py`) goes through `locked_append_line`
+  (`atomic_io.py`), a single `write()` under a bounded exclusive
   `flock`, so parallel reporters cannot interleave JSONL lines.
 - The goalloop adapter honors isolation: gates run with
   `cwd=run_root` resolved from the execution context's workspace
-  (`_resolve_run_root`, `goalloop_loop.py:222-253`; `subprocess.run(...,
-  cwd=run_root, ...)` at `goalloop_loop.py:388-397`), or the observation
-  honestly records `isolation_mode: "none"` when no isolated workspace was
-  available.
+  (`_resolve_run_root`, `goalloop_loop.py`, whose result feeds the
+  `run_bounded_shell(..., cwd=run_root, ...)` call in `evaluate_candidate`;
+  the R3-01 bounded-runner change replaced the earlier bare `subprocess.run`
+  gate execution), or the observation honestly records `isolation_mode:
+  "none"` when no isolated workspace was available.
 
 ## Batch draw semantics
 
 `autoclanker session suggest --batch N` proposes N candidates for parallel
 evaluation. `N` must satisfy `1 <= N <= _THOMPSON_DRAW_COUNT` (32,
-`acquisition.py:28`); larger N raises `ValidationFailure` (exit 2) in v1 —
+`acquisition.py`); larger N raises `ValidationFailure` (exit 2) in v1 —
 capping is the resolution adopted for the plan's open question about N > 32,
 because raising the draw count changes every `sampled_*` value in pinned
 artifacts and 32 exceeds realistic executor counts.
@@ -63,17 +70,17 @@ than reinvented:
 
 - Slot `i` is decided by draw column `i` of the folded score matrix: the
   argmax over still-unclaimed candidates of `folded_scores[:, i]`
-  (`_thompson_slot_selection`, `acquisition.py:399-428`). This is
+  (`_thompson_slot_selection`, `acquisition.py`). This is
   finite-pool asynchronous Thompson sampling over the existing matrix.
 - Dedupe without replacement is already built in: each slot's winner is
-  removed from the remaining set (`acquisition.py:426`), so a batch never
+  removed from the remaining set (`acquisition.py`), so a batch never
   proposes the same candidate twice — which also guarantees distinct
   `run_id`s within a batch under a shared seed.
-- `rank_candidates` (`acquisition.py:492`) grows an optional
+- `rank_candidates` (`acquisition.py`) grows an optional
   `batch_slots: int | None = None` keyword. When set, the return gains a
   parallel `tuple[BatchSlot, ...]` projecting the first `batch_slots` ranked
   entries plus their draw columns (the internal
-  `slot_selection`/`column_by_index` mapping at `acquisition.py:575-582`,
+  `slot_selection`/`column_by_index` mapping at `acquisition.py`,
   currently discarded after ranking). The existing `RankedCandidate`
   ordering does not change — under Thompson selection it already IS slot
   order, and the pinned test above keeps it that way.
@@ -94,7 +101,7 @@ Batch determinism (resolving the plan's open question about a batch nonce):
 NO nonce is added. The Thompson seed is already posterior-salted — it hashes
 the era, backend, observation count, rounded posterior mean vector,
 covariance rows, and candidate ids (`_thompson_seed`,
-`acquisition.py:279-308`) — so any ingested observation re-rolls the draws,
+`acquisition.py`) — so any ingested observation re-rolls the draws,
 while a re-suggest with an unchanged posterior and pool reproposes the
 identical batch. For a dispatch ledger this idempotence is a feature, not a
 bug: re-running `suggest --batch` after a crash regenerates the same slots
@@ -109,7 +116,7 @@ new evidence — exactly the loop discipline `session next` already follows.
 The plan drafted this RFC before T0 landed and framed `run_id` as "T0
 defines it, this RFC consumes it". T0-006 has since landed, so this RFC
 consumes the shipped identity as-is. The exact formula
-(`compute_run_id`, `eval_contract.py:399-424`):
+(`compute_run_id`, `eval_contract.py`):
 
 ```python
 rendered = json.dumps(
@@ -145,15 +152,15 @@ Idempotency consequences the protocol inherits for free:
 
 - A crashed executor's retry cannot double-count: execution-side dedup
   returns the stored observation without re-running
-  (`cli_session.py:491-510`), and ingest-side dedup returns
+  (`cli_session.py`), and ingest-side dedup returns
   `deduplicated: true` without appending. Both paths route the membership
   check and the append through one atomic operation under the
   observations-file advisory lock
-  (`append_observation_if_absent`, `session_store.py:508`), so two
+  (`append_observation_if_absent`, `session_store.py`), so two
   executors racing the same `run_id` can never both append.
 - Ingest always recomputes the identity from the result's own fields, with
   the sentinel digest `"none"` when no contract is attached
-  (`cli_session.py:889-915`). Results arriving without a `run_id` (legacy
+  (`cli_session.py`). Results arriving without a `run_id` (legacy
   executors) have it stamped from that recomputation; a caller-supplied
   `run_id` that disagrees with it is rejected fail-closed — a caller key is
   never adopted as observation identity.
@@ -174,7 +181,7 @@ Idempotency consequences the protocol inherits for free:
 `.autoclanker/<session_id>/dispatch/<era_id>/<digest>.json`, where
 `<digest>` is the hex portion of the slot's `run_id` (already a safe single
 path component; the `sha256:` prefix is stripped for the filename). Ledger
-entries are written with `atomic_write_text` (`atomic_io.py:42-68`) and are
+entries are written with `atomic_write_text` (`atomic_io.py`) and are
 create-only for `status: "proposed"`: an entry that has progressed past
 `proposed` is never overwritten by a re-suggest.
 
@@ -201,7 +208,7 @@ to `events` as `{"event", "at", "actor"}` — recorded, never silent (the
 provenance discipline T0-016 established for history and audit events).
 
 New subcommands, registered in `register_session_commands`
-(`cli_session.py:1466`):
+(`cli_session.py`):
 
 - `session claim --session-id S --run-id R --executor-id E
   [--stale-after SEC] [--steal]` — atomic claim via
@@ -217,7 +224,7 @@ New subcommands, registered in `register_session_commands`
   result payload must carry `run_id == R` (mismatch is `ValidationFailure`,
   exit 2), then the FULL `handle_ingest_eval` path runs unchanged: era
   check, stored-contract comparison, live-surface re-verification, and
-  run_id dedup (`cli_session.py:807-869`). On success the ledger entry
+  run_id dedup (`cli_session.py`). On success the ledger entry
   flips to `done` with a `report` event naming the executor.
 
 Crash semantics:
@@ -229,7 +236,7 @@ Crash semantics:
   its retry (or the thief's evaluation) reports the same measurement
   identity, run_id dedup makes the duplicate a no-op.
 - Duplicate reports for one run_id: first-write-wins, inherited from the
-  landed ingest dedup (`cli_session.py:854-861`) — the second report
+  landed ingest dedup (`cli_session.py`) — the second report
   returns `deduplicated: true` rather than failing, matching the shipped
   idempotent posture (the plan drafted this as a hard `SessionFailure`; the
   landed semantics are gentler and correct for at-least-once executors).
@@ -247,32 +254,32 @@ Crash semantics:
 The plan listed two mandatory prerequisites here; both have landed and are
 recorded as reality, not obligations:
 
-- JSONL append safety: `append_observation` (`session_store.py:495-498`)
+- JSONL append safety: `append_observation` (`session_store.py`)
   performs a single-`write()` append under a bounded exclusive advisory
-  lock (`locked_append_line`, `atomic_io.py:114-126`), so parallel
+  lock (`locked_append_line`, `atomic_io.py`), so parallel
   `session report` processes serialize cleanly. The plan's cited gap (a
   bare `open('a')`) was closed by T0-001.
-- `eval_result.schema.json` already declares optional `run_id` (line 50)
-  under `additionalProperties: false` (line 6); legacy results without it
-  remain valid and have identities derived at ingest.
+- `eval_result.schema.json` already declares optional `run_id` (the
+  `"run_id"` property) under top-level `additionalProperties: false`; legacy
+  results without it remain valid and have identities derived at ingest.
 
 What remains for the implementation:
 
 - Claim atomicity uses `O_CREAT | O_EXCL`, which is atomic on local POSIX
   filesystems (the repo's advisory-locking precedent is `fcntl.flock`, in
-  `atomic_io.py:71-87` and the measurement lease at
-  `eval_contract.py:563-571`; `O_EXCL` extends that toolbox for
+  `atomic_io.py` and the measurement lease at
+  `eval_contract.py`; `O_EXCL` extends that toolbox for
   create-once semantics). NFS caveats are documented in the skill pack, not
   papered over.
 - Ledger mutations (status flips, event appends) read-modify-write the
-  entry under a `locked_file` sidecar lock (`atomic_io.py:90-111`) and
+  entry under a `locked_file` sidecar lock (`atomic_io.py`) and
   write via `atomic_write_text`, so concurrent claim/report/steal on one
   entry serialize.
 - Parallel executors evaluating goalloop candidates MUST run under a
   snapshot mode that yields an isolated workspace (`git_worktree` or
-  `copy`, `isolated_execution_workspace`, `eval_contract.py:604-676`);
+  `copy`, `isolated_execution_workspace`, `eval_contract.py`);
   otherwise the adapter runs in the live loop root and records
-  `isolation_mode: "none"` (`goalloop_loop.py:237-253`). The observation's
+  `isolation_mode: "none"` (`goalloop_loop.py`). The observation's
   `execution_metadata` makes an unsafe parallel run detectable after the
   fact; the executor skill instructs drivers to treat `isolation_mode:
   "none"` under fan-out as a hard error.
@@ -282,14 +289,14 @@ What remains for the implementation:
 Ingest-time contract comparison remains the single trust gate:
 `handle_ingest_eval` rejects results whose attached contract mismatches the
 locked contract on any of the five compared fields and re-verifies the LIVE
-surface before accepting (`cli_session.py:816-835`;
-`compare_eval_contracts`, `eval_contract.py:427-441`;
-`_require_unchanged_eval_surface`, `cli_session.py:438-450`). `session
+surface before accepting (`cli_session.py`;
+`compare_eval_contracts`, `eval_contract.py`;
+`_require_unchanged_eval_surface`, `cli_session.py`). `session
 report` goes through that path unchanged — a drifted executor workspace
 produces a mismatched contract and is refused, no matter what the ledger
 says. Execution-side verbs hold the same line: `run-eval`/`next` re-verify
-before executing (`cli_session.py:479-483`), and `run-frontier` performs
-one batch-level check (`cli_session.py:1102-1110`).
+before executing (`cli_session.py`), and `run-frontier` performs
+one batch-level check (`cli_session.py`).
 
 ## Landing zones (autoclanker vs goalloop vs pi-autoclanker)
 
@@ -298,10 +305,10 @@ one batch-level check (`cli_session.py:1102-1110`).
   `session claim` / `session report`, and ledger event plumbing. No schema
   change remains (run_id landed with T0-006). Neither new subcommand takes
   a local `--output` flag, so `_LOCAL_OUTPUT_COMMAND_PREFIXES`
-  (`autoclanker/cli.py:37-46`) is unaffected — noted because any future
+  (`autoclanker/cli.py`) is unaffected — noted because any future
   local `--output` on them must be listed there.
 - goalloop: NOTHING. The plan's hard blocker (adapter running gates in the
-  live loop root) was fixed by T0-014 (`goalloop_loop.py:222-253`); the
+  live loop root) was fixed by T0-014 (`goalloop_loop.py`); the
   goalloop package needs no fan-out changes.
 - pi-autoclanker (external repo): the executor drivers — a loop that
   `claim`s a run, evaluates in its own workspace (its `goalloop_*` tool
@@ -311,10 +318,10 @@ one batch-level check (`cli_session.py:1102-1110`).
 - Claude Code executors: a new `skills/fanout-executor/SKILL.md` pack
   documenting the claim -> evaluate -> report loop, lease discipline, and
   the `isolation_mode` hard-error rule. Git-worktree executors reuse
-  `isolated_execution_workspace` (`eval_contract.py:604-676`) rather than
+  `isolated_execution_workspace` (`eval_contract.py`) rather than
   inventing their own snapshotting.
 
-`session run-frontier` (`handle_run_frontier`, `cli_session.py:1088-1139`)
+`session run-frontier` (`handle_run_frontier`, `cli_session.py`)
 stays what it is: a serial local convenience that executes candidates
 in-process. Batch suggest PROPOSES and ledgers; run-frontier EXECUTES
 locally; they do not merge (the plan's open question 8, resolved as
@@ -340,10 +347,10 @@ Implementation (not this RFC) must land together:
   (filename-mapped; concurrency tests drive two claimants
   in-process — deterministic, no sleeps against wall-clock races).
 - `docs/SPEC.md` section 3 gains the claim/report interface as a new
-  subsection (after `3.8 Generic adapter protocol`, `docs/SPEC.md:388`);
+  subsection (after `3.8 Generic adapter protocol`, `docs/SPEC.md`);
   SPEC is normative, so the state machine above lands there verbatim.
 - `docs/INTEGRATIONS.md` section 10 ("Headless supervisors and wrappers",
-  `docs/INTEGRATIONS.md:235`) and `docs/HOST_ADAPTERS.md` gain the executor
+  `docs/INTEGRATIONS.md`) and `docs/HOST_ADAPTERS.md` gain the executor
   protocol; both files are doc-sync-pinned, so prose is EXTENDED, never
   reworded.
 - New `skills/fanout-executor` pack (skill/CLI sync rule: it documents the
@@ -360,9 +367,9 @@ Implementation (not this RFC) must land together:
 
 | Plan-time dependency | Status on this tree |
 | --- | --- |
-| T0 run_id idempotency ("claim/report identity and duplicate-report rejection are defined there") | RESOLVED by T0-006: `compute_run_id` (`eval_contract.py:399-424`), dual-sided dedup (`cli_session.py:484-493`, `cli_session.py:836-861`), schema field landed (`eval_result.schema.json:50`). |
-| T0/T1 goalloop adapter isolation fix ("gates run in the live loop root — parallel evals collide") | RESOLVED by T0-014: `_resolve_run_root` (`goalloop_loop.py:222-253`) runs gates in the provided workspace or records `isolation_mode: "none"` honestly. |
-| Unlocked observation appends ("bare open('a')") | RESOLVED by T0-001: `locked_append_line` (`atomic_io.py:114-126`) under `append_observation` (`session_store.py:495-498`). |
+| T0 run_id idempotency ("claim/report identity and duplicate-report rejection are defined there") | RESOLVED by T0-006: `compute_run_id` (`eval_contract.py`), dual-sided dedup (`cli_session.py`, `cli_session.py`), schema field landed (`eval_result.schema.json`). |
+| T0/T1 goalloop adapter isolation fix ("gates run in the live loop root — parallel evals collide") | RESOLVED by T0-014: `_resolve_run_root` (`goalloop_loop.py`) runs gates in the provided workspace or records `isolation_mode: "none"` honestly. |
+| Unlocked observation appends ("bare open('a')") | RESOLVED by T0-001: `locked_append_line` (`atomic_io.py`) under `append_observation` (`session_store.py`). |
 | T4-003 (soft: replicate slots occupy `floor(replication.fraction * N)` of each batch once racing exists) | Still soft and still the plan: RFC T4-003's open question 3 defers the reservation rule to this RFC's implementation; adopt it once both land. |
 
 ## Open questions
