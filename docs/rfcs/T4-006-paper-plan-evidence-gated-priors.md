@@ -73,7 +73,7 @@ then-open fixes; those fixes landed in T0/T1, so their rows are now runnable
 | E5 | C3 | Noise-calibrated posterior coverage: replicate-informed noise (T1-001) + epistemic predictive variance (T1-002) vs empirical coverage on fixture replicates | runnable now | — (was CL-02a/b; RESOLVED by T1-001/T1-002) |
 | E6 | C1b | Run-eval lock enforcement: mutate the benchmark surface mid-session, demonstrate refusal-before-execution and the `relock-contract` provenance path | runnable now | — (was CL-06b; RESOLVED by T0-009/T0-010) |
 | E7 | C2 (defense half) | Discounting regret curves: E1's injection with `prior_evidence_policy` enabled — regret with discounting vs without, plus `flag: misleading` detection latency (observations until flagged) | blocked | T4-002 implementation (M2-007) |
-| E8 | C1 + C3 (strengthener) | Hidden-outcome holdout gates + deterministic CUSUM drift monitoring on `observations.jsonl` | blocked | T4-001 implementation (M10-009, M4-011) |
+| E8 | C1 + C3 (strengthener) | Hidden-outcome holdout gates + deterministic CUSUM drift monitoring on `observations.jsonl` | blocked | T4-001 implementation (M10-010, M4-011) |
 
 Experiment scripts land under `examples/` (or the live-exercise lane), never
 in the default pytest lane — the required gate stays deterministic and

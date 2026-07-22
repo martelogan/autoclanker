@@ -615,16 +615,16 @@ must be explicit and optional tests must skip cleanly.
 
 ## 7. Robustness playbook
 
-These nine invariants are normative for every shipped package, present and
+These eleven invariants are normative for every shipped package, present and
 future. They are encoded as the `M11` compliance-matrix family. Invariants 1-7
 are enforced by `tests/test_robustness_playbook.py` (AST checks over the
-shipped trees plus self-contained behavioral re-assertions); invariants 8 and
-9 are enforced by the session-CLI, eval-contract, encoder, and adapter test
+shipped trees plus self-contained behavioral re-assertions); invariants 8-11
+are enforced by the session-CLI, eval-contract, encoder, and adapter test
 modules (`tests/test_session_cli.py`, `tests/test_eval_contract_frontier.py`,
 `tests/test_feature_encoder.py`, `tests/test_adapter_protocols.py`) that
-drive the identifier-sanitization and genotype-boundary paths directly. New
-subsystems must satisfy them from their first commit rather than
-retrofitting later.
+drive the identifier-sanitization, genotype-boundary, and observation/manifest
+concurrency paths directly. New subsystems must satisfy them from their first
+commit rather than retrofitting later.
 
 1. **Bounded subprocess timeouts.** Every subprocess execution in shipped
    packages runs under a bounded timeout; expiry maps to eval status `timeout`
@@ -699,3 +699,19 @@ retrofitting later.
    raises an adapter failure before any environment or settings map is
    built. Belief member and scope lists are exempt by design — a belief may
    legitimately reference several states of one gene.
+10. **Era-gated observation appends.** Observation appends re-read the session
+    manifest under the same write lock that serializes forced re-init's
+    evidence archival and fresh-manifest install, so an eval in flight across
+    `session init --force` is refused fail-closed rather than appending a
+    previous era's observation into the re-initialized session; era-mismatched
+    rows encountered at read are quarantined with reason `era_mismatch` rather
+    than surfaced as current-era evidence.
+11. **Atomic manifest-mutating installs.** Manifest-mutating installs
+    (apply-beliefs' compiled-priors install and relock-contract's contract
+    flip) are single critical sections under the session's observations write
+    lock: the manifest is re-read inside the lock shared with forced re-init's
+    archival and fresh-manifest install, the install fails closed when the
+    session was re-initialized mid-flight (a changed era or preview digest),
+    writing nothing, and a permitted install applies its field flips to the
+    freshly re-read manifest — never a stale pre-lock snapshot — so an
+    in-flight apply or relock can never silently undo a forced re-init.

@@ -270,12 +270,14 @@ Worked stability table — which locks survive which steps:
 Implementation (not this RFC) must land the following together, per the
 compliance-matrix coupling rules in `CLAUDE.md`:
 
-- New matrix ID `M10-009` — "goalloop honors holdout gate splits: `gate`
+- New matrix ID `M10-010` — "goalloop honors holdout gate splits: `gate`
   and the handoff surface run only visible gates, the goalloop adapter
   never folds holdout results into optimizer-visible metrics, and `goal`
   runs both sets and records a `holdout_check` history event." (Deviation
   from the plan document: it proposed M10-005, which was since taken by
-  T2-005 referent pinning; the M10 family currently ends at M10-008.)
+  T2-005 referent pinning; M10-009 was subsequently taken by S8
+  standalone-distribution packaging, so the M10 family currently ends at
+  M10-009.)
 - New matrix ID `M4-011` — "A deterministic observation drift report is
   computed and persisted as a session artifact, and commit recommendations
   surface `drift_suspected` per the configured monitoring policy."
