@@ -3332,6 +3332,166 @@ def test_goal_recheck_blocks_a_tracker_hand_edited_during_gates_r5_01(
     assert events[-1]["reason"] == "tracker hand-edited while gates ran"
 
 
+@covers("M10-005")
+def test_lock_pin_files_symlink_honesty_r7_02(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Pins used to be keyed on the RESOLVED target of the operator-supplied
+    # path: `lock --pin-files gate.sh` with gate.sh -> gate-v1.sh silently
+    # recorded a pin on gate-v1.sh, so retargeting the symlink to an exit-0
+    # script later swapped the executed gate with pins.drifted still empty.
+    # Pins now key on the operator-supplied name (lexically normalized) and
+    # symlinked pins fail closed at lock time; concrete-file pins keep their
+    # old keys bit-for-bit (the frozen digest-vector test
+    # test_pins_join_the_contract_digest_only_when_set proves digests too).
+    root = tmp_path / "loop"
+    _init_loop(root, gates=("./gate.sh",))
+    (root / "gate-v1.sh").write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    (root / "gate-v1.sh").chmod(0o755)
+    (root / "gate.sh").symlink_to("gate-v1.sh")
+    _write_tracker(root, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+
+    # Refused at lock time: exit 2, the error names the symlink and its
+    # target and points the operator at the concrete file; nothing written.
+    assert goalloop_main(["lock", "--pin-files", "gate.sh", "--root", str(root)]) == 2
+    error = capsys.readouterr().err
+    assert "'gate.sh'" in error
+    assert "gate-v1.sh" in error
+    assert "pin the concrete target file" in error
+    assert "pins:" not in (root / "goalloop.charter.md").read_text(encoding="utf-8")
+
+    # A pin path that merely traverses a symlinked directory is refused the
+    # same way, naming the symlinked component.
+    (root / "real").mkdir()
+    (root / "real" / "check.sh").write_text("exit 0\n", encoding="utf-8")
+    (root / "alias").symlink_to("real")
+    assert (
+        goalloop_main(["lock", "--pin-files", "alias/check.sh", "--root", str(root)])
+        == 2
+    )
+    error = capsys.readouterr().err
+    assert "'alias'" in error
+    assert "pin the concrete target file" in error
+
+    # Pinning the concrete target works, keyed on the operator name with `.`
+    # segments lexically normalized — the identical key the resolve-based
+    # code produced for concrete files, so no locked charter drifts.
+    assert (
+        goalloop_main(["lock", "--pin-files", "./gate-v1.sh", "--root", str(root)]) == 0
+    )
+    payload = _last_json(capsys)
+    expected_sha = hashlib.sha256((root / "gate-v1.sh").read_bytes()).hexdigest()
+    assert payload["pins"] == {"gate-v1.sh": expected_sha}
+
+    # Post-lock, a pinned concrete file swapped for an IN-ROOT symlink with
+    # byte-identical target is still drift (actual: null): the referent
+    # changed, and a symlink could never have been legitimately pinned.
+    (root / "copy.sh").write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    (root / "gate-v1.sh").unlink()
+    (root / "gate-v1.sh").symlink_to("copy.sh")
+    assert goalloop_main(["goal", "--root", str(root)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "pinned file drifted"
+    assert payload["pins"][0]["path"] == "gate-v1.sh"
+    assert payload["pins"][0]["expected"] == expected_sha
+    assert payload["pins"][0]["actual"] is None
+
+
+@covers("M10-001")
+def test_goal_recheck_blocks_mid_gate_charter_and_pin_drift_r7_03(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The post-gate recheck used to reuse the PRE-gate charter snapshot: a
+    # gate that rewrote the charter while gates ran was certified "goal met"
+    # with the stale locked digest recorded in history, and mid-gate pin
+    # drift was invisible too. The recheck now reloads the charter fresh
+    # under the loop lock and fails closed on charter unparseability,
+    # contract drift, and pin drift.
+
+    # A gate that rewrites the charter's name: fresh digest != locked digest.
+    drifted = tmp_path / "drifted"
+    _init_loop(drifted, gates=("cp charter-after.md goalloop.charter.md",))
+    charter_path = drifted / "goalloop.charter.md"
+    (drifted / "charter-after.md").write_text(
+        charter_path.read_text(encoding="utf-8").replace(
+            "name: demo\n", "name: hijacked\n"
+        ),
+        encoding="utf-8",
+    )
+    _write_tracker(drifted, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(drifted)]) == 3
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["reason"] == "contract drifted while gates ran"
+    assert "changed while the gates ran" in payload["next"]
+    # The gate itself passed — its results stay visible for diagnosis.
+    assert payload["results"][0]["exit_code"] == 0
+    events = _history_events(drifted)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["ok"] is False
+    assert events[-1]["reason"] == "contract drifted while gates ran"
+
+    # A gate that corrupts the charter: fail-closed block, never "goal met".
+    corrupted = tmp_path / "corrupted"
+    _init_loop(corrupted, gates=("printf 'garbage' > goalloop.charter.md",))
+    _write_tracker(corrupted, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(corrupted)]) == 3
+    assert _last_json(capsys)["reason"] == "charter unparseable after gates ran"
+    assert (
+        _history_events(corrupted)[-1]["reason"]
+        == "charter unparseable after gates ran"
+    )
+
+    # A gate that guts a pinned file: pin drift is re-checked from fresh
+    # disk state after gates pass, not only before they run.
+    pinned = tmp_path / "pinned"
+    _init_loop(pinned, gates=("printf 'exit 0' > check.sh",))
+    (pinned / "check.sh").write_text("exit 1\n", encoding="utf-8")
+    _write_tracker(pinned, ["| A-01 | first | check | done | |"])
+    assert (
+        goalloop_main(["lock", "--pin-files", "check.sh", "--root", str(pinned)]) == 0
+    )
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(pinned)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "pinned file drifted while gates ran"
+    assert (
+        _history_events(pinned)[-1]["reason"] == "pinned file drifted while gates ran"
+    )
+
+    # Even a mid-gate re-lock cannot smuggle policy past the recheck: the
+    # tracker-lock and audit rechecks are driven by the FRESH charter, so a
+    # gate that enables an auditor and re-locks (no drift, digests match)
+    # still blocks on the unconverged audit the stale snapshot never had.
+    relocked = tmp_path / "relocked"
+    _init_loop(
+        relocked,
+        gates=(
+            "cp charter-audited.md goalloop.charter.md && "
+            f'"{sys.executable}" -m goalloop.cli lock --root .',
+        ),
+    )
+    audited_charter = (relocked / "goalloop.charter.md").read_text(encoding="utf-8")
+    (relocked / "charter-audited.md").write_text(
+        audited_charter.replace(
+            "name: demo\n",
+            "name: demo\naudit:\n  auditor: codex exec\n  max_rounds: 3\n",
+        ),
+        encoding="utf-8",
+    )
+    _write_tracker(relocked, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(relocked)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "audit unconverged after gates ran"
+    assert (
+        _history_events(relocked)[-1]["reason"] == "audit unconverged after gates ran"
+    )
+
+
 @covers("M11-002")
 def test_repair_apply_locks_before_reading_r5_04(
     tmp_path: Path,

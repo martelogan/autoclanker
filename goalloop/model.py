@@ -460,17 +460,24 @@ def write_charter_pins(paths: LoopPaths, pins: Mapping[str, str] | None) -> None
 def pin_drift(charter: Charter, paths: LoopPaths) -> list[dict[str, str | None]]:
     """Pinned files whose bytes no longer match the charter's recorded hashes.
 
+    Pins are checked at the operator-named path, never at a resolved alias.
     Each entry is ``{"path", "expected", "actual"}`` where ``actual`` is
-    ``None`` when the file is missing — or when its resolution escapes the
-    loop root (a pinned path swapped for an escaping symlink is drift even if
-    the target bytes match: the referent changed, fail-closed).
+    ``None`` when the named file is missing — or when the named path is (or
+    traverses) a symlink: a pin certifies a concrete file (lock refuses to
+    create symlinked pins), so a pinned name that has become an indirection
+    is drift even if the current target bytes match — the referent changed,
+    fail-closed. Escaping symlinks are only the special case of that rule.
     """
     drifted: list[dict[str, str | None]] = []
     root = paths.root.resolve()
     for path, expected in charter.pins:
-        candidate = (root / path).resolve()
+        candidate = root / PurePosixPath(path)
         actual: str | None = None
-        if candidate.is_relative_to(root) and candidate.is_file():
+        if (
+            candidate.is_file()
+            and not candidate.is_symlink()
+            and candidate.resolve() == candidate
+        ):
             actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
         if actual != expected:
             drifted.append({"path": path, "expected": expected, "actual": actual})

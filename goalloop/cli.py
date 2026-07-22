@@ -27,7 +27,7 @@ import sys
 
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Final, cast
 
 from goalloop.model import (
@@ -204,10 +204,16 @@ def _contract_state(charter: Charter, paths: LoopPaths) -> dict[str, Any]:
 def _hashed_pins(paths: LoopPaths, pin_files: list[str]) -> dict[str, str]:
     """Hash `--pin-files` arguments into a {root-relative path: sha256} map.
 
-    Paths resolve against the loop root and must stay inside it: absolute
-    paths, escapes (`..` or symlinks out of the root), and missing files are
-    validation errors naming the offending path — a pin the loop root does
-    not contain could never be checked at goal time.
+    Pins are keyed on the operator-supplied name, lexically normalized —
+    NEVER on its filesystem resolution: keying on a resolved target would
+    record a pin the operator never named, so retargeting the named symlink
+    afterwards swapped the guarded referent without any pin drift. Absolute
+    paths and ``..`` segments are rejected outright, missing files are
+    validation errors, and a pin path that is (or traverses) a symlink fails
+    closed at lock time naming the symlink: a byte pin certifies a concrete
+    file, so the operator must pin the symlink's target instead. For plain
+    concrete-file pins the lexical key is identical to the old resolved key,
+    keeping existing charters' pins and digests bit-for-bit unchanged.
     """
     root = paths.root.resolve()
     pins: dict[str, str] = {}
@@ -216,16 +222,33 @@ def _hashed_pins(paths: LoopPaths, pin_files: list[str]) -> dict[str, str]:
             raise ValueError(
                 f"Pin path {raw!r} must be loop-root-relative, not absolute."
             )
-        resolved = (root / raw).resolve()
-        if not resolved.is_relative_to(root):
-            raise ValueError(f"Pin path {raw!r} escapes the loop root {root}.")
-        if not resolved.is_file():
+        # Lexical normalization only: PurePosixPath drops `.` segments and
+        # duplicate slashes; `..` is rejected, never collapsed.
+        parts = PurePosixPath(raw).parts
+        if not parts or ".." in parts:
+            raise ValueError(
+                f"Pin path {raw!r} escapes the loop root {root}: '..' "
+                "segments (and empty paths) are rejected."
+            )
+        probe = root
+        for part in parts:
+            probe = probe / part
+            if probe.is_symlink():
+                raise ValueError(
+                    f"Pin path {raw!r} is (or traverses) the symlink "
+                    f"{probe.relative_to(root).as_posix()!r} -> "
+                    f"{probe.readlink()}; goalloop refuses symlinked pins — "
+                    "pin the concrete target file instead."
+                )
+        candidate = root / PurePosixPath(*parts)
+        if not candidate.is_file():
             raise ValueError(
                 f"Pin path {raw!r} does not exist under the loop root "
                 "(or is not a regular file)."
             )
-        relative = resolved.relative_to(root).as_posix()
-        pins[relative] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        pins[PurePosixPath(*parts).as_posix()] = hashlib.sha256(
+            candidate.read_bytes()
+        ).hexdigest()
     return pins
 
 
@@ -432,22 +455,35 @@ def run_gate(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def _post_gate_recheck(charter: Charter, paths: LoopPaths) -> str | None:
+def _post_gate_recheck(paths: LoopPaths) -> str | None:
     """Name the loop-state regression that appeared while the gates ran, if any.
 
     ``run_goal`` checks its verdict inputs BEFORE running gates, but gates are
     arbitrary shell commands running OUTSIDE the loop lock (they may
     legitimately invoke goalloop verbs, which take it): a gate or a concurrent
-    writer can add a pending row, empty or corrupt the tracker, hand-edit a
-    locked tracker, or un-converge the audit while they run. Called under the
-    loop lock after all gates pass, this re-reads every verdict input from
-    fresh disk state and returns the blocking reason — or ``None`` when the
-    pre-gate verdict inputs still hold and "goal met" may be recorded.
+    writer can rewrite or corrupt the charter, drift a pinned file, add a
+    pending row, empty or corrupt the tracker, hand-edit a locked tracker, or
+    un-converge the audit while they run. Called under the loop lock after all
+    gates pass, this re-reads every verdict input — the charter itself
+    included, so the tracker-lock and audit rechecks run against the FRESH
+    contract, never the pre-gate snapshot — from fresh disk state and returns
+    the blocking reason — or ``None`` when the pre-gate verdict inputs still
+    hold and "goal met" may be recorded.
     """
-    if charter.tracker_locked:
-        events, _ = load_history_events(paths)
-        if last_tracker_digest(events) != tracker_file_digest(paths):
-            return "tracker hand-edited while gates ran"
+    try:
+        charter = load_charter(paths)
+    except ValueError:
+        return "charter unparseable after gates ran"
+    events, _ = load_history_events(paths)
+    locked = locked_digest_from_events(events)
+    if locked is not None and locked != contract_digest(charter):
+        return "contract drifted while gates ran"
+    if pin_drift(charter, paths):
+        return "pinned file drifted while gates ran"
+    if charter.tracker_locked and (
+        last_tracker_digest(events) != tracker_file_digest(paths)
+    ):
+        return "tracker hand-edited while gates ran"
     try:
         rows = load_requirements(paths)
     except ValueError:
@@ -642,7 +678,7 @@ def run_goal(args: argparse.Namespace) -> int:
     # pending row would still read "goal met" (TOCTOU). The recheck-or-record
     # step holds the lock so no concurrent writer can slip between them.
     with loop_lock(paths):
-        block_reason = _post_gate_recheck(charter, paths)
+        block_reason = _post_gate_recheck(paths)
         if block_reason is None:
             append_history(
                 paths,
