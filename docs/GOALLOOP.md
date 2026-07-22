@@ -28,7 +28,7 @@ the release checklist (including the PyPI name-availability caveat) is in
 | `goalloop.charter.md` | The goal definition: YAML frontmatter (`name`, `gates`, optional top-level `gate_timeout_sec` — a positive integer per-gate wall-clock budget in seconds — optional top-level `pins` — a mapping of loop-root-relative POSIX path → 64-char lowercase sha256 hex of the file bytes, normally written by `goalloop lock --pin-files` — optional top-level `tracker_locked: true` enabling the opt-in tracker lock (below), and optional `audit: {auditor, max_rounds, convergence, countersign, notes}`) plus an Outcome / Evidence / Scope bounds / Stop conditions body. Unknown audit keys are a validation error — a typo must never silently weaken the audit policy — malformed pins (non-mapping, empty mapping, absolute or `..` paths, non-hex values) fail closed the same way, and a non-boolean `tracker_locked` is rejected too. |
 | `goalloop.tracker.md` | Single source of execution state: wave-grouped requirement rows `| ID | Requirement | Verify | Status | Notes |`. IDs must match `<WAVE>-<NUMBER>` (uppercase wave token with optional trailing digits, dash, digits — e.g. `A-01`, `B2-03`, `R1-02`); malformed IDs are a hard error, never silently skipped, and `R<N>` waves are reserved for audit ingestion. Status vocabulary: `todo`, `doing`, `done`, `blocked`, `dropped` (dropped requires a reason in Notes). Duplicate IDs are rejected. Mutate rows either by hand or through the `goalloop row` verbs (which validate cells and record stamped provenance events); under the opt-in tracker lock, the verbs are the only mutation surface that keeps `goal` green. |
 | `goalloop.audit.md` | Append-only adversarial audit log: `## Round N` sections with `- CONFIRMED [R<N>-XX] …` and `- REFUTED <title>: <proof>` lines. Headers written by `audit ingest` carry provenance — `## Round N — findings sha256:<12 hex> — <ts> by <actor>` — where the truncated findings digest is the idempotency key; legacy plain `## Round N` headers still parse. Duplicate round numbers are a hard error (they would double-count convergence); `goalloop repair --apply` merges them. Round sections must be contiguous from 1 (`1, 2, 3, …` in file order); violations are validation errors — convergence reads only the last round, so a hand-appended out-of-sequence section (e.g. an empty `## Round 99`) would otherwise silently converge any policy. Every log the CLI ever wrote is contiguous by construction, so no legitimate legacy log can fail this check. Residual, stated honestly: a *contiguous* forged round written directly into the file by a local actor with `\n` newlines (a hand-typed `## Round N+1`) is not detectable by parsing alone — the trust boundary is the filesystem (see below). What is *not* a residual, and is defended: no untrusted string a role hands the CLI can auto-inject such a line. Finding titles/evidence, the countersign statement, and the `GOALLOOP_ACTOR` interpolated into a round header are all rejected (exit 2) when they carry `|` or *any* character `str.splitlines()` treats as a line boundary — `\n`, `\r`, U+000B/000C, U+001C–U+001E, U+0085 (NEL), U+2028, U+2029 — because the parsers split on `splitlines()`, so an embedded separator in a title or actor would otherwise fabricate a `## Round N` or `- COUNTERSIGNED` line and forge convergence with no verdict file. When the charter sets `audit.countersign: true`, a would-converge round's section additionally carries the auditor's verdict as a `- COUNTERSIGNED <statement>` or `- CONTESTED <statement>` line (written by `goalloop audit countersign`, and recorded as a hash-provenanced `audit_countersign` history event); legacy logs never contain these lines and parse unchanged — and since a countersign is only required when the charter says so, every existing loop's convergence semantics are untouched. |
-| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`, `audit_countersign`, `row_add`, `row_edit`, `row_drop`, `tracker_accept`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `pinned file drifted` \| `tracker hand-edited while locked` \| `tracker has no requirements` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. Events that mutate the tracker (`init`, `audit_ingest`, the `row_*` verbs) and the explicit `tracker_accept` act additionally record `tracker_digest` — the sha256 of the tracker file bytes after the write — the most recent of which is the tracker-lock baseline; `row_*` events also carry the `changes` mapping of edited fields. Malformed lines (unparseable JSON, or valid JSON that is not an object) are quarantined and reported in every status/gate/goal payload (`contract.history_quarantined`, 1-indexed line numbers), never fatal — the tracker, not history, is the execution source of truth, and the surviving init/lock events still enforce contract drift. |
+| `goalloop.history.jsonl` | Append-only JSONL event stream: `init`, `lock`, `gate`, `goal`, `audit_ingest`, `audit_countersign`, `row_add`, `row_edit`, `row_drop`, `tracker_accept`. Every event is stamped with `ts` (ISO-8601 UTC) and `actor` (the `GOALLOOP_ACTOR` environment variable, else `USER`, else `unknown`); `goal` events record every exit path with a `reason` (`contract drifted` \| `pinned file drifted` \| `tracker hand-edited while locked` \| `tracker has no requirements` \| `requirements pending` \| `audit not converged` \| `goal met` \| `gate failed` \| the post-gate recheck blocks `requirements pending after gates ran`, `tracker emptied while gates ran`, `tracker unparseable after gates ran`, `tracker hand-edited while gates ran`, and `audit unconverged after gates ran`), written before the verdict is printed so a crash cannot lose the record; events reconstructed by `repair` carry `repaired: true`. Events that mutate the tracker (`init`, `audit_ingest`, the `row_*` verbs) and the explicit `tracker_accept` act additionally record `tracker_digest` — the sha256 of the tracker file bytes after the write — the most recent of which is the tracker-lock baseline; `row_*` events also carry the `changes` mapping of edited fields. Malformed lines (unparseable JSON, or valid JSON that is not an object) are quarantined and reported in every status/gate/goal payload (`contract.history_quarantined`, 1-indexed line numbers), never fatal — the tracker, not history, is the execution source of truth, and the surviving init/lock events still enforce contract drift. |
 | `goalloop.lock` | Advisory lock file (`flock`, bounded 10s wait) serializing concurrent loop writers — e.g. two audit ingests racing. Created on demand; add it to `.gitignore`; safe to delete when no goalloop process is running. |
 
 ## Commands
@@ -36,10 +36,11 @@ the release checklist (including the PyPI name-availability caveat) is in
 All commands are non-interactive, take `--root` (default `.`), print JSON to
 stdout (except `handoff` and `audit prompt`, whose text output is the
 artifact), and use exit codes: 0 success; 1 `assert` not met; 2 validation
-error; 3 `goal` blocked by loop state before any gate ran (contract drifted,
-pinned file drifted, tracker hand-edited while locked, tracker has no
-requirements, requirements pending,
-audit not converged); gate
+error; 3 `goal` blocked by loop state — before any gate ran (contract
+drifted, pinned file drifted, tracker hand-edited while locked, tracker has
+no requirements, requirements pending, audit not converged) or by the
+post-gate recheck of the same inputs from fresh disk state after all gates
+pass (see `goalloop goal` below); gate
 exit codes propagate verbatim through both `gate` and `goal`. Because a gate
 may itself exit 2 or 3, the exit code is a best-effort classification and the
 JSON payload is authoritative: validation errors emit `{"ok": false, "error":
@@ -82,10 +83,14 @@ from a malformed-report validation failure (2). Also available as
   rewrites exactly the row's line; every other tracker byte (operator prose
   included) is preserved verbatim. `drop` is sugar for
   `edit --status dropped --notes REASON` with a required non-empty reason.
-  All three validate cells fail-closed (no `|` or newlines; a row set to
-  `dropped` needs a reason), re-parse the tracker after the write as proof it
-  is still valid, run under the loop lock, and append a stamped `row_add` /
-  `row_edit` / `row_drop` history event carrying the field `changes` and the
+  All three validate cells fail-closed **before anything touches disk** (no
+  `|`, and none of the characters `str.splitlines()` treats as a line
+  boundary — `\n`/`\r` plus U+000B/000C, U+001C–001E, NEL, U+2028/2029,
+  any of which would split the rendered row into a corrupt physical line; a
+  row set to `dropped` needs a reason), re-parse the tracker after the write
+  as proof it is still valid, run under the loop lock, and append a stamped
+  `row_add` / `row_edit` / `row_drop` history event carrying the field
+  `changes` and the
   post-mutation `tracker_digest`. The verbs mutate the tracker, which is
   deliberately outside the contract digest — row mutations never drift the
   locked contract.
@@ -140,6 +145,17 @@ from a malformed-report validation failure (2). Also available as
   a failing gate propagates its own exit code verbatim, with the JSON
   `reason` field as the authoritative discriminator. An empty tracker is a
   block, never a vacuous pass — zero rows must not read as "goal met".
+  Because gates are arbitrary shell commands running outside the loop lock
+  (a gate may legitimately invoke goalloop verbs, which take it), a passing
+  gate run is followed by a **post-gate recheck**: the verdict inputs — the
+  tracker-lock baseline, tracker parseability and non-emptiness, pending
+  rows, and audit convergence — are re-read from fresh disk state under the
+  loop lock before "goal met" is recorded, and a mid-gate change (a gate
+  side effect or a concurrent writer) blocks with exit 3 and a reason naming
+  it (`requirements pending after gates ran`, `tracker emptied while gates
+  ran`, `tracker unparseable after gates ran`, `tracker hand-edited while
+  gates ran`, `audit unconverged after gates ran`) instead of emitting a
+  stale success verdict. Contract and pin drift stay pre-gate-only checks.
   Every exit path — early blocks included — is recorded as a `goal` history
   event with its `reason`, appended before the verdict is printed.
 - `goalloop handoff [--json]` — the next-iteration prompt: the loop protocol
@@ -215,8 +231,13 @@ from a malformed-report validation failure (2). Also available as
   `audit_ingest` history events (reconstructed with `repaired: true`). Not
   repairable mechanically (reported with manual instructions): duplicate
   `## Wave` sections and a tracker that no longer parses. Dry-run by
-  default; `--apply` executes atomically under the loop lock. Exit 0
-  clean/repaired, 1 when un-repairable issues remain, 2 validation.
+  default (diagnosis-only reads lock-free and writes nothing); with
+  `--apply`, diagnosis and fix are **one lock-guarded transaction** — the
+  loop lock is taken *before the first file read* and held through the
+  atomic writes, so a round ingested by a concurrent goalloop process can
+  never be clobbered by a reconstruction derived from a stale pre-lock
+  snapshot. Exit 0 clean/repaired, 1 when un-repairable issues remain,
+  2 validation.
 
 **Convergence:** under the default policy (`zero`) the audit converges when a
 completed round confirms nothing new. Under `audit.convergence: no_major` it

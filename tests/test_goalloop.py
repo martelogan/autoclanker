@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 
+from collections.abc import Generator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -3177,3 +3178,248 @@ def test_tracker_locked_joins_the_digest_only_when_set(
     )
     assert goalloop_main(["status", "--root", str(tmp_path)]) == 2
     assert "tracker_locked must be a boolean" in capsys.readouterr().err
+
+
+@covers("M10-001")
+def test_goal_recheck_blocks_mid_gate_state_changes_r5_01(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # TOCTOU: run_goal used to snapshot its verdict inputs BEFORE running
+    # gates and emit "goal met" without revalidating them — a gate (or a
+    # concurrent writer) that added a pending row, emptied or corrupted the
+    # tracker, or un-converged the audit while gates ran still read as done.
+    # The post-gate recheck must re-read fresh disk state under the loop lock
+    # and fail closed with a reason naming the mid-gate change.
+
+    # A gate that appends a legitimate pending row: recheck blocks, exit 3.
+    added = tmp_path / "added"
+    _init_loop(
+        added,
+        gates=(
+            "printf '| R9-001 | injected | check | todo | |\\n' >> goalloop.tracker.md",
+        ),
+    )
+    _write_tracker(added, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(added)]) == 3
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["reason"] == "requirements pending after gates ran"
+    assert "changed while the gates ran" in payload["next"]
+    # The gate itself passed — its results stay visible for diagnosis.
+    assert payload["results"][0]["exit_code"] == 0
+    events = _history_events(added)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["ok"] is False
+    assert events[-1]["reason"] == "requirements pending after gates ran"
+    # The injected row survives on disk: the verdict was blocked, not the row.
+    rows = load_requirements(LoopPaths(root=added))
+    assert [row.requirement_id for row in rows] == ["A-01", "R9-001"]
+
+    # A gate that empties the tracker: the vacuous-pass floor holds post-gate.
+    emptied = tmp_path / "emptied"
+    _init_loop(emptied, gates=("printf '# emptied\\n' > goalloop.tracker.md",))
+    _write_tracker(emptied, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(emptied)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "tracker emptied while gates ran"
+    assert _history_events(emptied)[-1]["reason"] == "tracker emptied while gates ran"
+
+    # A gate that corrupts the tracker: blocked with a reason, never exit 0.
+    corrupted = tmp_path / "corrupted"
+    _init_loop(
+        corrupted, gates=("printf '| A-01 | broken |\\n' > goalloop.tracker.md",)
+    )
+    _write_tracker(corrupted, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(corrupted)]) == 3
+    assert _last_json(capsys)["reason"] == "tracker unparseable after gates ran"
+
+    # A gate that appends a confirmed round to the audit log: the converged
+    # verdict input is re-checked from fresh disk state too.
+    audited = tmp_path / "audited"
+    _init_loop(
+        audited,
+        gates=(
+            "printf '## Round 2 \\xe2\\x80\\x94 findings sha256:cccccccccccc "
+            "\\xe2\\x80\\x94 ts by x\\n- CONFIRMED [R2-01] late finding: repro\\n'"
+            " >> goalloop.audit.md",
+        ),
+        auditor="codex exec",
+    )
+    _write_tracker(audited, ["| A-01 | first | check | done | |"])
+    findings = audited / "findings.json"
+    findings.write_text("[]", encoding="utf-8")
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(audited)]) == 0
+    )
+    assert _last_json(capsys)["converged"] is True
+    assert goalloop_main(["goal", "--root", str(audited)]) == 3
+    payload = _last_json(capsys)
+    assert payload["reason"] == "audit unconverged after gates ran"
+    assert _history_events(audited)[-1]["reason"] == "audit unconverged after gates ran"
+
+
+@covers("M10-008")
+def test_goal_recheck_blocks_a_tracker_hand_edited_during_gates_r5_01(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # With the opt-in tracker lock, the baseline check ran only BEFORE gates:
+    # an out-of-band edit landing while gates ran was invisible to the
+    # verdict. The post-gate recheck re-compares the baseline digest against
+    # the fresh tracker bytes under the loop lock.
+    _init_loop(tmp_path, gates=("printf ' ' >> goalloop.tracker.md",))
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    charter_path = tmp_path / "goalloop.charter.md"
+    charter_path.write_text(
+        charter_path.read_text(encoding="utf-8").replace(
+            "name: demo\n", "name: demo\ntracker_locked: true\n"
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert goalloop_main(["lock", "--accept-tracker", "--root", str(tmp_path)]) == 0
+    capsys.readouterr()
+    # Pre-gate the baseline is clean; the gate's raw append dirties it.
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["reason"] == "tracker hand-edited while gates ran"
+    events = _history_events(tmp_path)
+    assert events[-1]["event"] == "goal"
+    assert events[-1]["reason"] == "tracker hand-edited while gates ran"
+
+
+@covers("M11-002")
+def test_repair_apply_locks_before_reading_r5_04(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # TOCTOU: repair --apply used to read and rebuild the audit log BEFORE
+    # acquiring the loop lock — an ingest committing a new round inside that
+    # read-to-lock window was silently deleted by the stale reconstruction.
+    # With --apply, diagnosis and fix must be ONE lock-guarded transaction:
+    # the lock is taken before the first file read.
+    _init_loop(tmp_path, auditor="codex exec", max_rounds=5)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    findings = tmp_path / "findings.json"
+    findings.write_text(
+        json.dumps([{"title": "bug", "verdict": "confirmed", "evidence": "repro"}]),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)]) == 0
+    )
+    # The repairable condition: a hand-pasted duplicate '## Round 1' header.
+    with (tmp_path / AUDIT_FILENAME).open("a", encoding="utf-8") as handle:
+        handle.write("\n## Round 1\n\n- REFUTED stray duplicate: manual paste\n")
+
+    import goalloop.model as goalloop_model
+
+    from goalloop.model import loop_lock as real_loop_lock
+
+    paths = LoopPaths(root=tmp_path)
+    fired: list[bool] = []
+
+    @contextlib.contextmanager
+    def racing_lock(lock_paths: LoopPaths, **kwargs: float) -> Generator[None]:
+        # A concurrent ingest commits round 2 (audit-log section + history
+        # event) immediately BEFORE repair acquires the lock — the exact
+        # interleaving of a legal ingest finishing first.
+        if not fired:
+            fired.append(True)
+            with (lock_paths.audit).open("a", encoding="utf-8") as audit_handle:
+                audit_handle.write(
+                    "\n## Round 2 — findings sha256:bbbbbbbbbbbb — ts by racer\n\n"
+                    "- REFUTED newer finding: fresh evidence\n"
+                )
+            goalloop_model.append_history(
+                lock_paths,
+                {"event": "audit_ingest", "round": 2, "confirmed": 0, "refuted": 1},
+            )
+        with real_loop_lock(lock_paths, **kwargs):
+            yield
+
+    monkeypatch.setattr("goalloop.cli.loop_lock", racing_lock)
+    capsys.readouterr()
+    assert goalloop_main(["repair", "--apply", "--root", str(tmp_path)]) == 0
+    payload = _last_json(capsys)
+    assert payload["ok"] is True
+    assert payload["applied"] is True
+    assert [issue["kind"] for issue in payload["issues"]] == ["duplicate_round_headers"]
+
+    # The concurrently ingested round 2 survived the repair verbatim; the
+    # duplicate Round 1 headers were merged.
+    rounds = load_audit_rounds(paths)
+    assert [item.number for item in rounds] == [1, 2]
+    assert rounds[0].confirmed_ids == ["R1-01"]
+    assert rounds[0].refuted_titles == ["stray duplicate"]
+    assert rounds[1].refuted_titles == ["newer finding"]
+    assert "fresh evidence" in (tmp_path / AUDIT_FILENAME).read_text(encoding="utf-8")
+
+
+@covers("M10-007")
+def test_row_verbs_reject_unicode_line_boundaries_r5_05(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The tracker is parsed with str.splitlines(), which honors far more
+    # boundaries than \n/\r. _row_cell used to accept U+2028 et al., so row
+    # add/edit/drop performed the atomic write FIRST and only then failed the
+    # reparse — persisting a corrupt tracker (or, for the trailing Notes
+    # cell, silently truncating it while returning ok). Every verb must
+    # reject the whole boundary set before anything touches disk.
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | todo | |"])
+    tracker_before = (tmp_path / TRACKER_FILENAME).read_bytes()
+    history_before = (tmp_path / HISTORY_FILENAME).read_bytes()
+    capsys.readouterr()
+
+    def _assert_rejected(argv: list[str]) -> None:
+        assert goalloop_main([*argv, "--root", str(tmp_path)]) == 2
+        assert "control characters that split lines" in capsys.readouterr().err
+        assert (tmp_path / TRACKER_FILENAME).read_bytes() == tracker_before
+        assert (tmp_path / HISTORY_FILENAME).read_bytes() == history_before
+
+    for boundary in LINE_BOUNDARY_CHARS:
+        _assert_rejected(
+            [
+                "row",
+                "add",
+                "A-90",
+                "--requirement",
+                "safe" + boundary + "FORGED-LINE",
+                "--verify",
+                "check",
+            ]
+        )
+
+    # Every text-cell flag of every verb is screened, U+2028 and NEL alike.
+    sep, nel = chr(0x2028), "\x85"
+    _assert_rejected(
+        ["row", "add", "A-90", "--requirement", "req", "--verify", "c" + sep + "heck"]
+    )
+    _assert_rejected(
+        [
+            "row",
+            "add",
+            "A-90",
+            "--requirement",
+            "req",
+            "--verify",
+            "check",
+            "--notes",
+            "note" + nel + "FORGED-LINE",
+        ]
+    )
+    _assert_rejected(["row", "edit", "A-01", "--requirement", "up" + sep + "dated"])
+    _assert_rejected(["row", "edit", "A-01", "--notes", "n" + nel + "ote"])
+    _assert_rejected(["row", "drop", "A-01", "--reason", "why" + sep + "not"])
+
+    # The loop stayed healthy throughout: nothing was persisted, no rollback
+    # was needed, and the tracker still parses.
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["total"] == 1

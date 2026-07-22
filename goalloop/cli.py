@@ -3,9 +3,11 @@
 Every command is non-interactive and prints JSON to stdout (except `handoff`
 and `audit prompt`, whose text output IS the artifact). Exit codes: 0 success,
 1 assert not met or gate failure (gate exit codes propagate verbatim),
-2 validation error, 3 `goal` blocked by loop state before any gate ran
-(contract drift, a drifted pinned file, a locked tracker changed outside the
-CLI, an empty tracker, pending rows, an unconverged audit). A
+2 validation error, 3 `goal` blocked by loop state — either before any gate
+ran (contract drift, a drifted pinned file, a locked tracker changed outside
+the CLI, an empty tracker, pending rows, an unconverged audit) or by the
+post-gate recheck (the same inputs re-read under the loop lock after all
+gates pass, so a mid-gate state change can never yield "goal met"). A
 timed-out gate reports 124 (the coreutils timeout convention): a killed gate
 has no exit code of its own, the single exception to verbatim propagation.
 Because gates may themselves exit 2 or 3, the exit code is a best-effort
@@ -24,6 +26,7 @@ import re
 import sys
 
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -82,8 +85,10 @@ _R_WAVE_RE: Final = re.compile(r"^R(\d+)$")
 _SEVERITY_TITLE_RE: Final = re.compile(r"^\((critical|major|minor)\)")
 
 EXIT_VALIDATION_ERROR = 2
-# `goal` blocked by loop state BEFORE any gate ran (contract drift, empty
-# tracker, pending rows, unconverged audit): mirrors the repo-wide
+# `goal` blocked by loop state (contract drift, empty tracker, pending rows,
+# unconverged audit) — checked BEFORE any gate runs AND re-checked from fresh
+# disk state under the loop lock after all gates pass, so a mid-gate change
+# blocks instead of reading "goal met". Mirrors the repo-wide
 # "3 = session/state" convention. Gate failures keep propagating the gate's
 # own exit code verbatim, so a gate exiting 3 collides with this — the JSON
 # `reason` field is the authoritative discriminator, never the exit code.
@@ -427,6 +432,35 @@ def run_gate(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _post_gate_recheck(charter: Charter, paths: LoopPaths) -> str | None:
+    """Name the loop-state regression that appeared while the gates ran, if any.
+
+    ``run_goal`` checks its verdict inputs BEFORE running gates, but gates are
+    arbitrary shell commands running OUTSIDE the loop lock (they may
+    legitimately invoke goalloop verbs, which take it): a gate or a concurrent
+    writer can add a pending row, empty or corrupt the tracker, hand-edit a
+    locked tracker, or un-converge the audit while they run. Called under the
+    loop lock after all gates pass, this re-reads every verdict input from
+    fresh disk state and returns the blocking reason — or ``None`` when the
+    pre-gate verdict inputs still hold and "goal met" may be recorded.
+    """
+    if charter.tracker_locked:
+        events, _ = load_history_events(paths)
+        if last_tracker_digest(events) != tracker_file_digest(paths):
+            return "tracker hand-edited while gates ran"
+    try:
+        rows = load_requirements(paths)
+    except ValueError:
+        return "tracker unparseable after gates ran"
+    if not rows:
+        return "tracker emptied while gates ran"
+    if any(not row.finished for row in rows):
+        return "requirements pending after gates ran"
+    if charter.audit_enabled and not audit_converged(charter, load_audit_rounds(paths)):
+        return "audit unconverged after gates ran"
+    return None
+
+
 def run_goal(args: argparse.Namespace) -> int:
     paths = _paths(args)
     charter = load_charter(paths)
@@ -578,30 +612,81 @@ def run_goal(args: argparse.Namespace) -> int:
         _emit(unconverged_payload)
         return EXIT_GOAL_BLOCKED
     exit_code, results = _run_gates(charter, paths)
-    reason = "goal met" if exit_code == 0 else "gate failed"
-    append_history(
-        paths,
-        {
-            "event": "goal",
-            "ok": exit_code == 0,
-            "reason": reason,
-            "pending": 0,
-            "rounds": len(rounds),
-            "contract_digest": digest,
-        },
-    )
-    payload: dict[str, Any] = {
-        "ok": exit_code == 0,
-        "reason": reason,
-        "results": results,
-    }
     quarantined = cast("list[int]", contract["history_quarantined"])
+    if exit_code != 0:
+        append_history(
+            paths,
+            {
+                "event": "goal",
+                "ok": False,
+                "reason": "gate failed",
+                "pending": 0,
+                "rounds": len(rounds),
+                "contract_digest": digest,
+            },
+        )
+        payload: dict[str, Any] = {
+            "ok": False,
+            "reason": "gate failed",
+            "results": results,
+        }
+        if quarantined:
+            # Recorded, never silent: the verdict stands (history is not the
+            # execution source of truth), but the damage is visible in it.
+            payload["history_quarantined"] = len(quarantined)
+        _emit(payload)
+        return exit_code
+    # Gates passed — but they passed against a pre-gate snapshot. Re-validate
+    # fresh disk state under the loop lock (gates themselves stay OUTSIDE it)
+    # before the success verdict is recorded: without this, a gate that adds a
+    # pending row would still read "goal met" (TOCTOU). The recheck-or-record
+    # step holds the lock so no concurrent writer can slip between them.
+    with loop_lock(paths):
+        block_reason = _post_gate_recheck(charter, paths)
+        if block_reason is None:
+            append_history(
+                paths,
+                {
+                    "event": "goal",
+                    "ok": True,
+                    "reason": "goal met",
+                    "pending": 0,
+                    "rounds": len(load_audit_rounds(paths)),
+                    "contract_digest": digest,
+                },
+                lock=False,
+            )
+        else:
+            append_history(
+                paths,
+                {
+                    "event": "goal",
+                    "ok": False,
+                    "reason": block_reason,
+                    "contract_digest": digest,
+                },
+                lock=False,
+            )
+    if block_reason is not None:
+        _emit(
+            {
+                "ok": False,
+                "reason": block_reason,
+                "results": results,
+                "next": "The loop state changed while the gates ran (a gate "
+                "side effect or a concurrent writer). Inspect the tracker "
+                "and audit log, settle the new state, then re-run "
+                "goalloop goal.",
+            }
+        )
+        return EXIT_GOAL_BLOCKED
+    success: dict[str, Any] = {"ok": True, "reason": "goal met", "results": results}
     if quarantined:
         # Recorded, never silent: the verdict stands (history is not the
         # execution source of truth), but the damage is visible in it.
-        payload["history_quarantined"] = len(quarantined)
-    _emit(payload)
-    return exit_code
+        success["history_quarantined"] = len(quarantined)
+    _emit(success)
+    return 0
 
 
 def run_handoff(args: argparse.Namespace) -> int:
@@ -637,6 +722,13 @@ def _row_cell(label: str, value: str, *, allow_empty: bool = False) -> str:
             f"Row {label} must not contain '|' or newlines (they would "
             f"corrupt the tracker table): {value!r}"
         )
+    # The tracker is parsed with str.splitlines(), which honors far more
+    # boundaries than \n/\r (U+000B/000C, U+001C-001E, NEL, U+2028/2029). Any
+    # of those embedded in a cell splits the rendered row into a malformed
+    # physical line only AFTER the atomic write — persisting a corrupt (or
+    # silently truncated) tracker. Reject the whole boundary set before
+    # anything touches disk, exactly like finding titles/evidence.
+    reject_line_boundary_chars(f"Row {label}", text)
     if not text and not allow_empty:
         raise ValueError(f"Row {label} must be a non-empty string.")
     return text
@@ -1258,9 +1350,27 @@ def run_audit_countersign(args: argparse.Namespace) -> int:
 def run_repair(args: argparse.Namespace) -> int:
     """Diagnose (and with --apply, fix) tracker/audit/history inconsistencies
     left by a crash mid-ingest. Exit 0 clean/repaired, 1 when un-repairable
-    issues remain, 2 validation."""
+    issues remain, 2 validation.
+
+    With ``--apply``, diagnosis and fix are ONE lock-guarded transaction: the
+    loop lock is taken BEFORE the first file read and held through the atomic
+    writes, so a round ingested by a concurrent goalloop process can never be
+    clobbered by a reconstruction derived from a stale pre-lock snapshot
+    (TOCTOU). Diagnosis-only stays lock-free — it writes nothing.
+    """
     paths = _paths(args)
     load_charter(paths)  # a repair target must at least be a valid loop
+    lock_or_null: AbstractContextManager[None] = (
+        loop_lock(paths) if args.apply else nullcontext()
+    )
+    with lock_or_null:
+        return _diagnose_and_repair(paths, apply=bool(args.apply))
+
+
+def _diagnose_and_repair(paths: LoopPaths, *, apply: bool) -> int:
+    """The body of ``run_repair``; with ``apply`` the caller MUST already hold
+    the loop lock (every read below informs the writes, so they must all land
+    under the same acquisition — ``append_history`` uses ``lock=False``)."""
     issues: list[dict[str, Any]] = []
 
     rows: list[Requirement] | None
@@ -1355,26 +1465,26 @@ def run_repair(args: argparse.Namespace) -> int:
     unrepairable = sum(1 for issue in issues if not issue["repairable"])
     repairable = len(issues) - unrepairable
     applied = False
-    if args.apply and repairable:
-        with loop_lock(paths):
-            if duplicate_rounds or reconstructed:
-                atomic_write_text(
-                    paths.audit, rebuild_audit_log(audit_text, reconstructed)
-                )
-            repaired_rounds = {item.number: item for item in load_audit_rounds(paths)}
-            for number in missing_history:
-                item = repaired_rounds[number]
-                append_history(
-                    paths,
-                    {
-                        "event": "audit_ingest",
-                        "round": number,
-                        "confirmed": len(item.confirmed_ids),
-                        "refuted": len(item.refuted_titles),
-                        "repaired": True,
-                    },
-                    lock=False,
-                )
+    if apply and repairable:
+        # The caller took the loop lock before the diagnosis reads above, so
+        # these writes fix exactly the state that was diagnosed — no ingest
+        # can have committed a newer round in between.
+        if duplicate_rounds or reconstructed:
+            atomic_write_text(paths.audit, rebuild_audit_log(audit_text, reconstructed))
+        repaired_rounds = {item.number: item for item in load_audit_rounds(paths)}
+        for number in missing_history:
+            item = repaired_rounds[number]
+            append_history(
+                paths,
+                {
+                    "event": "audit_ingest",
+                    "round": number,
+                    "confirmed": len(item.confirmed_ids),
+                    "refuted": len(item.refuted_titles),
+                    "repaired": True,
+                },
+                lock=False,
+            )
         applied = True
     _emit(
         {
