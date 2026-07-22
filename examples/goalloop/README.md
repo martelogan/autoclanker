@@ -77,7 +77,10 @@ the terminator, because it is true on every iteration of an intentional loop;
 the counter is the runaway guard. That guard fails closed: if the counter
 cannot be read or written (unwritable or mistyped `GOALLOOP_ROOT`), the hook
 allows the stop with an explanatory stderr message instead of blocking
-forever on a cap it can no longer enforce.
+forever on a cap it can no longer enforce. A malformed
+`GOALLOOP_MAX_ITERATIONS` (typo, empty, zero, negative — anything but a
+positive integer) fails closed the same way: the hook allows the stop with a
+stderr message naming the bad value instead of silently disabling the cap.
 
 ## Codex: the driver script
 

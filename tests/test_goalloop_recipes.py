@@ -276,6 +276,45 @@ def test_stop_hook_fails_closed_on_unreadable_counter_r6_04(tmp_path: Path) -> N
 
 
 @covers("M10-003")
+def test_stop_hook_fails_closed_on_malformed_max_iterations_r7_05(
+    tmp_path: Path,
+) -> None:
+    """R7-05: a malformed GOALLOOP_MAX_ITERATIONS used to blow up the numeric
+    comparison (`[: typo: integer expression expected`) and fall through to
+    decision:block with the runaway cap silently disabled — the loop became
+    unbounded. It must instead fail closed like R6-04: allow the stop (exit
+    0, no block JSON) with a stderr message naming the bad value, leaving
+    the counter untouched so a corrected cap resumes from the true count."""
+    loop_root = tmp_path / "loop"
+    loop_root.mkdir()
+    _init_loop(loop_root)
+    _write_tracker(loop_root, "| A-01 | ship the recipe | pytest | todo | |")
+    shim = _write_goalloop_shim(tmp_path)
+    counter = loop_root / COUNTER_FILENAME
+    counter.write_text("5\n", encoding="utf-8")
+    for bad_cap in ("typo", "", "-3", "0", "2.5"):
+        completed = _run_script(
+            STOP_HOOK,
+            stdin_text="{}",
+            env_overrides={
+                "GOALLOOP_ROOT": str(loop_root),
+                "GOALLOOP_BIN": str(shim),
+                "GOALLOOP_MAX_ITERATIONS": bad_cap,
+            },
+            cwd=tmp_path,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout.strip() == ""
+        assert (
+            f"GOALLOOP_MAX_ITERATIONS={bad_cap} is not a positive integer"
+            in completed.stderr
+        )
+        assert "fail closed" in completed.stderr
+        assert "goalloop status" in completed.stderr
+        assert counter.read_text(encoding="utf-8") == "5\n"
+
+
+@covers("M10-003")
 def test_codex_driver_exits_zero_without_codex_when_goal_already_met(
     tmp_path: Path,
 ) -> None:

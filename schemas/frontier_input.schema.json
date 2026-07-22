@@ -64,7 +64,8 @@
             "type": "string"
           },
           "budget_weight": {
-            "type": "number"
+            "type": "number",
+            "minimum": 0
           }
         }
       }

@@ -14,7 +14,8 @@
 #
 # Env knobs:
 #   GOALLOOP_ROOT            loop root directory   (default: .)
-#   GOALLOOP_MAX_ITERATIONS  runaway-loop cap      (default: 25)
+#   GOALLOOP_MAX_ITERATIONS  runaway-loop cap      (default: 25; must be a
+#                            positive integer — malformed values fail closed)
 #   GOALLOOP_BIN             goalloop executable   (default: goalloop)
 #
 # Contract with Claude Code Stop hooks (verified 2026-07): exiting 0 with no
@@ -28,16 +29,37 @@
 # instead (the harness meters spend; the loop meters convergence). If that
 # counter cannot be read or written, the guard fails closed: the hook allows
 # the stop with an explanatory stderr message rather than blocking forever
-# on a cap it can no longer enforce.
+# on a cap it can no longer enforce. A malformed GOALLOOP_MAX_ITERATIONS
+# fails closed the same way: the stop is allowed with a message naming the
+# bad value — the cap is never silently disabled.
 set -u
 
 ROOT="${GOALLOOP_ROOT:-.}"
-MAX_ITERATIONS="${GOALLOOP_MAX_ITERATIONS:-25}"
+# No ':-' here: an empty-but-set GOALLOOP_MAX_ITERATIONS is a
+# misconfiguration that must fail closed below, not silently take the
+# default.
+MAX_ITERATIONS="${GOALLOOP_MAX_ITERATIONS-25}"
 BIN="${GOALLOOP_BIN:-goalloop}"
 COUNTER_FILE="$ROOT/.goalloop-hook-iterations"
 
 # Drain the hook's stdin JSON (unused beyond the semantics documented above).
 cat > /dev/null
+
+# Runaway-cap validation. Fail CLOSED on a malformed GOALLOOP_MAX_ITERATIONS
+# (typo, empty, zero, negative, non-integer): a cap the hook cannot parse
+# cannot bound the loop, so allow the stop (exit 0, no stdout — the
+# non-blocking decision) with an explanatory message naming the bad value,
+# never fall through to blocking with the cap silently disabled. The counter
+# is left untouched so a corrected cap resumes from the true count.
+cap_valid=yes
+case "$MAX_ITERATIONS" in
+  '' | *[!0-9]*) cap_valid=no ;;
+esac
+if [ "$cap_valid" = no ] || [ "$MAX_ITERATIONS" -eq 0 ]; then
+  printf 'goalloop stop-hook: GOALLOOP_MAX_ITERATIONS=%s is not a positive integer — the runaway cap cannot bound this loop, so allowing the stop (fail closed); fix GOALLOOP_MAX_ITERATIONS and resume with `goalloop status --root %s`.\n' \
+    "$MAX_ITERATIONS" "$ROOT" >&2
+  exit 0
+fi
 
 # Harness-side spend guard. This cap is NOT the audit's max_rounds — it
 # bounds harness iterations, not adversarial-audit rounds.

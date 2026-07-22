@@ -17,10 +17,13 @@ from autoclanker.bayes_layer.eval_contract import (
     drift_status_for_contracts,
     isolated_execution_workspace,
 )
-from autoclanker.bayes_layer.frontier import parse_frontier_payload
+from autoclanker.bayes_layer.frontier import parse_frontier_payload, summarize_frontier
 from autoclanker.bayes_layer.session_store import FilesystemSessionStore
 from autoclanker.bayes_layer.timeouts import GIT_TIMEOUT_ENV
 from autoclanker.bayes_layer.types import (
+    FrontierCandidate,
+    FrontierDocument,
+    RankedCandidate,
     SessionFailure,
     ValidAdapterConfig,
     ValidationFailure,
@@ -1358,10 +1361,12 @@ def test_frontier_payload_rejects_non_finite_budget_weight() -> None:
     ``.inf`` produces) is refused at parse: without this it would flow through
     summarize_frontier into the frontier-status artifact and serialize as the
     non-RFC-JSON token NaN, which the store's own reader then rejects on
-    reload. Finite weights still pass."""
+    reload. Finite weights still pass. (Since R7-06 the schema's
+    ``minimum: 0`` intercepts ``-inf`` first; NaN and ``+inf`` still reach
+    the finiteness check.)"""
     genotype = [{"gene_id": "parser.matcher", "state_id": "matcher_compiled"}]
     for bad_weight in (float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(ValidationFailure, match="finite"):
+        with pytest.raises(ValidationFailure, match="finite|minimum of 0"):
             parse_frontier_payload(
                 {
                     "frontier_id": "frontier_bad_weight",
@@ -1410,6 +1415,134 @@ def test_write_frontier_status_refuses_non_finite_allocation(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="Out of range float|not JSON compliant"):
         store.write_frontier_status("session_nan", summary)
+
+
+def _weighted_frontier_payload(weights: dict[str, float]) -> dict[str, object]:
+    return {
+        "frontier_id": "frontier_weighted",
+        "candidates": [
+            {
+                "candidate_id": f"cand_{family_id}",
+                "genotype": [{"gene_id": "parser.matcher", "state_id": family_id}],
+                "family_id": family_id,
+                "budget_weight": weight,
+            }
+            for family_id, weight in weights.items()
+        ],
+    }
+
+
+def _ranked_for_family(candidate_id: str, family_id: str) -> RankedCandidate:
+    return RankedCandidate(
+        candidate_id=candidate_id,
+        genotype=(),
+        predicted_utility=0.9,
+        uncertainty=0.1,
+        valid_probability=1.0,
+        acquisition_score=0.9,
+        family_id=family_id,
+    )
+
+
+@covers("M4-006")
+def test_frontier_payload_rejects_negative_budget_weight_r7_06() -> None:
+    """R7-06: a negative candidate budget_weight used to flow straight into
+    budget_allocations — emitting a negative allocation, an allocation set
+    summing to 0 instead of 1, or (all-negative) an inverted priority order.
+    The schema's ``minimum: 0`` refuses it at intake."""
+    for weights in (
+        {"famA": -1.0, "famB": 2.0},
+        {"famA": -1.0, "famB": 1.0},
+        {"famA": -2.0, "famB": -1.0},
+    ):
+        with pytest.raises(ValidationFailure, match="minimum of 0"):
+            parse_frontier_payload(_weighted_frontier_payload(weights))
+
+
+@covers("M4-006")
+def test_frontier_payload_rejects_all_zero_budget_weights_r7_06() -> None:
+    """R7-06: budget weights that are all explicitly zero leave normalization
+    undefined (allocations would sum to 0, not 1); intake refuses the payload
+    naming each family and its total."""
+    with pytest.raises(
+        ValidationFailure, match=r"must not all be zero.*famA=0\.0, famB=0\.0"
+    ):
+        parse_frontier_payload(_weighted_frontier_payload({"famA": 0.0, "famB": 0.0}))
+
+
+@covers("M4-006")
+def test_summarize_frontier_rejects_negative_weight_naming_family_r7_06() -> None:
+    """R7-06 defense in depth: a document built without the schema-validated
+    parser still cannot push a negative weight through summarization — the
+    consumption point raises a ValidationFailure naming the family and
+    value."""
+    document = FrontierDocument(
+        candidates=(
+            FrontierCandidate(
+                candidate_id="cand_neg",
+                genotype=(),
+                family_id="famX",
+                budget_weight=-1.5,
+            ),
+        )
+    )
+    with pytest.raises(
+        ValidationFailure, match=r"nonnegative; got -1\.5 for family 'famX'"
+    ):
+        summarize_frontier(
+            document,
+            ranked_candidates=[_ranked_for_family("cand_neg", "famX")],
+            queries=(),
+        )
+
+
+@covers("M4-006")
+def test_summarize_frontier_rejects_zero_total_ranked_budget_r7_06() -> None:
+    """R7-06: when every ranked family carries an explicit zero budget the
+    total is zero and normalization is undefined; summarization refuses
+    instead of emitting allocations that sum to 0."""
+    document = parse_frontier_payload(
+        _weighted_frontier_payload({"famA": 0.0, "famB": 2.0})
+    )
+    with pytest.raises(ValidationFailure, match=r"total zero across ranked families"):
+        summarize_frontier(
+            document,
+            ranked_candidates=[_ranked_for_family("cand_famA", "famA")],
+            queries=(),
+        )
+
+
+@covers("M4-006")
+def test_frontier_valid_weight_mixes_normalize_to_one_r7_06() -> None:
+    """Valid mixes keep working: an explicit zero weight yields a zero
+    allocation (never the silent ``or 1.0`` coercion to the default), and
+    allocations always sum to 1."""
+    document = parse_frontier_payload(
+        _weighted_frontier_payload({"famA": 0.0, "famB": 2.0})
+    )
+    summary = summarize_frontier(
+        document,
+        ranked_candidates=[
+            _ranked_for_family("cand_famA", "famA"),
+            _ranked_for_family("cand_famB", "famB"),
+        ],
+        queries=(),
+    )
+    assert summary.budget_allocations == {"famA": 0.0, "famB": 1.0}
+
+    document = parse_frontier_payload(
+        _weighted_frontier_payload({"famA": 1.0, "famB": 3.0})
+    )
+    summary = summarize_frontier(
+        document,
+        ranked_candidates=[
+            _ranked_for_family("cand_famA", "famA"),
+            _ranked_for_family("cand_famB", "famB"),
+        ],
+        queries=(),
+    )
+    assert summary.budget_allocations == {"famA": 0.25, "famB": 0.75}
+    assert sum(summary.budget_allocations.values()) == 1.0
 
 
 # Computed with the pre-R6-01 tree-digest algorithm over the exact tree built

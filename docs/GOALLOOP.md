@@ -393,7 +393,10 @@ prompt, regenerated from the loop files each time.
   escalation notice — the cap lives in the hook because the harness meters
   spend, not the loop. The cap fails closed: a counter that cannot be read
   or written allows the stop with an explanatory stderr message instead of
-  blocking forever on a guard it can no longer enforce. Alternative without hooks: self-schedule a wakeup
+  blocking forever on a guard it can no longer enforce, and a malformed
+  `GOALLOOP_MAX_ITERATIONS` (anything but a positive integer) likewise
+  allows the stop with a message naming the bad value instead of silently
+  disabling the cap. Alternative without hooks: self-schedule a wakeup
   whose prompt is the `goalloop handoff` output.
 - **Codex** — the driver script:
 

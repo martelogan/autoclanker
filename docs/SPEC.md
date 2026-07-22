@@ -324,6 +324,12 @@ or a richer frontier document with lineage and family metadata.
 
 Requirements:
 - preserve candidate `family_id`, `origin_kind`, parent refs, notes, and budget weight;
+- reject negative budget weights (schema `minimum: 0` at intake, plus a
+  validation failure naming the family and value at the summarization
+  boundary) and reject frontiers whose budget weights are all zero, so
+  per-family allocations always normalize to a sum of 1; an explicit zero
+  weight means "no budget for this family" and is never coerced to the
+  default of 1.0 that only a missing weight receives;
 - persist a stable `frontier_status.json` artifact;
 - expose frontier summaries through `session suggest` and `session frontier-status`;
 - keep legacy candidate pools valid by normalizing them into a default frontier family;
