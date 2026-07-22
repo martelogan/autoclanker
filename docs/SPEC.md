@@ -309,7 +309,10 @@ Requirements:
 - expose frontier summaries through `session suggest` and `session frontier-status`;
 - keep legacy candidate pools valid by normalizing them into a default frontier family;
 - reject any `candidate_id` that is not a single safe path component matching
-  `[A-Za-z0-9][A-Za-z0-9._-]*` (candidate ids name on-disk eval-run artifacts).
+  `[A-Za-z0-9][A-Za-z0-9._-]*` (candidate ids name on-disk eval-run artifacts);
+- reject any candidate genotype carrying more than one state for the same
+  gene (a genotype holds at most one state per gene; gene-keyed adapter
+  materialization would silently drop all but one state).
 
 ### 3.8 Issue-seed generation
 
@@ -578,14 +581,16 @@ must be explicit and optional tests must skip cleanly.
 
 ## 7. Robustness playbook
 
-These eight invariants are normative for every shipped package, present and
+These nine invariants are normative for every shipped package, present and
 future. They are encoded as the `M11` compliance-matrix family. Invariants 1-7
 are enforced by `tests/test_robustness_playbook.py` (AST checks over the
-shipped trees plus self-contained behavioral re-assertions); invariant 8 is
-enforced by the session-CLI and eval-contract test modules
-(`tests/test_session_cli.py`, `tests/test_eval_contract_frontier.py`) that
-drive the identifier-sanitization paths directly. New subsystems must satisfy
-them from their first commit rather than retrofitting later.
+shipped trees plus self-contained behavioral re-assertions); invariants 8 and
+9 are enforced by the session-CLI, eval-contract, encoder, and adapter test
+modules (`tests/test_session_cli.py`, `tests/test_eval_contract_frontier.py`,
+`tests/test_feature_encoder.py`, `tests/test_adapter_protocols.py`) that
+drive the identifier-sanitization and genotype-boundary paths directly. New
+subsystems must satisfy them from their first commit rather than
+retrofitting later.
 
 1. **Bounded subprocess timeouts.** Every subprocess execution in shipped
    packages runs under a bounded timeout; expiry maps to eval status `timeout`
@@ -646,3 +651,17 @@ them from their first commit rather than retrofitting later.
    again inside the store on every write, and the schemas pin a matching
    pattern — a hostile or malformed id is refused before any path is derived
    from it.
+9. **One state per gene.** A genotype holds at most one state per gene: a
+   gene is a single knob, so two states of the same gene cannot both be
+   realized, yet adapters materialize genotypes through gene-keyed
+   structures (`GOALLOOP_GENE_*` environment variables, settings maps) that
+   would silently collapse duplicates to one arbitrary state while the
+   recorded genotype listed every requested state. Duplicate gene states are
+   rejected fail-closed at every genotype boundary: frontier candidate
+   intake and eval-result `intended_genotype`/`realized_genotype` validation
+   raise a validation error, feature encoding refuses to score a conflicted
+   genotype (so no fit or suggest path can model an impossible combination),
+   and every adapter's `materialize_candidate`/`evaluate_candidate` boundary
+   raises an adapter failure before any environment or settings map is
+   built. Belief member and scope lists are exempt by design — a belief may
+   legitimately reference several states of one gene.

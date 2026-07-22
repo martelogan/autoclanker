@@ -587,6 +587,122 @@ def test_goalloop_adapter_refuses_pinned_file_drift(tmp_path: Path) -> None:
         )
 
 
+_DUPLICATE_CHUNK_GENOTYPE = (
+    GeneStateRef(gene_id="tuning.chunk", state_id="chunk_small"),
+    GeneStateRef(gene_id="tuning.chunk", state_id="chunk_large"),
+)
+
+
+@covers("M11-009", "M4-008")
+def test_goalloop_adapter_refuses_duplicate_gene_states_r5_03(
+    tmp_path: Path,
+) -> None:
+    """R5-03 adapter boundary: a genotype with two states of one gene used to
+    materialize as a single GOALLOOP_GENE_TUNING_CHUNK variable (one state
+    silently dropped) while the recorded genotype listed both states. Both
+    materialize and evaluate now refuse it before any environment is built,
+    so no gate ever runs a collapsed genotype."""
+    _scaffold_goalloop_loop(tmp_path)
+    adapter = load_adapter(_goalloop_loop_config(tmp_path))
+
+    with pytest.raises(AdapterFailure, match="conflicting states.*tuning.chunk"):
+        adapter.materialize_candidate(_DUPLICATE_CHUNK_GENOTYPE)
+    with pytest.raises(AdapterFailure, match="conflicting states.*tuning.chunk"):
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_dup_gene",
+            genotype=_DUPLICATE_CHUNK_GENOTYPE,
+            seed=1,
+        )
+    # A single state per gene still materializes to exactly one variable.
+    materialized = adapter.materialize_candidate(
+        (GeneStateRef(gene_id="tuning.chunk", state_id="chunk_large"),)
+    )
+    assert materialized["environment"] == {"GOALLOOP_GENE_TUNING_CHUNK": "chunk_large"}
+
+
+@covers("M11-009")
+def test_fixture_adapter_refuses_duplicate_gene_states_r5_03() -> None:
+    """The fixture adapter used to score both states of one gene as active
+    (an outcome no real executor can realize); it now fails closed like the
+    other adapter boundaries."""
+    adapter = FixtureAdapter(_fixture_config())
+    conflicted = (
+        GeneStateRef(gene_id="io.chunk", state_id="chunk_default"),
+        GeneStateRef(gene_id="io.chunk", state_id="chunk_large"),
+    )
+    with pytest.raises(AdapterFailure, match="conflicting states.*io.chunk"):
+        adapter.materialize_candidate(conflicted)
+    with pytest.raises(AdapterFailure, match="conflicting states.*io.chunk"):
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_dup_fixture",
+            genotype=conflicted,
+        )
+
+
+@covers("M11-009")
+def test_subprocess_adapter_refuses_duplicate_gene_states_r5_03() -> None:
+    """The genotype is refused before it ever crosses the JSON pipe: the
+    configured command is bogus, so reaching the subprocess at all would
+    fail with a different error than the guard's."""
+    adapter = load_adapter(
+        ValidAdapterConfig(
+            kind="subprocess",
+            mode="subprocess_cli",
+            session_root=".autoclanker",
+            command=("/nonexistent-adapter-command",),
+        )
+    )
+    with pytest.raises(AdapterFailure, match="conflicting states.*tuning.chunk"):
+        adapter.materialize_candidate(_DUPLICATE_CHUNK_GENOTYPE)
+    with pytest.raises(AdapterFailure, match="conflicting states.*tuning.chunk"):
+        adapter.evaluate_candidate(
+            era_id="era_001",
+            candidate_id="cand_dup_subprocess",
+            genotype=_DUPLICATE_CHUNK_GENOTYPE,
+        )
+
+
+@covers("M11-009")
+def test_validate_eval_result_rejects_duplicate_gene_states_r5_03() -> None:
+    """Observation intake is a genotype boundary too: an eval result whose
+    intended or realized genotype carries two states of one gene is refused
+    at validation, so a conflicted genotype can never enter observations.jsonl
+    and later poison fit-time aggregation."""
+    payload: dict[str, object] = {
+        "era_id": "era_001",
+        "candidate_id": "cand_dup_result",
+        "intended_genotype": [
+            {"gene_id": "tuning.chunk", "state_id": "chunk_small"},
+            {"gene_id": "tuning.chunk", "state_id": "chunk_large"},
+        ],
+        "realized_genotype": [{"gene_id": "tuning.chunk", "state_id": "chunk_small"}],
+        "patch_hash": "sha256:dup",
+        "status": "valid",
+        "seed": 0,
+        "runtime_sec": 1.0,
+        "peak_vram_mb": 0.0,
+        "raw_metrics": {},
+        "delta_perf": 0.1,
+        "utility": 0.1,
+        "replication_index": 0,
+    }
+    with pytest.raises(ValidationFailure, match="intended_genotype.*conflicting"):
+        validate_eval_result(payload)
+
+    realized_conflict = {
+        **payload,
+        "intended_genotype": [{"gene_id": "tuning.chunk", "state_id": "chunk_small"}],
+        "realized_genotype": [
+            {"gene_id": "tuning.chunk", "state_id": "chunk_small"},
+            {"gene_id": "tuning.chunk", "state_id": "chunk_large"},
+        ],
+    }
+    with pytest.raises(ValidationFailure, match="realized_genotype.*conflicting"):
+        validate_eval_result(realized_conflict)
+
+
 @covers("M4-008")
 def test_goalloop_adapter_flags_absent_metrics_as_failure(tmp_path: Path) -> None:
     """Gates that pass without printing metrics are a recorded failure.

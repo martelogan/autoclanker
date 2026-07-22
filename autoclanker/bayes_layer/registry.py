@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
@@ -18,6 +19,20 @@ def _normalize_token(value: str) -> str:
     if not normalized:
         raise ValidationFailure("Gene and state identifiers must be non-empty strings.")
     return normalized
+
+
+def duplicate_gene_ids(members: Sequence[GeneStateRef]) -> tuple[str, ...]:
+    """Gene ids that appear more than once in ``members``, sorted.
+
+    A *genotype* holds at most one state per gene: a gene is a single knob,
+    so two states of the same gene cannot both be realized. Belief member and
+    scope lists may legitimately reference several states of one gene, which
+    is why this check lives beside — not inside — ``canonicalize_members``;
+    every genotype boundary calls it explicitly and fails closed on a
+    non-empty result.
+    """
+    counts = Counter(ref.gene_id for ref in members)
+    return tuple(sorted(gene_id for gene_id, count in counts.items() if count > 1))
 
 
 @dataclass(frozen=True, slots=True)

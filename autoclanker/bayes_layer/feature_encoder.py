@@ -6,11 +6,12 @@ from statistics import fmean, variance
 from typing import cast
 
 from autoclanker.bayes_layer.belief_io import effective_metric_provenance
-from autoclanker.bayes_layer.registry import GeneRegistry
+from autoclanker.bayes_layer.registry import GeneRegistry, duplicate_gene_ids
 from autoclanker.bayes_layer.types import (
     AggregatedObservation,
     EncodedCandidate,
     GeneStateRef,
+    ValidationFailure,
     ValidEvalResult,
 )
 
@@ -118,7 +119,22 @@ def canonicalize_genotype(
     *,
     registry: GeneRegistry,
 ) -> tuple[GeneStateRef, ...]:
-    return registry.canonicalize_members(genotype)
+    """Canonicalize a genotype and refuse conflicting states of one gene.
+
+    A gene is a single knob: two states of the same gene cannot both be
+    realized, and gene-keyed adapters would silently drop all but one of
+    them. Rejecting here means no fit or suggest path can ever score a
+    conflicted genotype the executor cannot realize.
+    """
+    canonical = registry.canonicalize_members(genotype)
+    conflicted = duplicate_gene_ids(canonical)
+    if conflicted:
+        raise ValidationFailure(
+            "Genotype contains conflicting states for gene(s) "
+            f"{', '.join(conflicted)}; a genotype holds at most one state "
+            "per gene."
+        )
+    return canonical
 
 
 def encode_candidate(

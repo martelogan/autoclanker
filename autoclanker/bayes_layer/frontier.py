@@ -123,6 +123,7 @@ def parse_frontier_payload(payload: Mapping[str, object]) -> FrontierDocument:
                     mapping.get("genotype"),
                     f"candidates[{index - 1}].genotype",
                     preserve_order=True,
+                    unique_genes=True,
                 ),
                 family_id=_optional_string(mapping, "family_id") or default_family_id,
                 origin_kind=origin_kind,

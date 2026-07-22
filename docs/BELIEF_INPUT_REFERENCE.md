@@ -348,6 +348,12 @@ The richer frontier document is what enables persisted lineage metadata,
 normalized family budget allocations, heuristic merge suggestions, and
 `session frontier-status`.
 
+In both shapes a candidate `genotype` may hold at most one state per gene:
+listing two states of the same `gene_id` is rejected at intake with a
+validation error, because gene-keyed adapter materialization (for example
+the goalloop adapter's `GOALLOOP_GENE_*` environment variables) could only
+realize one of them.
+
 Useful commands:
 
 ```bash

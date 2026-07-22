@@ -381,6 +381,32 @@ def test_heuristic_path_carries_heuristic_provenance(tmp_path: Path) -> None:
     assert effective_metric_provenance(measured) == "real"
 
 
+@covers("M11-009")
+def test_live_upstream_adapters_refuse_duplicate_gene_states_r5_03(
+    tmp_path: Path,
+) -> None:
+    """R5-03: the live adapters collapse genotypes into gene-keyed settings
+    maps (_state_ids_by_gene), so two states of one gene would silently drop
+    one while the observation recorded both as realized. The shared
+    canonicalization boundary now refuses the genotype before any settings
+    map or patched source file is built."""
+    repo = _make_autoresearch_repo(tmp_path)
+    adapter = AutoresearchUpstreamAdapter(_autoclanker_config("autoresearch", repo))
+    conflicted = tuple(adapter.build_registry().default_genotype()) + (
+        GeneStateRef(gene_id="train.depth", state_id="depth_10"),
+    )
+    with pytest.raises(AdapterFailure, match="conflicting states.*train.depth"):
+        adapter.materialize_candidate(conflicted)
+    with pytest.raises(AdapterFailure, match="conflicting states.*train.depth"):
+        adapter.evaluate_candidate(
+            era_id="era_unit_001",
+            candidate_id="cand_ar_dup",
+            genotype=conflicted,
+        )
+    # The target file was never patched by the refused evaluation.
+    assert "DEPTH = 8" in (repo / "train.py").read_text(encoding="utf-8")
+
+
 def test_live_upstream_probes_report_missing_files(tmp_path: Path) -> None:
     autoresearch_probe = AutoresearchUpstreamAdapter(
         _autoclanker_config("autoresearch", tmp_path / "missing-autoresearch")

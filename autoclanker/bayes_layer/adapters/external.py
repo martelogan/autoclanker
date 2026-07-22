@@ -18,6 +18,7 @@ from typing import cast
 from autoclanker.bayes_layer.adapters.protocols import (
     AdapterProbeResult,
     EvalLoopAdapter,
+    require_single_state_per_gene,
 )
 from autoclanker.bayes_layer.belief_io import (
     resolve_relative_path,
@@ -223,6 +224,10 @@ class ModuleContractAdapter:
         self,
         genotype: Sequence[GeneStateRef],
     ) -> Mapping[str, JsonValue]:
+        # The delegate is arbitrary external code that typically keys its
+        # materialization by gene id; refuse a duplicate-gene genotype
+        # before it can be silently collapsed downstream.
+        require_single_state_per_gene(genotype, adapter_kind=self.kind)
         payload = dict(self._delegate.materialize_candidate(genotype))
         payload["adapter_kind"] = self.kind
         payload["execution_mode"] = self._execution_mode
@@ -238,6 +243,7 @@ class ModuleContractAdapter:
         replication_index: int = 0,
         execution_context: EvalExecutionContext | None = None,
     ) -> ValidEvalResult:
+        require_single_state_per_gene(genotype, adapter_kind=self.kind)
         if execution_context is not None and _supports_keyword(
             getattr(self._delegate, "evaluate_candidate", None), "execution_context"
         ):
@@ -514,6 +520,10 @@ class JsonSubprocessAdapter:
         self,
         genotype: Sequence[GeneStateRef],
     ) -> Mapping[str, JsonValue]:
+        # The subprocess on the other side of the JSON pipe is arbitrary
+        # external code that typically keys its materialization by gene id;
+        # refuse a duplicate-gene genotype before it crosses the boundary.
+        require_single_state_per_gene(genotype, adapter_kind=self.kind)
         payload = _require_json_object(
             self._run(
                 self._request(
@@ -535,6 +545,7 @@ class JsonSubprocessAdapter:
         replication_index: int = 0,
         execution_context: EvalExecutionContext | None = None,
     ) -> ValidEvalResult:
+        require_single_state_per_gene(genotype, adapter_kind=self.kind)
         timeout_sec = subprocess_timeout_sec()
         try:
             payload = self._run(

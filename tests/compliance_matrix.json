@@ -514,5 +514,11 @@
     "gate": "required",
     "description": "Identifiers that name on-disk session artifacts (session_id and candidate_id) are validated as single safe path components; traversal, separator-bearing, or absolute ids are rejected fail-closed with a validation error, so session artifacts can never escape the configured session root.",
     "status": "active"
+  },
+  {
+    "requirement_id": "M11-009",
+    "gate": "required",
+    "description": "A genotype holds at most one state per gene: duplicate gene states are rejected fail-closed at every genotype boundary — frontier candidate intake and eval-result genotype validation raise a validation error, feature encoding refuses to score a conflicted genotype for fit or suggest, and every adapter's materialize/evaluate boundary raises an adapter failure before gene-keyed materialization (GOALLOOP_GENE_* environment variables, settings maps) can silently drop all but one requested state.",
+    "status": "active"
   }
 ]

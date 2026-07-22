@@ -1291,6 +1291,45 @@ def test_frontier_payload_rejects_separator_candidate_ids() -> None:
             )
 
 
+@covers("M11-009")
+def test_frontier_payload_rejects_duplicate_gene_states_r5_03() -> None:
+    """R5-03 intake boundary: a candidate genotype carrying two states of the
+    same gene passed the frontier parser, was scored as two active genes plus
+    an impossible pair effect, and then collapsed to one arbitrary state at
+    the adapters' gene-keyed materialization. The parser now refuses it."""
+    with pytest.raises(ValidationFailure, match="conflicting states"):
+        parse_frontier_payload(
+            {
+                "frontier_id": "frontier_dup_gene",
+                "candidates": [
+                    {
+                        "candidate_id": "cand_dup",
+                        "genotype": [
+                            {"gene_id": "tuning.chunk", "state_id": "chunk_small"},
+                            {"gene_id": "tuning.chunk", "state_id": "chunk_large"},
+                        ],
+                    }
+                ],
+            }
+        )
+    # A single state per gene still parses.
+    document = parse_frontier_payload(
+        {
+            "frontier_id": "frontier_ok",
+            "candidates": [
+                {
+                    "candidate_id": "cand_ok",
+                    "genotype": [
+                        {"gene_id": "tuning.chunk", "state_id": "chunk_large"},
+                        {"gene_id": "parser.matcher", "state_id": "matcher_compiled"},
+                    ],
+                }
+            ],
+        }
+    )
+    assert len(document.candidates[0].genotype) == 2
+
+
 @covers("M11-008")
 def test_write_eval_run_record_refuses_multi_component_ids(tmp_path: Path) -> None:
     store = FilesystemSessionStore(root=tmp_path / "sessions")

@@ -16,7 +16,10 @@ from pathlib import Path
 from typing import Any, cast
 
 from autoclanker.bayes_layer.adapters.external import resolved_repo_path
-from autoclanker.bayes_layer.adapters.protocols import AdapterProbeResult
+from autoclanker.bayes_layer.adapters.protocols import (
+    AdapterProbeResult,
+    require_single_state_per_gene,
+)
 from autoclanker.bayes_layer.proc import run_bounded_argv
 from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.timeouts import subprocess_timeout_sec
@@ -221,7 +224,13 @@ def _canonicalize_genotype(
     registry: GeneRegistry,
     genotype: Sequence[GeneStateRef],
 ) -> tuple[GeneStateRef, ...]:
-    return registry.canonicalize_members(genotype)
+    # Shared genotype boundary for both live adapters' materialize and
+    # evaluate paths: _state_ids_by_gene collapses refs into a gene-keyed
+    # dict, so a duplicate-gene genotype would silently drop all but one
+    # state; refuse it before any settings map is built.
+    ordered = registry.canonicalize_members(genotype)
+    require_single_state_per_gene(ordered, adapter_kind="live_upstream")
+    return ordered
 
 
 def _state_ids_by_gene(

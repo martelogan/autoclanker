@@ -37,7 +37,10 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
-from autoclanker.bayes_layer.adapters.protocols import AdapterProbeResult
+from autoclanker.bayes_layer.adapters.protocols import (
+    AdapterProbeResult,
+    require_single_state_per_gene,
+)
 from autoclanker.bayes_layer.belief_io import validate_evidence_metadata_shape
 from autoclanker.bayes_layer.eval_contract import capture_eval_contract
 from autoclanker.bayes_layer.registry import GeneRegistry
@@ -361,6 +364,12 @@ class GoalloopAdapter:
         genotype: Sequence[GeneStateRef],
     ) -> Mapping[str, JsonValue]:
         ordered = self.build_registry().canonicalize_members(genotype)
+        # Each gene reaches the gates as exactly one GOALLOOP_GENE_* variable,
+        # so a genotype with two states of one gene would silently drop all
+        # but one state while the recorded genotype listed both; refuse it
+        # before the environment is built (mirroring build_registry's
+        # env-var collision check across distinct genes).
+        require_single_state_per_gene(ordered, adapter_kind=self.kind)
         environment = {
             gene_environment_name(ref.gene_id): ref.state_id for ref in ordered
         }
@@ -385,6 +394,10 @@ class GoalloopAdapter:
     ) -> ValidEvalResult:
         registry = self.build_registry()
         ordered = registry.canonicalize_members(genotype)
+        # Defense in depth ahead of the gene-keyed environment build below:
+        # a duplicate-gene genotype must fail closed here, never run gates
+        # with one of its states silently dropped.
+        require_single_state_per_gene(ordered, adapter_kind=self.kind)
         run_root, isolation_mode = self._resolve_run_root(execution_context)
         run_paths = LoopPaths(root=run_root)
         charter = self._charter(run_paths)

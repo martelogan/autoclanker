@@ -240,19 +240,36 @@ def parse_gene_state_refs(
     label: str,
     *,
     preserve_order: bool = False,
+    unique_genes: bool = False,
 ) -> tuple[GeneStateRef, ...]:
+    """Parse a list of gene-state references.
+
+    ``unique_genes=True`` is the genotype intake mode: a genotype holds at
+    most one state per gene, so a repeated ``gene_id`` (with any state) is a
+    validation failure. Belief member/scope lists keep the default, since a
+    belief may legitimately reference several states of one gene.
+    """
     if not isinstance(items, list):
         raise ValidationFailure(f"{label} must be a list.")
     raw_items = cast(list[object], items)
     refs: list[GeneStateRef] = []
     seen: set[str] = set()
+    seen_gene_states: dict[str, str] = {}
     for index, item in enumerate(raw_items):
         ref = _normalize_gene_state_ref(_require_mapping(item, f"{label}[{index}]"))
         if ref.canonical_key in seen:
             raise ValidationFailure(
                 f"{label} contains duplicate member {ref.canonical_key!r}."
             )
+        if unique_genes and ref.gene_id in seen_gene_states:
+            raise ValidationFailure(
+                f"{label} contains conflicting states "
+                f"{seen_gene_states[ref.gene_id]!r} and {ref.state_id!r} for "
+                f"gene {ref.gene_id!r}; a genotype holds at most one state "
+                "per gene."
+            )
         seen.add(ref.canonical_key)
+        seen_gene_states[ref.gene_id] = ref.state_id
         refs.append(ref)
     if preserve_order:
         return tuple(refs)
@@ -1367,11 +1384,13 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         normalized_payload.get("intended_genotype"),
         "intended_genotype",
         preserve_order=True,
+        unique_genes=True,
     )
     realized = parse_gene_state_refs(
         normalized_payload.get("realized_genotype"),
         "realized_genotype",
         preserve_order=True,
+        unique_genes=True,
     )
     raw_metrics_mapping = _require_mapping(
         normalized_payload.get("raw_metrics"), "raw_metrics"

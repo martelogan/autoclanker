@@ -11,6 +11,8 @@ from autoclanker.bayes_layer import EraState, GeneRegistry, build_fixture_regist
 from autoclanker.bayes_layer.acquisition import rank_candidates
 from autoclanker.bayes_layer.feature_encoder import (
     aggregate_eval_results,
+    canonicalize_genotype,
+    encode_candidate,
     objective_eligible,
 )
 from autoclanker.bayes_layer.surrogate_feasibility import fit_feasibility_surrogate
@@ -21,6 +23,7 @@ from autoclanker.bayes_layer.types import (
     GeneStateRef,
     JsonValue,
     MetricProvenance,
+    ValidationFailure,
     ValidEvalResult,
 )
 from autoclanker.cli import main
@@ -291,3 +294,34 @@ def test_fixture_sessions_still_fit(
     assert fit_output["observation_count"] == 1
     assert fit_output["objective_excluded_observation_count"] == 0
     assert fit_output["objective_backend"] == "exact_joint_linear"
+
+
+@covers("M11-009")
+def test_encoding_rejects_duplicate_gene_states_r5_03() -> None:
+    """R5-03 encoding boundary: two states of one gene used to encode as two
+    active main effects plus an impossible same-gene pair effect
+    (active_gene_count 2.0), so the posterior scored a genotype no executor
+    can realize. canonicalize_genotype now fails closed, which closes every
+    fit/suggest scoring path at once."""
+
+    registry = _fixture_registry()
+    conflicted = (
+        GeneStateRef(gene_id="io.chunk", state_id="chunk_default"),
+        GeneStateRef(gene_id="io.chunk", state_id="chunk_large"),
+    )
+    with pytest.raises(ValidationFailure, match="conflicting states"):
+        canonicalize_genotype(conflicted, registry=registry)
+    with pytest.raises(ValidationFailure, match="conflicting states"):
+        encode_candidate("cand_dup", conflicted, registry=registry)
+
+    # A one-state-per-gene genotype still encodes, with honest counts.
+    encoded = encode_candidate(
+        "cand_ok",
+        (
+            GeneStateRef(gene_id="io.chunk", state_id="chunk_large"),
+            GeneStateRef(gene_id="parser.matcher", state_id="matcher_compiled"),
+        ),
+        registry=registry,
+    )
+    assert encoded.global_features["active_gene_count"] == 2.0
+    assert all(pair_ref.count("io.chunk=") <= 1 for pair_ref in encoded.pair_effects)

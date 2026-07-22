@@ -4,7 +4,10 @@ import hashlib
 
 from collections.abc import Mapping, Sequence
 
-from autoclanker.bayes_layer.adapters.protocols import AdapterProbeResult
+from autoclanker.bayes_layer.adapters.protocols import (
+    AdapterProbeResult,
+    require_single_state_per_gene,
+)
 from autoclanker.bayes_layer.config import BayesLayerConfig, load_bayes_layer_config
 from autoclanker.bayes_layer.eval_contract import capture_eval_contract
 from autoclanker.bayes_layer.registry import GeneRegistry, build_fixture_registry
@@ -53,6 +56,7 @@ class FixtureAdapter:
         genotype: Sequence[GeneStateRef],
     ) -> Mapping[str, JsonValue]:
         ordered = self._registry.canonicalize_members(genotype)
+        require_single_state_per_gene(ordered, adapter_kind=self.kind)
         return {
             "adapter_kind": self.kind,
             "genotype": [
@@ -71,6 +75,10 @@ class FixtureAdapter:
         execution_context: EvalExecutionContext | None = None,
     ) -> ValidEvalResult:
         ordered = self._registry.canonicalize_members(genotype)
+        # A duplicate-gene genotype would score both states as active here
+        # (an outcome no real executor can realize); fail closed like every
+        # other adapter boundary.
+        require_single_state_per_gene(ordered, adapter_kind=self.kind)
         state_keys = {ref.canonical_key for ref in ordered}
         contract = self.capture_eval_contract()
 
