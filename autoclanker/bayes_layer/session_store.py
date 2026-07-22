@@ -384,6 +384,16 @@ class FilesystemSessionStore:
         summary) are archived under the same ``.pre-reinit-<stamp>`` suffix:
         a surviving ``surface_overlay.json`` would otherwise contradict a
         manifest whose ``surface_overlay_active`` flag says ``false``.
+
+        The run-derived artifacts (posterior summary, belief delta summary,
+        query, frontier status, commit decision, proposal ledger, influence
+        summary, RESULTS markdown, the four plots, and the observation
+        quarantine) are archived under the same stamp too: a surviving
+        ``frontier_status.json`` or ``proposal_ledger.json`` would otherwise
+        present the previous era's frontier and recommendations as current
+        state to ``status``, ``frontier-status``, and ``review-bundle``.
+        ``contract_events.jsonl`` is deliberately never archived — it is the
+        append-only cross-reinit provenance log.
         """
         session_path = self.session_path(session_id)
         stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -416,6 +426,19 @@ class FilesystemSessionStore:
             self._artifacts.compiled_preview,
             self._artifacts.compiled_priors,
             self._artifacts.canonicalization_summary,
+            self._artifacts.observations_quarantine,
+            self._artifacts.posterior_summary,
+            self._artifacts.belief_delta_summary,
+            self._artifacts.query,
+            self._artifacts.frontier_status,
+            self._artifacts.commit_decision,
+            self._artifacts.proposal_ledger,
+            self._artifacts.influence_summary,
+            self._artifacts.results_markdown,
+            self._artifacts.convergence_plot,
+            self._artifacts.candidate_rankings_plot,
+            self._artifacts.prior_graph_plot,
+            self._artifacts.posterior_graph_plot,
         ):
             artifact_path = session_path / filename
             if artifact_path.exists():
@@ -470,6 +493,25 @@ class FilesystemSessionStore:
                 str | None, raw.get("workspace_snapshot_mode")
             ),
         )
+
+    def _era_gate_passes(self, session_id: str, artifact_era_id: object) -> bool:
+        """Defense-in-depth for era-carrying run artifacts read back from disk.
+
+        The primary staleness closure is ``archive_session_evidence`` renaming
+        every run-derived artifact aside on forced re-init; this gate catches
+        anything that still slips through (a hand-restored archive, a crash
+        between archival and manifest write): an artifact whose recorded
+        ``era_id`` contradicts the manifest's is dropped at read instead of
+        being presented as current state. Artifacts without an ``era_id``
+        field and sessions without a readable manifest pass unchanged.
+        """
+        if not isinstance(artifact_era_id, str):
+            return True
+        try:
+            manifest_era_id = self.load_manifest(session_id).era_id
+        except (SessionFailure, ValidationFailure):
+            return True
+        return artifact_era_id == manifest_era_id
 
     def write_beliefs(self, session_id: str, beliefs: ValidatedBeliefBatch) -> Path:
         path = self._artifact_path(session_id, self._artifacts.beliefs)
@@ -754,6 +796,8 @@ class FilesystemSessionStore:
         if not path.exists():
             return None
         raw = load_serialized_payload(path)
+        if not self._era_gate_passes(session_id, raw.get("era_id")):
+            return None
 
         def _entry(item: Mapping[str, object]) -> BeliefDeltaEntry:
             return BeliefDeltaEntry(
@@ -1001,6 +1045,8 @@ class FilesystemSessionStore:
         if not path.exists():
             return None
         raw = load_serialized_payload(path)
+        if not self._era_gate_passes(session_id, raw.get("era_id")):
+            return None
         thresholds_raw = raw.get("thresholds")
         thresholds = (
             {}
@@ -1055,6 +1101,8 @@ class FilesystemSessionStore:
         if not path.exists():
             return None
         raw = load_serialized_payload(path)
+        if not self._era_gate_passes(session_id, raw.get("era_id")):
+            return None
         entries = tuple(
             ProposalLedgerEntry(
                 proposal_id=str(item["proposal_id"]),
@@ -1276,6 +1324,11 @@ class FilesystemSessionStore:
             if not posterior_summary_path.exists()
             else load_serialized_payload(posterior_summary_path)
         )
+        posterior_era_id = posterior_summary.get("era_id")
+        if isinstance(posterior_era_id, str) and posterior_era_id != manifest.era_id:
+            # Same defense-in-depth as _era_gate_passes: never present a
+            # stale-era posterior's backends as this session's current state.
+            posterior_summary = {}
         query_payload = self._load_query_payload(session_id)
         ranked_candidates_raw = query_payload.get("ranked_candidates", [])
         first_ranked_candidate = (

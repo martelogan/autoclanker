@@ -1221,6 +1221,244 @@ def test_session_overlay_flag_file_disagreement_fails_closed_r5_02(
     assert "overlay artifact is missing" in capsys.readouterr().err
 
 
+_RUN_DERIVED_ARTIFACTS = (
+    "posterior_summary.json",
+    "belief_delta_summary.json",
+    "query.json",
+    "frontier_status.json",
+    "commit_decision.json",
+    "proposal_ledger.json",
+    "influence_summary.json",
+    "RESULTS.md",
+    "convergence.png",
+    "candidate_rankings.png",
+    "belief_graph_prior.png",
+    "belief_graph_posterior.png",
+    "observations.quarantine.jsonl",
+)
+
+
+@covers("M11-006")
+def test_session_init_force_archives_run_derived_artifacts_r6_03(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R6-03: force re-init archives the run-derived artifacts too, so
+    status/frontier-status/review-bundle never present the previous era's
+    frontier, backends, or proposals as the fresh session's current state."""
+    session_root = tmp_path / "sessions"
+    session_id = "force_run_derived"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    candidate_path = _write_candidate(tmp_path, "cand_run_derived")
+    _run_eval(
+        session_root=session_root,
+        session_id=session_id,
+        candidate_path=candidate_path,
+        capsys=capsys,
+    )
+    for command in ("fit", "suggest", "recommend-commit"):
+        assert (
+            main(
+                [
+                    "session",
+                    command,
+                    "--session-id",
+                    session_id,
+                    "--session-root",
+                    str(session_root),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+    session_path = session_root / session_id
+    # The report/plot artifacts and the quarantine are part of the same
+    # closure even when this particular flow did not emit them.
+    for placeholder in (
+        "RESULTS.md",
+        "convergence.png",
+        "candidate_rankings.png",
+        "belief_graph_prior.png",
+        "belief_graph_posterior.png",
+        "observations.quarantine.jsonl",
+    ):
+        artifact_path = session_path / placeholder
+        if not artifact_path.exists():
+            artifact_path.write_bytes(b"stale-era placeholder")
+    for artifact_name in _RUN_DERIVED_ARTIFACTS:
+        assert (session_path / artifact_name).exists(), artifact_name
+
+    # Sanity guard: pre-reinit the stale artifacts really do drive status.
+    assert (
+        main(
+            [
+                "session",
+                "status",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    stale_status = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert cast(int, stale_status["frontier_candidate_count"]) > 0
+    assert stale_status["last_objective_backend"] is not None
+    assert cast(int, stale_status["proposal_entry_count"]) > 0
+
+    assert (
+        main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                session_id,
+                "--era-id",
+                "era_dedup_v2",
+                "--session-root",
+                str(session_root),
+                "--force",
+            ]
+        )
+        == 0
+    )
+    reinit_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+
+    # Every run-derived artifact was renamed aside — archived, never deleted.
+    archived_names: list[str] = []
+    for artifact_name in _RUN_DERIVED_ARTIFACTS:
+        assert not (session_path / artifact_name).exists(), artifact_name
+        stem, suffix = artifact_name.rsplit(".", 1)
+        archived = list(session_path.glob(f"{stem}.pre-reinit-*.{suffix}"))
+        assert len(archived) == 1, artifact_name
+        archived_names.append(archived[0].name)
+    # The provenance log itself is append-only and never archived.
+    assert (session_path / "contract_events.jsonl").exists()
+    assert not list(session_path.glob("contract_events.pre-reinit-*"))
+
+    # The archived names surface in both the init output and the event.
+    force_reinit = cast(dict[str, object], reinit_payload["force_reinit"])
+    reported = cast(list[str], force_reinit["archived_artifacts"])
+    assert set(archived_names) <= set(reported)
+    assert force_reinit["archived_observations"] == 1
+    assert isinstance(force_reinit["previous_contract_digest"], str)
+    events = [
+        cast(dict[str, object], json.loads(line))
+        for line in (session_path / "contract_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    force_events = [event for event in events if event["event"] == "force_reinit"]
+    assert len(force_events) == 1
+    assert cast(list[str], force_events[0]["archived_artifacts"]) == reported
+
+    # status: zero frontier candidates, no proposals, null backends.
+    assert (
+        main(
+            [
+                "session",
+                "status",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    status_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert status_payload["era_id"] == "era_dedup_v2"
+    assert status_payload["observation_count"] == 0
+    assert status_payload["quarantined_observation_count"] == 0
+    assert status_payload["frontier_candidate_count"] == 0
+    assert status_payload["pending_query_count"] == 0
+    assert status_payload["proposal_entry_count"] == 0
+    assert status_payload.get("latest_proposal_id") is None
+    assert status_payload.get("last_objective_backend") is None
+    assert status_payload.get("last_acquisition_backend") is None
+    assert status_payload.get("last_follow_up_query_type") is None
+
+    # frontier-status: an empty frontier, not the previous era's.
+    assert (
+        main(
+            [
+                "session",
+                "frontier-status",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    frontier_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    frontier_summary = cast(dict[str, object], frontier_payload["frontier_summary"])
+    assert frontier_summary["candidate_count"] == 0
+    assert frontier_summary["family_count"] == 0
+
+    # review-bundle: fresh era, no inherited proposals.
+    assert (
+        main(
+            [
+                "session",
+                "review-bundle",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    bundle_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert cast(dict[str, object], bundle_payload["session"])["era_id"] == (
+        "era_dedup_v2"
+    )
+    assert bundle_payload["proposals"] == []
+
+    # Defense-in-depth: a hand-restored stale-era artifact is dropped at
+    # read (era gate) instead of being presented as current state.
+    for restored in ("proposal_ledger.json", "posterior_summary.json"):
+        stem, suffix = restored.rsplit(".", 1)
+        archived_file = next(session_path.glob(f"{stem}.pre-reinit-*.{suffix}"))
+        (session_path / restored).write_bytes(archived_file.read_bytes())
+    assert (
+        main(
+            [
+                "session",
+                "status",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    tampered_status = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert tampered_status["proposal_entry_count"] == 0
+    assert tampered_status.get("latest_proposal_id") is None
+    assert tampered_status.get("last_objective_backend") is None
+    assert (
+        main(
+            [
+                "session",
+                "review-bundle",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    tampered_bundle = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert tampered_bundle["proposals"] == []
+
+
 @covers("M11-008")
 def test_session_init_rejects_traversal_and_absolute_session_ids(
     tmp_path: Path,

@@ -911,6 +911,12 @@ def build_review_bundle(
     posterior_payload = _load_json_artifact(
         store.artifact_path(session_id, store.artifact_filenames.posterior_summary)
     )
+    if posterior_payload is not None:
+        posterior_era_id = posterior_payload.get("era_id")
+        if isinstance(posterior_era_id, str) and posterior_era_id != manifest.era_id:
+            # Defense-in-depth mirror of the store's era gate: a stale-era
+            # posterior never feeds the bundle's briefs as current state.
+            posterior_payload = None
     ranked_candidates = tuple(
         cast(Mapping[str, object], item)
         for item in _summary_list(

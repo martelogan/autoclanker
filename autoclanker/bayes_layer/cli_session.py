@@ -66,6 +66,7 @@ from autoclanker.bayes_layer.review_bundle import (
     normalized_session_status,
 )
 from autoclanker.bayes_layer.session_store import (
+    ArchivedSessionEvidence,
     FilesystemSessionStore,
     require_safe_session_id,
 )
@@ -930,6 +931,7 @@ def handle_init(args: argparse.Namespace) -> dict[str, JsonValue]:
         except (SessionFailure, ValidationFailure):
             previous_contract_digest = None
     eval_contract = adapter.capture_eval_contract()
+    archived: ArchivedSessionEvidence | None = None
     if reinitializing:
         archived = store.archive_session_evidence(session_id)
         store.append_contract_event(
@@ -1005,6 +1007,14 @@ def handle_init(args: argparse.Namespace) -> dict[str, JsonValue]:
         payload["canonicalization_summary"] = canonicalization_summary_payload
     if surface_overlay_payload is not None:
         payload["surface_overlay"] = surface_overlay_payload
+    if archived is not None:
+        # Mirror of the force_reinit provenance event: the caller sees exactly
+        # which stale artifacts were renamed aside, without reading the log.
+        payload["force_reinit"] = {
+            "archived_observations": archived.observation_count,
+            "archived_artifacts": list(archived.archived_artifacts),
+            "previous_contract_digest": previous_contract_digest,
+        }
     return payload
 
 

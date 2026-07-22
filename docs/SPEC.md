@@ -226,10 +226,21 @@ Requirements:
   is enabled;
 - persist the locked contract at `session init`; refuse to re-initialize an
   existing session without `--force`, which archives — never deletes — prior
-  observations, eval-run records, and the previous belief epoch's artifacts
+  observations, eval-run records, the previous belief epoch's artifacts
   (beliefs, surface overlay, compiled preview, compiled priors, and
-  canonicalization summary, as present) under `.pre-reinit-<stamp>` names,
-  and records a `force_reinit` provenance event listing the archived names;
+  canonicalization summary, as present), and the previous run-derived
+  artifacts (posterior summary, belief delta summary, query, frontier status,
+  commit decision, proposal ledger, influence summary, RESULTS markdown, the
+  rendered plots, and the observation quarantine, as present) under
+  `.pre-reinit-<stamp>` names, so `session status`, `session frontier-status`,
+  and `session review-bundle` never present the previous era's frontier,
+  backends, or proposals as the fresh session's current state; the append-only
+  `contract_events.jsonl` provenance log is never archived; the `force_reinit`
+  provenance event and the `force_reinit` block of the init output both list
+  the archived names; as defense in depth, era-carrying run artifacts
+  (posterior summary, belief delta summary, commit decision, proposal ledger)
+  whose recorded `era_id` contradicts the manifest's are dropped at read
+  rather than surfaced as current state;
 - support an explicit `session relock-contract` verb that re-captures the
   contract with recorded provenance (required `--reason`, both digests,
   timestamp, and actor) instead of forcing a full re-init;
