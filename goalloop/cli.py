@@ -64,6 +64,7 @@ from goalloop.model import (
     parse_audit_rounds,
     pin_drift,
     rebuild_audit_log,
+    reject_line_boundary_chars,
     render_tracker_row,
     round_satisfies_policy,
     tracker_file_digest,
@@ -974,11 +975,16 @@ def _parse_triaged_findings(
                 )
             severity = str(raw_severity)
         for label, value in (("title", title), ("evidence", evidence)):
-            if "|" in value or "\n" in value or "\r" in value:
+            if "|" in value:
                 raise ValueError(
-                    f"Finding {label} must not contain '|' or newlines (they "
-                    f"would corrupt the tracker table): {value!r}"
+                    f"Finding {label} must not contain '|' (it would corrupt "
+                    f"the tracker table): {value!r}"
                 )
+            # Reject the FULL line-boundary set, not just \n/\r: the audit log
+            # is parsed with splitlines(), so a U+2028/U+2029/NEL/etc. in a
+            # title or evidence would inject a forged '## Round N' or
+            # '- COUNTERSIGNED' line and flip convergence with no verdict file.
+            reject_line_boundary_chars(f"Finding {label}", value)
         if (
             verdict == "confirmed"
             and severity is None
@@ -1189,11 +1195,15 @@ def _parse_countersign_verdict(raw: bytes) -> tuple[str, str]:
             "Countersign statement must be a non-empty string (the auditor's "
             "acceptance of the refutations, or the grounds for the contest)."
         )
-    if "|" in statement or "\n" in statement or "\r" in statement:
+    if "|" in statement:
         raise ValueError(
-            "Countersign statement must not contain '|' or newlines "
+            "Countersign statement must not contain '|' "
             f"(the audit-log line is single-line): {statement!r}"
         )
+    # Same line-boundary hardening as finding titles/evidence: a statement is
+    # written to the audit log as one line, so any splitlines() boundary would
+    # let a countersign statement inject a further forged log line.
+    reject_line_boundary_chars("Countersign statement", statement)
     return verdict, statement
 
 

@@ -62,6 +62,25 @@ GATE_TIMEOUT_EXIT_CODE: Final = 124
 # Actor attribution on history/audit events: GOALLOOP_ACTOR names the driving
 # harness or agent explicitly; USER is the ambient fallback.
 ACTOR_ENV: Final = "GOALLOOP_ACTOR"
+# Every character `str.splitlines()` treats as a line boundary BEYOND the "\n"
+# and "\r" already screened by the CLI validators. Any of these embedded in a
+# value that reaches the single-line audit log — a finding title/evidence, or
+# the actor interpolated into a round header — would be re-read as a distinct
+# log line by `parse_audit_rounds`/`last_audit_round_section` (both split on
+# `splitlines()`), letting an unprivileged string forge a `## Round N` header
+# or a `- COUNTERSIGNED` line and flip convergence with no verdict file. So we
+# fail closed on the whole set: U+000B VT, U+000C FF, U+001C-U+001E FS/GS/RS,
+# U+0085 NEL, U+2028 LINE SEPARATOR, U+2029 PARAGRAPH SEPARATOR.
+LINE_BOUNDARY_CHARS: Final = (
+    "\x0b",  # U+000B LINE TABULATION (vertical tab)
+    "\x0c",  # U+000C FORM FEED
+    "\x1c",  # U+001C FILE SEPARATOR
+    "\x1d",  # U+001D GROUP SEPARATOR
+    "\x1e",  # U+001E RECORD SEPARATOR
+    "\x85",  # U+0085 NEXT LINE (NEL)
+    " ",  # U+2028 LINE SEPARATOR
+    " ",  # U+2029 PARAGRAPH SEPARATOR
+)
 REQUIREMENT_ID_RE: Final = re.compile(r"^[A-Z]+\d*-\d+$")
 # Charter pin values: full lowercase sha256 hex of the pinned file's bytes.
 _PIN_SHA256_RE: Final = re.compile(r"^[0-9a-f]{64}$")
@@ -607,9 +626,40 @@ def event_timestamp() -> str:
     return datetime.now(tz=UTC).isoformat()
 
 
+def reject_line_boundary_chars(label: str, value: str) -> None:
+    """Fail closed if ``value`` carries any character the audit log treats as a
+    line boundary.
+
+    The audit log is a single-line-per-record grammar parsed with
+    ``str.splitlines()``, which honors far more than ``\\n``/``\\r`` (see
+    :data:`LINE_BOUNDARY_CHARS`). Any of those embedded in a value that reaches
+    a log line — a finding title/evidence, or the actor in a round header —
+    would inject a synthetic ``## Round N`` or ``- COUNTERSIGNED`` line and
+    forge convergence. Callers screen ``\\n``/``\\r`` (and ``|``) separately;
+    this closes the residual boundary set with a validation error.
+    """
+    for boundary in ("\n", "\r", *LINE_BOUNDARY_CHARS):
+        if boundary in value:
+            raise ValueError(
+                f"{label} must not contain line/paragraph separators or other "
+                "control characters that split lines (U+000A/000B/000C/000D/"
+                "001C-001E/0085/2028/2029); they would inject audit-log lines: "
+                f"{value!r}"
+            )
+
+
 def event_actor() -> str:
-    """Who is driving the loop: GOALLOOP_ACTOR, else USER, else 'unknown'."""
-    return os.environ.get(ACTOR_ENV) or os.environ.get("USER") or "unknown"
+    """Who is driving the loop: GOALLOOP_ACTOR, else USER, else 'unknown'.
+
+    The value is interpolated verbatim into the audit-log round header
+    (``… by <actor>``) and stamped on history events, so an attacker-controlled
+    ``GOALLOOP_ACTOR`` carrying a line boundary could forge a ``## Round N`` or
+    ``- COUNTERSIGNED`` line. We fail closed on the whole boundary set — an
+    actor is a short identifier and never legitimately contains one.
+    """
+    actor = os.environ.get(ACTOR_ENV) or os.environ.get("USER") or "unknown"
+    reject_line_boundary_chars("actor", actor)
+    return actor
 
 
 def audit_findings_digest(
