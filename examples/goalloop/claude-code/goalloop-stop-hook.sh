@@ -46,15 +46,33 @@ COUNTER_FILE="$ROOT/.goalloop-hook-iterations"
 cat > /dev/null
 
 # Runaway-cap validation. Fail CLOSED on a malformed GOALLOOP_MAX_ITERATIONS
-# (typo, empty, zero, negative, non-integer): a cap the hook cannot parse
-# cannot bound the loop, so allow the stop (exit 0, no stdout — the
-# non-blocking decision) with an explanatory message naming the bad value,
-# never fall through to blocking with the cap silently disabled. The counter
-# is left untouched so a corrected cap resumes from the true count.
+# (typo, empty, zero, negative, non-integer, or out of the shell integer
+# range): a cap the hook cannot parse OR cannot compare cannot bound the
+# loop, so allow the stop (exit 0, no stdout — the non-blocking decision)
+# with an explanatory message naming the bad value, never fall through to
+# blocking with the cap silently disabled. The counter is left untouched so
+# a corrected cap resumes from the true count.
 cap_valid=yes
 case "$MAX_ITERATIONS" in
   '' | *[!0-9]*) cap_valid=no ;;
 esac
+# A digit-only value can still overflow the shell's signed 64-bit integer
+# arithmetic (e.g. a 36-digit value), which makes every `[ ... -eq/-gt ... ]`
+# below error with "integer expression expected" and fall through to blocking
+# with the cap silently disabled. The lexical check above passes such values,
+# so bound-check the magnitude here against the 64-bit signed max as a
+# string-length + lexical guard (no arithmetic, so it never overflows itself).
+# Leading zeros are stripped first so 0-padded in-range values stay valid.
+if [ "$cap_valid" = yes ]; then
+  _cap_max=9223372036854775807
+  _cap_digits="${MAX_ITERATIONS#"${MAX_ITERATIONS%%[!0]*}"}"
+  [ -n "$_cap_digits" ] || _cap_digits=0
+  if [ "${#_cap_digits}" -gt "${#_cap_max}" ]; then
+    cap_valid=no
+  elif [ "${#_cap_digits}" -eq "${#_cap_max}" ] && [[ "$_cap_digits" > "$_cap_max" ]]; then
+    cap_valid=no
+  fi
+fi
 if [ "$cap_valid" = no ] || [ "$MAX_ITERATIONS" -eq 0 ]; then
   printf 'goalloop stop-hook: GOALLOOP_MAX_ITERATIONS=%s is not a positive integer — the runaway cap cannot bound this loop, so allowing the stop (fail closed); fix GOALLOOP_MAX_ITERATIONS and resume with `goalloop status --root %s`.\n' \
     "$MAX_ITERATIONS" "$ROOT" >&2

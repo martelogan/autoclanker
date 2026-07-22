@@ -53,6 +53,27 @@ def _require_float(mapping: Mapping[str, object], key: str) -> float:
     return numeric
 
 
+def _require_positive_float(mapping: Mapping[str, object], key: str) -> float:
+    """Numeric config value that must be finite and strictly positive.
+
+    The observation-noise floor and default are divisors in the exact and
+    heuristic objective posteriors (``_observation_precision`` floors variance
+    at ``max(floor, ...)`` before dividing, and the heuristic backend divides
+    by ``max(floor, sigma2_pool, ...)``). A ``0.0`` or negative value passes the
+    plain :func:`_require_float` finiteness check yet drives those divisions to
+    ``ZeroDivisionError`` (or a negative, non-physical precision) at fit time —
+    a loud crash after the config already loaded. Enforcing positivity here
+    keeps the finite-precision contract at intake, before any division site.
+    """
+
+    numeric = _require_float(mapping, key)
+    if numeric <= 0.0:
+        raise ValidationFailure(
+            f"Expected {key!r} to be a positive number; got {numeric}."
+        )
+    return numeric
+
+
 def _require_int(mapping: Mapping[str, object], key: str) -> int:
     value = mapping.get(key)
     if not isinstance(value, int):
@@ -351,8 +372,10 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
             max_pair_features=_require_int(
                 objective_surrogate_mapping, "max_pair_features"
             ),
-            observation_noise_floor=_require_float(observation_noise_mapping, "floor"),
-            observation_noise_default=_require_float(
+            observation_noise_floor=_require_positive_float(
+                observation_noise_mapping, "floor"
+            ),
+            observation_noise_default=_require_positive_float(
                 observation_noise_mapping, "default"
             ),
             observation_noise_prior_count=_require_float(

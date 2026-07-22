@@ -2272,3 +2272,32 @@ def test_load_bayes_layer_config_rejects_non_finite_noise_floor(tmp_path: Path) 
         bad_path.write_text(poisoned, encoding="utf-8")
         with pytest.raises(_ValidationFailure, match="finite"):
             load_bayes_layer_config(bad_path)
+
+
+def test_load_bayes_layer_config_rejects_non_positive_noise(tmp_path: Path) -> None:
+    """A zero or negative observation-noise floor/default is refused at load:
+    both are divisors in the exact and heuristic objective posteriors
+    (``_observation_precision`` divides by ``max(floor, ...)``; the heuristic
+    backend divides by ``max(floor, sigma2_pool, ...)``), so a ``0.0`` value
+    passes the finiteness check yet drives those divisions to a
+    ZeroDivisionError at fit time. ``_require_positive_float`` enforces the
+    finite-precision contract at intake, before any division site — the value
+    can never reach the fitting loop and crash it loudly."""
+    from autoclanker.bayes_layer.config import DEFAULT_BAYES_LAYER_CONFIG_PATH
+    from autoclanker.bayes_layer.types import ValidationFailure as _ValidationFailure
+
+    base_text = DEFAULT_BAYES_LAYER_CONFIG_PATH.read_text(encoding="utf-8")
+    # Both noise divisors and both non-positive tokens: a 0.0 floor, a 0.0
+    # default, and a negative floor must each be rejected at load.
+    cases = (
+        ("floor: 1.0e-4", "floor: 0.0", "positive"),
+        ("default: 0.25", "default: 0.0", "positive"),
+        ("floor: 1.0e-4", "floor: -1.0e-4", "positive"),
+    )
+    for old, new, match in cases:
+        poisoned = base_text.replace(old, new)
+        assert poisoned != base_text
+        bad_path = tmp_path / f"config_{new.replace(' ', '').replace(':', '_')}.yaml"
+        bad_path.write_text(poisoned, encoding="utf-8")
+        with pytest.raises(_ValidationFailure, match=match):
+            load_bayes_layer_config(bad_path)

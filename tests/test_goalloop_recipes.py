@@ -315,6 +315,71 @@ def test_stop_hook_fails_closed_on_malformed_max_iterations_r7_05(
 
 
 @covers("M10-003")
+def test_stop_hook_fails_closed_on_out_of_range_max_iterations_r8_06(
+    tmp_path: Path,
+) -> None:
+    """R8-06: a digit-only GOALLOOP_MAX_ITERATIONS beyond the shell's signed
+    64-bit integer range (e.g. a 36-digit value, or int64-max + 1) passed the
+    R7-05 lexical all-digits check but then made every `[ ... -eq/-gt ... ]`
+    comparison error (`integer expression expected`) and fall through to
+    decision:block with the runaway cap silently disabled — the loop became
+    unbounded, blocking forever. Such values must fail closed exactly like the
+    other malformed caps: allow the stop (exit 0, no block JSON) with a stderr
+    message naming the bad value, counter untouched. The exact int64 max stays
+    valid so the bound-check is a ceiling, not an off-by-one."""
+    loop_root = tmp_path / "loop"
+    loop_root.mkdir()
+    _init_loop(loop_root)
+    _write_tracker(loop_root, "| A-01 | ship the recipe | pytest | todo | |")
+    shim = _write_goalloop_shim(tmp_path)
+    counter = loop_root / COUNTER_FILENAME
+    counter.write_text("5\n", encoding="utf-8")
+    # Digit-only but out of range: a 36-digit value, int64-max + 1, and a
+    # 20-zero string (numerically 0 but arithmetic-overflowing) all fail closed.
+    for bad_cap in (
+        "999999999999999999999999999999999999",
+        "9223372036854775808",
+        "00000000000000000000",
+    ):
+        completed = _run_script(
+            STOP_HOOK,
+            stdin_text="{}",
+            env_overrides={
+                "GOALLOOP_ROOT": str(loop_root),
+                "GOALLOOP_BIN": str(shim),
+                "GOALLOOP_MAX_ITERATIONS": bad_cap,
+            },
+            cwd=tmp_path,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout.strip() == ""
+        assert (
+            f"GOALLOOP_MAX_ITERATIONS={bad_cap} is not a positive integer"
+            in completed.stderr
+        )
+        assert "fail closed" in completed.stderr
+        assert "goalloop status" in completed.stderr
+        assert counter.read_text(encoding="utf-8") == "5\n"
+
+    # The exact signed 64-bit maximum is in range: the cap is enforced normally,
+    # so the hook blocks (goal not met) and advances the counter past 5.
+    in_range = _run_script(
+        STOP_HOOK,
+        stdin_text="{}",
+        env_overrides={
+            "GOALLOOP_ROOT": str(loop_root),
+            "GOALLOOP_BIN": str(shim),
+            "GOALLOOP_MAX_ITERATIONS": "9223372036854775807",
+        },
+        cwd=tmp_path,
+    )
+    assert in_range.returncode == 0, in_range.stderr
+    payload: Any = json.loads(in_range.stdout)
+    assert payload["decision"] == "block"
+    assert counter.read_text(encoding="utf-8").strip() == "6"
+
+
+@covers("M10-003")
 def test_codex_driver_exits_zero_without_codex_when_goal_already_met(
     tmp_path: Path,
 ) -> None:
