@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Literal, Protocol, cast
@@ -161,6 +162,19 @@ def _comparison_focus_from_query_mapping(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class ArchivedSessionEvidence:
+    """What a forced re-init renamed aside, for the provenance event.
+
+    ``observation_count`` counts the archived observation lines;
+    ``archived_artifacts`` lists the new ``.pre-reinit-<stamp>`` names so the
+    ``force_reinit`` event records exactly which stale files were moved.
+    """
+
+    observation_count: int
+    archived_artifacts: tuple[str, ...]
+
+
 class SessionStore(Protocol):
     @property
     def artifact_filenames(self) -> SessionArtifactConfig: ...
@@ -173,7 +187,7 @@ class SessionStore(Protocol):
 
     def manifest_exists(self, session_id: str) -> bool: ...
 
-    def archive_session_evidence(self, session_id: str) -> int: ...
+    def archive_session_evidence(self, session_id: str) -> ArchivedSessionEvidence: ...
 
     def append_contract_event(
         self, session_id: str, event: Mapping[str, JsonValue]
@@ -358,15 +372,27 @@ class FilesystemSessionStore:
         """Report manifest existence without the mkdir side effect of _artifact_path."""
         return (self.session_path(session_id) / self._artifacts.manifest).exists()
 
-    def archive_session_evidence(self, session_id: str) -> int:
-        """Archive observations and eval runs ahead of a forced re-init.
+    def archive_session_evidence(self, session_id: str) -> ArchivedSessionEvidence:
+        """Archive stale session evidence ahead of a forced re-init.
 
         The stale evidence is renamed — never deleted — so a fresh locked
-        contract can never silently coexist with old-digest observations.
-        Returns the number of archived observation lines.
+        contract can never silently coexist with old-digest observations,
+        and a fresh manifest (beliefs absent, overlay inactive) can never
+        silently coexist with the previous belief epoch's artifacts. Beyond
+        observations and eval runs, the belief-epoch artifacts (beliefs,
+        surface overlay, compiled preview, compiled priors, canonicalization
+        summary) are archived under the same ``.pre-reinit-<stamp>`` suffix:
+        a surviving ``surface_overlay.json`` would otherwise contradict a
+        manifest whose ``surface_overlay_active`` flag says ``false``.
         """
         session_path = self.session_path(session_id)
         stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S%fZ")
+
+        def _pre_reinit_name(filename: str) -> str:
+            name = Path(filename)
+            return f"{name.stem}.pre-reinit-{stamp}{name.suffix}"
+
+        archived_artifacts: list[str] = []
         observations_path = session_path / self._artifacts.observations
         archived_count = 0
         if observations_path.exists():
@@ -376,20 +402,30 @@ class FilesystemSessionStore:
                 if line.strip()
             )
             if archived_count:
-                observations_name = Path(self._artifacts.observations)
-                observations_path.rename(
-                    session_path
-                    / (
-                        f"{observations_name.stem}.pre-reinit-{stamp}"
-                        f"{observations_name.suffix}"
-                    )
-                )
+                archived_name = _pre_reinit_name(self._artifacts.observations)
+                observations_path.rename(session_path / archived_name)
+                archived_artifacts.append(archived_name)
         eval_runs_path = session_path / self._artifacts.eval_runs_dir
         if eval_runs_path.is_dir() and any(eval_runs_path.iterdir()):
-            eval_runs_path.rename(
-                session_path / f"{self._artifacts.eval_runs_dir}.pre-reinit-{stamp}"
-            )
-        return archived_count
+            archived_name = f"{self._artifacts.eval_runs_dir}.pre-reinit-{stamp}"
+            eval_runs_path.rename(session_path / archived_name)
+            archived_artifacts.append(archived_name)
+        for filename in (
+            self._artifacts.beliefs,
+            self._artifacts.surface_overlay,
+            self._artifacts.compiled_preview,
+            self._artifacts.compiled_priors,
+            self._artifacts.canonicalization_summary,
+        ):
+            artifact_path = session_path / filename
+            if artifact_path.exists():
+                archived_name = _pre_reinit_name(filename)
+                artifact_path.rename(session_path / archived_name)
+                archived_artifacts.append(archived_name)
+        return ArchivedSessionEvidence(
+            observation_count=archived_count,
+            archived_artifacts=tuple(archived_artifacts),
+        )
 
     def append_contract_event(
         self, session_id: str, event: Mapping[str, JsonValue]

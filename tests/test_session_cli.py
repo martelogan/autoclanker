@@ -986,6 +986,239 @@ def test_session_init_force_archives_observations_and_records_event(
     assert isinstance(event["new_contract_digest"], str)
     assert isinstance(event["at"], str)
     assert isinstance(event["actor"], str) and event["actor"]
+    archived_artifact_names = cast(list[str], event["archived_artifacts"])
+    assert archived_observations[0].name in archived_artifact_names
+    assert archived_eval_runs[0].name in archived_artifact_names
+
+
+_OVERLAY_IDEA = '["A repeated-format fast path probably helps this parser."]'
+_BELIEF_EPOCH_ARTIFACTS = (
+    "beliefs.yaml",
+    "surface_overlay.json",
+    "compiled_preview.json",
+    "compiled_priors.json",
+    "canonicalization_summary.json",
+)
+
+
+def _init_overlay_session(
+    *,
+    session_root: Path,
+    session_id: str,
+    capsys: pytest.CaptureFixture[str],
+) -> dict[str, object]:
+    assert (
+        main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                session_id,
+                "--era-id",
+                "era_overlay_v1",
+                "--session-root",
+                str(session_root),
+                "--ideas-json",
+                _OVERLAY_IDEA,
+                "--canonicalization-model",
+                "stub",
+            ]
+        )
+        == 0
+    )
+    payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert payload["surface_overlay_active"] is True
+    return payload
+
+
+def _write_overlay_probe_candidates(tmp_path: Path) -> Path:
+    """A candidate whose genotype only resolves through the stale overlay."""
+    candidates_path = tmp_path / "overlay_probe_candidates.json"
+    candidates_path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "candidate_id": "cand_overlay_probe",
+                        "genotype": [
+                            {
+                                "gene_id": "search.repeated_format_fast_path",
+                                "state_id": "path_compiled_context",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return candidates_path
+
+
+def test_session_init_force_archives_belief_epoch_artifacts_r5_02(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R5-02 part 1: force re-init archives the whole belief epoch, never
+    leaving a stale overlay behind a manifest that says it is inactive."""
+    session_root = tmp_path / "sessions"
+    session_id = "force_overlay_epoch"
+    init_payload = _init_overlay_session(
+        session_root=session_root,
+        session_id=session_id,
+        capsys=capsys,
+    )
+    assert (
+        main(
+            [
+                "session",
+                "apply-beliefs",
+                "--session-id",
+                session_id,
+                "--preview-digest",
+                str(init_payload["preview_digest"]),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    session_path = session_root / session_id
+    for artifact_name in _BELIEF_EPOCH_ARTIFACTS:
+        assert (session_path / artifact_name).exists()
+
+    assert (
+        main(
+            [
+                "session",
+                "init",
+                "--session-id",
+                session_id,
+                "--era-id",
+                "era_overlay_v2",
+                "--session-root",
+                str(session_root),
+                "--force",
+            ]
+        )
+        == 0
+    )
+    reinit_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert reinit_payload["surface_overlay_active"] is False
+
+    # Every belief-epoch artifact is renamed aside — archived, never deleted.
+    archived_names: list[str] = []
+    for artifact_name in _BELIEF_EPOCH_ARTIFACTS:
+        assert not (session_path / artifact_name).exists()
+        stem, suffix = artifact_name.rsplit(".", 1)
+        archived = list(session_path.glob(f"{stem}.pre-reinit-*.{suffix}"))
+        assert len(archived) == 1, artifact_name
+        archived_names.append(archived[0].name)
+
+    events = [
+        cast(dict[str, object], json.loads(line))
+        for line in (session_path / "contract_events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    force_events = [event for event in events if event["event"] == "force_reinit"]
+    assert len(force_events) == 1
+    recorded = cast(list[str], force_events[0]["archived_artifacts"])
+    assert sorted(recorded) == sorted(archived_names)
+
+    # Original repro closure: a candidate that only resolves through the old
+    # overlay is now refused exactly like on a never-overlaid session.
+    candidates_path = _write_overlay_probe_candidates(tmp_path)
+    assert (
+        main(
+            [
+                "session",
+                "suggest",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+                "--candidates-input",
+                str(candidates_path),
+            ]
+        )
+        == EXIT_VALIDATION_ERROR
+    )
+    assert "Unknown registry reference" in capsys.readouterr().err
+
+
+def test_session_overlay_flag_file_disagreement_fails_closed_r5_02(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R5-02 part 2: handlers refuse when `surface_overlay_active` and the
+    overlay artifact disagree — in either direction."""
+    session_root = tmp_path / "sessions"
+    overlay_payload = _init_overlay_session(
+        session_root=session_root,
+        session_id="overlay_source",
+        capsys=capsys,
+    )
+    del overlay_payload
+
+    # Direction 1: stale file present, manifest says inactive.
+    _init_plain_session(
+        session_root=session_root, session_id="stale_file", capsys=capsys
+    )
+    stale_overlay = session_root / "stale_file" / "surface_overlay.json"
+    stale_overlay.write_bytes(
+        (session_root / "overlay_source" / "surface_overlay.json").read_bytes()
+    )
+    candidates_path = _write_overlay_probe_candidates(tmp_path)
+    assert (
+        main(
+            [
+                "session",
+                "suggest",
+                "--session-id",
+                "stale_file",
+                "--session-root",
+                str(session_root),
+                "--candidates-input",
+                str(candidates_path),
+            ]
+        )
+        == EXIT_SESSION_ERROR
+    )
+    assert "stale overlay" in capsys.readouterr().err
+    assert (
+        main(
+            [
+                "session",
+                "fit",
+                "--session-id",
+                "stale_file",
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == EXIT_SESSION_ERROR
+    )
+    assert "stale overlay" in capsys.readouterr().err
+
+    # Direction 2: manifest records an active overlay, artifact is missing.
+    (session_root / "overlay_source" / "surface_overlay.json").unlink()
+    assert (
+        main(
+            [
+                "session",
+                "fit",
+                "--session-id",
+                "overlay_source",
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == EXIT_SESSION_ERROR
+    )
+    assert "overlay artifact is missing" in capsys.readouterr().err
 
 
 @covers("M11-008")

@@ -169,7 +169,13 @@ Requirements:
 - deterministic canonicalization must work without a model provider;
 - optional model assistance must be provider-agnostic and produce inspectable typed artifacts;
 - unresolved ideas must remain proposals or metadata-only suggestions;
-- session-local surface overlays must be explicit artifacts, not hidden state.
+- session-local surface overlays must be explicit artifacts, not hidden state;
+- the manifest's `surface_overlay_active` flag and the overlay artifact must
+  agree: session handlers apply the overlay only when the manifest marks it
+  active, and fail closed with a session error when flag and artifact disagree
+  in either direction — a stale overlay surviving on disk is never silently
+  applied, and a recorded overlay whose artifact is missing is never silently
+  skipped.
 - when a real model provider is configured, the public CLI must support a billed live canonicalization path over at least one shipped example target.
 
 ### 3.2 Compiled-prior preview
@@ -219,8 +225,11 @@ Requirements:
   benchmark should take a contract-scoped lease and whether soft stabilization
   is enabled;
 - persist the locked contract at `session init`; refuse to re-initialize an
-  existing session without `--force`, which archives prior observations and
-  records a `force_reinit` provenance event;
+  existing session without `--force`, which archives — never deletes — prior
+  observations, eval-run records, and the previous belief epoch's artifacts
+  (beliefs, surface overlay, compiled preview, compiled priors, and
+  canonicalization summary, as present) under `.pre-reinit-<stamp>` names,
+  and records a `force_reinit` provenance event listing the archived names;
 - support an explicit `session relock-contract` verb that re-captures the
   contract with recorded provenance (required `--reason`, both digests,
   timestamp, and actor) instead of forcing a full re-init;

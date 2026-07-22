@@ -522,8 +522,12 @@ autoclanker session relock-contract \
 The relock (like a forced re-init) is recorded in an append-only
 `contract_events.jsonl` provenance log with both digests, a timestamp, and the
 acting user. Re-running `session init` on an existing session id requires
-`--force`, which archives prior observations and eval runs rather than mixing
-them with the fresh contract. Repeated executions of the same candidate, seed,
+`--force`, which archives prior observations, eval runs, and the previous
+belief epoch's artifacts (beliefs, surface overlay, compiled preview and
+priors, canonicalization summary) rather than mixing them with the fresh
+contract; the `force_reinit` event records the archived names, and a session
+whose overlay artifact disagrees with its manifest flag fails closed rather
+than silently applying a stale gene surface. Repeated executions of the same candidate, seed,
 and replication under the same locked contract deduplicate by a content-derived
 `run_id`, so retried loops never double-count observations.
 

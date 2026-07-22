@@ -276,12 +276,53 @@ def _frontier_lookup(
     return {candidate.candidate_id: candidate for candidate in frontier.candidates}
 
 
+def _overlay_gated_registry(
+    *,
+    store: FilesystemSessionStore,
+    manifest: SessionManifest,
+    registry: GeneRegistry,
+) -> GeneRegistry:
+    """Apply the session surface overlay only when the manifest marks it active.
+
+    Fail-closed read gate: the manifest's ``surface_overlay_active`` flag and
+    the overlay artifact must agree. A stale overlay file surviving from a
+    previous belief epoch is never silently applied, and a recorded overlay
+    whose artifact is missing is never silently skipped — either mismatch is
+    a session-state contradiction and refuses instead of reshaping the gene
+    surface behind the manifest's back.
+    """
+    overlay = store.load_surface_overlay(manifest.session_id)
+    if manifest.surface_overlay_active:
+        if overlay is None:
+            raise SessionFailure(
+                f"Session {manifest.session_id!r} records an active surface "
+                "overlay but the overlay artifact is missing; refusing to "
+                "continue on a partial gene surface. Re-run `session init "
+                "--force` with the original beliefs to rebuild it."
+            )
+        return registry.with_overlay(overlay)
+    if overlay is not None:
+        raise SessionFailure(
+            f"Session {manifest.session_id!r} has a surface overlay artifact "
+            "but the manifest does not mark one active; refusing to apply a "
+            "stale overlay from a previous belief epoch. Re-run `session init "
+            "--force` (which archives the stale artifact) or remove it."
+        )
+    return registry
+
+
 def _load_active_beliefs_and_bundle(
     *,
     store: FilesystemSessionStore,
     manifest: SessionManifest,
     registry: GeneRegistry,
 ) -> tuple[ValidatedBeliefBatch, CompiledPriorBundle]:
+    """Load stored beliefs and compile them against the caller's registry.
+
+    ``registry`` must already be overlay-gated via ``_overlay_gated_registry``
+    — this helper deliberately does not reload the overlay artifact, so there
+    is exactly one place where overlay honesty is enforced.
+    """
     if manifest.beliefs_status == "preview_pending":
         raise SessionFailure(
             "Beliefs were previewed but not applied. Run `autoclanker session apply-beliefs` with the preview digest."
@@ -291,14 +332,10 @@ def _load_active_beliefs_and_bundle(
             _empty_beliefs(manifest.session_id, manifest.era_id),
             _empty_bundle(manifest.era_id),
         )
-    overlay = store.load_surface_overlay(manifest.session_id)
-    active_registry = (
-        registry.with_overlay(overlay) if overlay is not None else registry
-    )
     beliefs = store.load_beliefs(manifest.session_id)
     compiled = compile_beliefs(
         beliefs,
-        active_registry,
+        registry,
         EraState(era_id=manifest.era_id),
     )
     return beliefs, compiled
@@ -831,12 +868,13 @@ def handle_init(args: argparse.Namespace) -> dict[str, JsonValue]:
             previous_contract_digest = None
     eval_contract = adapter.capture_eval_contract()
     if reinitializing:
-        archived_observations = store.archive_session_evidence(session_id)
+        archived = store.archive_session_evidence(session_id)
         store.append_contract_event(
             session_id,
             {
                 "event": "force_reinit",
-                "archived_observations": archived_observations,
+                "archived_observations": archived.observation_count,
+                "archived_artifacts": list(archived.archived_artifacts),
                 "previous_contract_digest": previous_contract_digest,
                 "new_contract_digest": eval_contract.contract_digest,
                 "at": datetime.now(tz=UTC).isoformat(),
@@ -923,10 +961,11 @@ def handle_apply_beliefs(args: argparse.Namespace) -> dict[str, JsonValue]:
         raise SessionFailure(
             "Preview digest mismatch. Re-run `autoclanker session status` and apply the recorded digest."
         )
-    registry = _registry_from_config(adapter_config)
-    overlay = store.load_surface_overlay(args.session_id)
-    if overlay is not None:
-        registry = registry.with_overlay(overlay)
+    registry = _overlay_gated_registry(
+        store=store,
+        manifest=manifest,
+        registry=_registry_from_config(adapter_config),
+    )
     beliefs = store.load_beliefs(args.session_id)
     compiled = compile_beliefs(
         beliefs,
@@ -1078,10 +1117,11 @@ def handle_fit(args: argparse.Namespace) -> dict[str, JsonValue]:
     adapter_config = _load_adapter_config(args.adapter_config)
     store = _store(args.session_root, adapter_config)
     manifest = store.load_manifest(args.session_id)
-    registry = _registry_from_config(adapter_config)
-    overlay = store.load_surface_overlay(args.session_id)
-    if overlay is not None:
-        registry = registry.with_overlay(overlay)
+    registry = _overlay_gated_registry(
+        store=store,
+        manifest=manifest,
+        registry=_registry_from_config(adapter_config),
+    )
     observations = store.read_observations(args.session_id)
     beliefs, compiled = _load_active_beliefs_and_bundle(
         store=store,
@@ -1135,10 +1175,11 @@ def handle_suggest(args: argparse.Namespace) -> dict[str, JsonValue]:
     adapter_config = _load_adapter_config(args.adapter_config)
     store = _store(args.session_root, adapter_config)
     manifest = store.load_manifest(args.session_id)
-    registry = _registry_from_config(adapter_config)
-    overlay = store.load_surface_overlay(args.session_id)
-    if overlay is not None:
-        registry = registry.with_overlay(overlay)
+    registry = _overlay_gated_registry(
+        store=store,
+        manifest=manifest,
+        registry=_registry_from_config(adapter_config),
+    )
     observations = store.read_observations(args.session_id)
     beliefs, compiled = _load_active_beliefs_and_bundle(
         store=store,
@@ -1254,10 +1295,11 @@ def handle_run_frontier(args: argparse.Namespace) -> dict[str, JsonValue]:
     adapter_config = _load_adapter_config(args.adapter_config)
     store = _store(args.session_root, adapter_config)
     manifest = store.load_manifest(args.session_id)
-    registry = _registry_from_config(adapter_config)
-    overlay = store.load_surface_overlay(args.session_id)
-    if overlay is not None:
-        registry = registry.with_overlay(overlay)
+    registry = _overlay_gated_registry(
+        store=store,
+        manifest=manifest,
+        registry=_registry_from_config(adapter_config),
+    )
     beliefs, compiled = _load_active_beliefs_and_bundle(
         store=store,
         manifest=manifest,
@@ -1323,10 +1365,11 @@ def handle_next(args: argparse.Namespace) -> dict[str, JsonValue]:
     adapter_config = _load_adapter_config(args.adapter_config)
     store = _store(args.session_root, adapter_config)
     manifest = store.load_manifest(args.session_id)
-    registry = _registry_from_config(adapter_config)
-    overlay = store.load_surface_overlay(args.session_id)
-    if overlay is not None:
-        registry = registry.with_overlay(overlay)
+    registry = _overlay_gated_registry(
+        store=store,
+        manifest=manifest,
+        registry=_registry_from_config(adapter_config),
+    )
     # Preview-then-apply is enforced before anything else happens: a
     # preview_pending session fails here exactly like fit/suggest would.
     beliefs, compiled = _load_active_beliefs_and_bundle(
@@ -1466,10 +1509,11 @@ def handle_recommend_commit(args: argparse.Namespace) -> dict[str, JsonValue]:
     adapter_config = _load_adapter_config(args.adapter_config)
     store = _store(args.session_root, adapter_config)
     manifest = store.load_manifest(args.session_id)
-    registry = _registry_from_config(adapter_config)
-    overlay = store.load_surface_overlay(args.session_id)
-    if overlay is not None:
-        registry = registry.with_overlay(overlay)
+    registry = _overlay_gated_registry(
+        store=store,
+        manifest=manifest,
+        registry=_registry_from_config(adapter_config),
+    )
     observations = store.read_observations(args.session_id)
     _beliefs, compiled = _load_active_beliefs_and_bundle(
         store=store,
@@ -1575,10 +1619,11 @@ def handle_render_report(args: argparse.Namespace) -> dict[str, JsonValue]:
     adapter_config = _load_adapter_config(args.adapter_config)
     store = _store(args.session_root, adapter_config)
     manifest = store.load_manifest(args.session_id)
-    registry = _registry_from_config(adapter_config)
-    overlay = store.load_surface_overlay(args.session_id)
-    if overlay is not None:
-        registry = registry.with_overlay(overlay)
+    registry = _overlay_gated_registry(
+        store=store,
+        manifest=manifest,
+        registry=_registry_from_config(adapter_config),
+    )
     observations = store.read_observations(args.session_id)
     _beliefs, compiled = _load_active_beliefs_and_bundle(
         store=store,
