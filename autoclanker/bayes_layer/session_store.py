@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import IO, Literal, Protocol, cast
 
 import yaml
 
@@ -593,11 +593,10 @@ class FilesystemSessionStore:
             handle.write(serialized + "\n")
         return observation, False
 
-    def _load_quarantined_digests(self, quarantine_path: Path) -> set[str]:
-        if not quarantine_path.exists():
-            return set()
+    @staticmethod
+    def _parse_quarantined_digests(handle: IO[str]) -> set[str]:
         digests: set[str] = set()
-        for line in quarantine_path.read_text(encoding="utf-8").splitlines():
+        for line in handle.read().splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
@@ -617,15 +616,11 @@ class FilesystemSessionStore:
         self,
         quarantine_path: Path,
         *,
-        known_digests: set[str],
         line_number: int,
         raw_line: str,
         error: str,
     ) -> None:
         digest = hashlib.sha256(raw_line.encode("utf-8")).hexdigest()
-        if digest in known_digests:
-            return
-        known_digests.add(digest)
         record: dict[str, JsonValue] = {
             "quarantined_at": datetime.now(tz=UTC).isoformat(),
             "source_line": line_number,
@@ -633,7 +628,18 @@ class FilesystemSessionStore:
             "raw_line": raw_line,
             "line_sha256": digest,
         }
-        locked_append_line(quarantine_path, json.dumps(record, sort_keys=True))
+        # Load the existing digests, test membership, and append all under one
+        # held sidecar lock (mirroring append_observation_if_absent): two
+        # concurrent readers observing the same corrupt line can never both
+        # append it, so the content-hashed idempotence promised in the reader's
+        # docstring holds cross-thread and cross-process, not just per-reader.
+        with locked_file(quarantine_path, mode="a+") as handle:
+            handle.seek(0)
+            if digest in self._parse_quarantined_digests(handle):
+                return
+            # "a+" keeps writes at end-of-file, so this stays a single-write
+            # append under the same lock as the membership check above.
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
 
     def read_observations_with_quarantine(
         self, session_id: str
@@ -653,7 +659,6 @@ class FilesystemSessionStore:
         quarantine_path = self._artifact_path(
             session_id, self._artifacts.observations_quarantine
         )
-        known_digests: set[str] | None = None
         observations: list[ValidEvalResult] = []
         quarantined_count = 0
         for line_number, line in enumerate(
@@ -681,11 +686,8 @@ class FilesystemSessionStore:
                         f"Invalid observation in {path} at line {line_number}: {exc}"
                     )
             quarantined_count += 1
-            if known_digests is None:
-                known_digests = self._load_quarantined_digests(quarantine_path)
             self._quarantine_observation_line(
                 quarantine_path,
-                known_digests=known_digests,
                 line_number=line_number,
                 raw_line=line,
                 error=error,

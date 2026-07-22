@@ -5,6 +5,7 @@ import contextlib
 import csv
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -37,7 +38,14 @@ def _cargo_timeout_sec() -> float:
         value = float(raw)
     except ValueError:
         return DEFAULT_CARGO_TIMEOUT_SEC
-    return value if value > 0 else DEFAULT_CARGO_TIMEOUT_SEC
+    # A NaN or infinite deadline never fires, so a non-finite knob silently
+    # disables the bound the M11 invariant guarantees; reject it and fall back
+    # to the default. (clankerprof must not import autoclanker's shared timeout
+    # helper — one-way dependency direction — so this mirrors the sanctioned
+    # math.isfinite pattern inline.)
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_CARGO_TIMEOUT_SEC
+    return value
 
 
 @contextlib.contextmanager

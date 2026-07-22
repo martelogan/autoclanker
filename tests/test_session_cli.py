@@ -14,6 +14,7 @@ from autoclanker.bayes_layer.cli_session import handle_ingest_eval, handle_run_e
 from autoclanker.bayes_layer.session_store import FilesystemSessionStore
 from autoclanker.bayes_layer.types import (
     JsonValue,
+    SessionFailure,
     ValidAdapterConfig,
     ValidationFailure,
     to_json_value,
@@ -178,6 +179,82 @@ def test_corrupt_observation_line_is_quarantined_not_fatal(
     assert second_status["quarantined_observation_count"] == 1
     assert second_status["observation_count"] == 1
     assert len(quarantine_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_concurrent_quarantine_readers_append_corrupt_line_once(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two readers race the corrupt-line quarantine against a session holding
+    one corrupt observation. The load-existing-digests + membership test +
+    append must happen under one held sidecar lock, so both readers observing
+    the same corrupt line can never both append it. Synchronizing both threads
+    at the entry of the quarantine helper forces the window the pre-fix code
+    left open (load outside the lock → two appends); the fix must collapse it
+    to exactly one sidecar record, honoring the reader's content-hash
+    idempotence docstring cross-thread and cross-process."""
+    session_root, session_id = _build_session_with_one_observation(tmp_path, capsys)
+    observations_path = session_root / session_id / "observations.jsonl"
+    quarantine_path = session_root / session_id / "observations.quarantine.jsonl"
+    with observations_path.open("a", encoding="utf-8") as handle:
+        handle.write("{broken\n")
+
+    # Force both readers inside the quarantine helper simultaneously, so the
+    # load+check+append genuinely races. With the check-under-lock fix the
+    # sidecar append lock serializes them into a single record.
+    entry_barrier = threading.Barrier(2)
+    original_quarantine = (
+        FilesystemSessionStore._quarantine_observation_line  # pyright: ignore[reportPrivateUsage]
+    )
+
+    def _barriered_quarantine(
+        self: FilesystemSessionStore, *args: object, **kwargs: object
+    ) -> None:
+        entry_barrier.wait(timeout=10)
+        original_quarantine(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        FilesystemSessionStore,
+        "_quarantine_observation_line",
+        _barriered_quarantine,
+    )
+
+    store = FilesystemSessionStore(root=session_root)
+    start_barrier = threading.Barrier(2)
+    counts: list[int] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def _read() -> None:
+        start_barrier.wait(timeout=10)
+        try:
+            _observations, quarantined = store.read_observations_with_quarantine(
+                session_id
+            )
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion
+            with lock:
+                errors.append(exc)
+            return
+        with lock:
+            counts.append(quarantined)
+
+    threads = [threading.Thread(target=_read) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors
+    # Each reader still reports the one corrupt line it skipped...
+    assert counts == [1, 1]
+    # ...but the sidecar holds exactly one record: the concurrent readers did
+    # not double-append the same content-hashed digest.
+    sidecar_lines = quarantine_path.read_text(encoding="utf-8").splitlines()
+    assert len(sidecar_lines) == 1
+    record = cast(dict[str, object], json.loads(sidecar_lines[0]))
+    assert record["raw_line"] == "{broken"
+    assert isinstance(record["line_sha256"], str)
 
 
 def _init_plain_session(
@@ -570,6 +647,100 @@ def test_ingest_eval_refuses_reused_candidate_id_with_changed_genotype(
     assert stored["run_id"] == run_id
     stored_genotype = cast("list[dict[str, str]]", stored["intended_genotype"])
     assert [ref["state_id"] for ref in stored_genotype] == ["matcher_compiled"]
+
+
+def test_run_eval_concurrent_changed_genotype_refused_not_aliased(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two run-eval writers race the SAME content-derived run_id under
+    DIFFERENT genotypes. The pre-read genotype gate (checked before execution)
+    only fires when the winner's line is already visible; a concurrent writer
+    that clears the pre-read before either appends must still be refused at the
+    post-append dedup, not silently aliased onto the winner's measurement.
+
+    Both adapter runs are synchronized on a barrier so each thread provably
+    clears the pre-read observation scan before either performs the atomic
+    append. The winner appends (deduplicated=False); the loser observes
+    deduplicated=True and must raise the fail-closed SessionFailure rather than
+    return the stored (different-genotype) observation. Regression for the
+    execution-path sibling of the ingest-path recheck (SPEC invariant 4)."""
+    session_root = tmp_path / "sessions"
+    session_id = "run_eval_concurrent_alias_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+
+    compiled_candidate = _write_candidate_with_state(
+        tmp_path, "same-id", state_id="matcher_compiled"
+    )
+    jit_candidate = _write_candidate_with_state(
+        tmp_path, "same-id", state_id="matcher_jit"
+    )
+
+    # Release both adapter calls together so each thread is provably past the
+    # pre-read observation scan before either can win the atomic append.
+    adapter_barrier = threading.Barrier(2)
+    original_evaluate = FixtureAdapter.evaluate_candidate
+
+    def _barriered_evaluate(
+        self: FixtureAdapter, *args: object, **kwargs: object
+    ) -> object:
+        adapter_barrier.wait(timeout=10)
+        return original_evaluate(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(FixtureAdapter, "evaluate_candidate", _barriered_evaluate)
+
+    start_barrier = threading.Barrier(2)
+    outputs: list[dict[str, JsonValue]] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def _run(candidate_path: Path) -> None:
+        namespace = argparse.Namespace(
+            adapter_config=None,
+            session_root=str(session_root),
+            session_id=session_id,
+            candidate_input=str(candidate_path),
+            seed=7,
+            replication_index=0,
+        )
+        start_barrier.wait(timeout=10)
+        try:
+            payload = handle_run_eval(namespace)
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion
+            with lock:
+                errors.append(exc)
+            return
+        with lock:
+            outputs.append(payload)
+
+    threads = [
+        threading.Thread(target=_run, args=(compiled_candidate,)),
+        threading.Thread(target=_run, args=(jit_candidate,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    # Exactly one writer succeeded; the concurrent different-genotype writer
+    # was refused fail-closed instead of silently aliased.
+    assert len(outputs) == 1
+    assert outputs[0]["deduplicated"] is False
+    assert len(errors) == 1
+    assert isinstance(errors[0], SessionFailure)
+    assert "reused for a different genotype" in str(errors[0])
+    assert "same-id" in str(errors[0])
+
+    # Only the winner's observation is on disk, byte-intact with its own
+    # genotype — nothing overwritten, nothing aliased.
+    observations_path = session_root / session_id / "observations.jsonl"
+    lines = observations_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    stored = cast(dict[str, object], json.loads(lines[0]))
+    stored_genotype = cast("list[dict[str, str]]", stored["intended_genotype"])
+    winning_state = [ref["state_id"] for ref in stored_genotype]
+    assert winning_state in (["matcher_compiled"], ["matcher_jit"])
 
 
 def _ingest_namespace(

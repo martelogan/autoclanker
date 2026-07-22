@@ -627,6 +627,19 @@ def _append_hardened_eval_result(
     stored, deduplicated = store.append_observation_if_absent(
         manifest.session_id, hardened
     )
+    if deduplicated:
+        # A concurrent executor won the append race: append_observation_if_absent
+        # dedups on run_id alone (never genotype), so a different-genotype writer
+        # that also cleared the pre-read gate would otherwise be silently aliased
+        # onto the winner's measurement. The sequential dedup branch above and the
+        # ingest path both recheck genotype here; mirror it so the fail-closed
+        # guarantee (SPEC invariant 4) holds under concurrency too.
+        _require_dedup_genotype_match(
+            candidate_id=candidate.candidate_id,
+            run_id=run_id,
+            stored_genotype=stored.intended_genotype,
+            requested_genotype=candidate.genotype,
+        )
     _write_eval_run_record(
         store=store,
         session_id=manifest.session_id,

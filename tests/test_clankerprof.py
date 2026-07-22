@@ -5275,6 +5275,42 @@ def test_clankerprof_real_profile_parity_helper_requires_opt_in(
     assert "CLANKERPROF_REAL_PROFILE_PARITY" in error_payload["error"]
 
 
+def test_clankerprof_cargo_timeout_knob_rejects_non_finite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The `cargo run` timeout knob is a bounded-subprocess-timeout site
+    (M11 invariant 1): a non-finite value parses as a float but would silently
+    disable the bound — a NaN or infinite deadline never fires — so `inf`,
+    `-inf`, `+inf`, `Infinity`, and `nan` must all fall back to the default,
+    exactly like the shared autoclanker timeout helper. clankerprof cannot
+    import that helper (one-way dependency direction), so this mirrors the
+    sanctioned math.isfinite guard inline; enforce it here for this site."""
+    from clankerprof.parity import (
+        CARGO_TIMEOUT_ENV,
+        DEFAULT_CARGO_TIMEOUT_SEC,
+        _cargo_timeout_sec,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    monkeypatch.delenv(CARGO_TIMEOUT_ENV, raising=False)
+    assert _cargo_timeout_sec() == DEFAULT_CARGO_TIMEOUT_SEC
+
+    for rejected in (
+        "nan",
+        "inf",
+        "-inf",
+        "+inf",
+        "Infinity",
+        "not_a_number",
+        "0",
+        "-5",
+    ):
+        monkeypatch.setenv(CARGO_TIMEOUT_ENV, rejected)
+        assert _cargo_timeout_sec() == DEFAULT_CARGO_TIMEOUT_SEC, rejected
+
+    monkeypatch.setenv(CARGO_TIMEOUT_ENV, "42.5")
+    assert _cargo_timeout_sec() == 42.5
+
+
 @covers("M9-006")
 def test_clankerprof_real_profile_parity_helper_covers_legacy_target_artifacts(
     tmp_path: Path,
