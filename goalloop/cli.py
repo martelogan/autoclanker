@@ -1059,13 +1059,20 @@ def _parse_triaged_findings(
         raw_severity = finding.get("severity")
         severity: str | None = None
         if raw_severity is not None:
-            if raw_severity not in FINDING_SEVERITIES:
+            # The str check must come first: a list/dict severity is
+            # unhashable and would turn the frozenset membership test into a
+            # TypeError traceback instead of the stable exit-2 validation
+            # JSON naming the field.
+            if (
+                not isinstance(raw_severity, str)
+                or raw_severity not in FINDING_SEVERITIES
+            ):
                 raise ValueError(
                     f"Finding severity must be one of {sorted(FINDING_SEVERITIES)}; "
                     f"got {raw_severity!r}. Omit it to count as "
                     f"{DEFAULT_FINDING_SEVERITY} for convergence."
                 )
-            severity = str(raw_severity)
+            severity = raw_severity
         for label, value in (("title", title), ("evidence", evidence)):
             if "|" in value:
                 raise ValueError(

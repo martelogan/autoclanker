@@ -929,6 +929,46 @@ def test_audit_severity_vocabulary_and_fail_closed_default(
 
 
 @covers("M10-002")
+def test_audit_ingest_non_scalar_severity_is_validation_json_r6_05(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R6-05: a list/dict/non-string-scalar severity must produce the stable
+    exit-2 validation JSON naming the severity field — the unhashable values
+    used to reach the frozenset membership test and crash with a TypeError
+    traceback at exit 1."""
+    _init_loop(tmp_path, auditor="codex exec")
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    paths = LoopPaths(root=tmp_path)
+    findings = tmp_path / "findings.json"
+    tracker_before = paths.tracker.read_bytes()
+    for bad_severity in ([], ["major"], {"level": "major"}, 5, True):
+        findings.write_text(
+            json.dumps(
+                [
+                    {
+                        "title": "bad severity shape",
+                        "verdict": "confirmed",
+                        "evidence": "single fixture",
+                        "severity": bad_severity,
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        capsys.readouterr()
+        assert (
+            goalloop_main(["audit", "ingest", str(findings), "--root", str(tmp_path)])
+            == 2
+        )
+        error_payload: Any = json.loads(capsys.readouterr().err)
+        assert error_payload["ok"] is False
+        assert "severity must be one of" in error_payload["error"]
+        # Rejected before any write: no audit round, no tracker wave.
+        assert not paths.audit.exists()
+        assert paths.tracker.read_bytes() == tracker_before
+
+
+@covers("M10-002")
 def test_audit_ingest_rejects_severity_impersonating_titles(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

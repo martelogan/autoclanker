@@ -191,6 +191,91 @@ def test_stop_hook_iteration_cap_allows_stop_with_escalation(tmp_path: Path) -> 
 
 
 @covers("M10-003")
+def test_stop_hook_fails_closed_when_counter_root_unwritable_r6_04(
+    tmp_path: Path,
+) -> None:
+    """R6-04: an unwritable loop root used to reset the counter to 1 on every
+    invocation and emit decision:block forever; the cap must instead fail
+    closed — allow the stop with an explanatory stderr message."""
+    loop_root = tmp_path / "loop"
+    loop_root.mkdir()
+    _init_loop(loop_root)
+    _write_tracker(loop_root, "| A-01 | ship the recipe | pytest | todo | |")
+    shim = _write_goalloop_shim(tmp_path)
+    env = {
+        "GOALLOOP_ROOT": str(loop_root),
+        "GOALLOOP_BIN": str(shim),
+        "GOALLOOP_MAX_ITERATIONS": "1",
+    }
+    loop_root.chmod(0o555)
+    try:
+        # Repeated invocations prove the hook can no longer block forever:
+        # every one allows the stop (exit 0, no block JSON on stdout).
+        for _ in range(3):
+            completed = _run_script(
+                STOP_HOOK, stdin_text="{}", env_overrides=env, cwd=tmp_path
+            )
+            assert completed.returncode == 0, completed.stderr
+            assert completed.stdout.strip() == ""
+            assert "cannot persist iteration counter" in completed.stderr
+            assert "fail closed" in completed.stderr
+            assert "goalloop status" in completed.stderr
+    finally:
+        loop_root.chmod(0o755)
+    assert not (loop_root / COUNTER_FILENAME).exists()
+
+
+@covers("M10-003")
+def test_stop_hook_fails_closed_on_nonexistent_root_r6_04(tmp_path: Path) -> None:
+    """R6-04: a mistyped GOALLOOP_ROOT (directory does not exist) must allow
+    the stop with the same fail-closed message, not block on a cap the hook
+    cannot enforce."""
+    shim = _write_goalloop_shim(tmp_path)
+    completed = _run_script(
+        STOP_HOOK,
+        stdin_text="{}",
+        env_overrides={
+            "GOALLOOP_ROOT": str(tmp_path / "no-such-loop-root"),
+            "GOALLOOP_BIN": str(shim),
+            "GOALLOOP_MAX_ITERATIONS": "1",
+        },
+        cwd=tmp_path,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == ""
+    assert "cannot persist iteration counter" in completed.stderr
+    assert "fail closed" in completed.stderr
+
+
+@covers("M10-003")
+def test_stop_hook_fails_closed_on_unreadable_counter_r6_04(tmp_path: Path) -> None:
+    """R6-04: an existing-but-unreadable counter used to be silently coerced
+    to zero (unbounding the cap); it must fail closed like a failed write."""
+    loop_root = tmp_path / "loop"
+    loop_root.mkdir()
+    _init_loop(loop_root)
+    _write_tracker(loop_root, "| A-01 | ship the recipe | pytest | todo | |")
+    shim = _write_goalloop_shim(tmp_path)
+    counter = loop_root / COUNTER_FILENAME
+    counter.write_text("1\n", encoding="utf-8")
+    counter.chmod(0o000)
+    try:
+        completed = _run_script(
+            STOP_HOOK,
+            stdin_text="{}",
+            env_overrides={"GOALLOOP_ROOT": str(loop_root), "GOALLOOP_BIN": str(shim)},
+            cwd=tmp_path,
+        )
+    finally:
+        counter.chmod(0o644)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == ""
+    assert "cannot read iteration counter" in completed.stderr
+    assert "fail closed" in completed.stderr
+    assert counter.read_text(encoding="utf-8") == "1\n"
+
+
+@covers("M10-003")
 def test_codex_driver_exits_zero_without_codex_when_goal_already_met(
     tmp_path: Path,
 ) -> None:

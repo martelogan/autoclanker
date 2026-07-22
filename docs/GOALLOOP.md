@@ -381,7 +381,9 @@ prompt, regenerated from the loop files each time.
   (`.goalloop-hook-iterations`, gitignore it) caps runaway loops at
   `GOALLOOP_MAX_ITERATIONS` (default 25) and then allows the stop with an
   escalation notice — the cap lives in the hook because the harness meters
-  spend, not the loop. Alternative without hooks: self-schedule a wakeup
+  spend, not the loop. The cap fails closed: a counter that cannot be read
+  or written allows the stop with an explanatory stderr message instead of
+  blocking forever on a guard it can no longer enforce. Alternative without hooks: self-schedule a wakeup
   whose prompt is the `goalloop handoff` output.
 - **Codex** — the driver script:
 

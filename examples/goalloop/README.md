@@ -74,7 +74,10 @@ The hook counts iterations in `.goalloop-hook-iterations` at the loop root
 allows the stop with an escalation notice on stderr instead of looping
 forever — Claude Code's `stop_hook_active` flag is deliberately not used as
 the terminator, because it is true on every iteration of an intentional loop;
-the counter is the runaway guard.
+the counter is the runaway guard. That guard fails closed: if the counter
+cannot be read or written (unwritable or mistyped `GOALLOOP_ROOT`), the hook
+allows the stop with an explanatory stderr message instead of blocking
+forever on a cap it can no longer enforce.
 
 ## Codex: the driver script
 
