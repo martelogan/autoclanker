@@ -32,7 +32,16 @@ def _logit(probability: float) -> float:
 
 
 def _sigmoid(value: float) -> float:
-    return 1.0 / (1.0 + math.exp(-value))
+    # Branchless-per-sign stable form: for non-negative logits use the direct
+    # expression (exp(-value) is bounded in (0, 1]); for negative logits use the
+    # algebraically equal exp(value) / (1 + exp(value)) so exp() is never fed a
+    # large positive argument. This keeps predict_valid_probability /
+    # rank_candidates from raising OverflowError on strongly-signed accumulated
+    # logits (e.g. many all-failing genes).
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exp_value = math.exp(value)
+    return exp_value / (1.0 + exp_value)
 
 
 def _era_distance(source_era_id: str, target_era_id: str) -> int:

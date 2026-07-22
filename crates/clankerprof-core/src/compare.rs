@@ -1,5 +1,6 @@
 use crate::model::{AGGREGATE_MAX, AGGREGATE_MIN};
 use serde_json::{json, Value};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// v1 is the retroactive name for the unversioned legacy verdict; v2 adds the
@@ -267,6 +268,36 @@ fn row_status(
     (status, is_regression)
 }
 
+/// Exact ordering of a finite `f64` against an `i64`, mirroring CPython's
+/// `float`-vs-`int` comparison (no lossy `as f64` cast of the integer). The
+/// multi-run time delta is a mean widened to `f64` while `threshold_time_ns`
+/// stays an integer; casting the integer to `f64` would round a threshold like
+/// `2**53 - 1` up to the same representable double as a slightly larger delta,
+/// flipping the gate versus Python (which compares the integer exactly). We
+/// split the double into its integral and fractional parts and compare the
+/// integral part in `i128` (the delta's aggregate range fits), then let the
+/// sign of the fractional part break exact-integer ties — exactly how CPython
+/// orders a non-integral double against an integer.
+fn float_cmp_int(delta: f64, threshold: i128) -> Ordering {
+    // Callers only ever pass finite deltas (finite-checked upstream) whose
+    // magnitude sits well inside the aggregate bound, so truncation is exact.
+    let truncated = delta.trunc();
+    let integral = truncated as i128;
+    match integral.cmp(&threshold) {
+        Ordering::Equal => {
+            let fractional = delta - truncated;
+            if fractional > 0.0 {
+                Ordering::Greater
+            } else if fractional < 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }
+        other => other,
+    }
+}
+
 /// Multi-run gate (mirrors Python `_multi_run_status`): the dual-axis
 /// conjunction on the aggregate share and mean absolute-time delta, plus a
 /// significant paired test in the matching direction. Rows whose absolute time
@@ -280,13 +311,16 @@ fn multi_run_status(
     significant: bool,
     options: &CompareOptions,
 ) -> (&'static str, bool) {
-    let threshold_time = options.threshold_time_ns as f64;
+    let threshold_time = i128::from(options.threshold_time_ns);
+    // Match Python's exact `delta_time_ns > threshold_time_ns` /
+    // `delta_time_ns < -threshold_time_ns`: the threshold is an integer, so it
+    // must not be rounded through `f64` before the comparison.
     let time_regressed = match delta_time {
-        Some(delta) => delta > threshold_time,
+        Some(delta) => float_cmp_int(delta, threshold_time) == Ordering::Greater,
         None => true,
     };
     let time_improved = match delta_time {
-        Some(delta) => delta < -threshold_time,
+        Some(delta) => float_cmp_int(delta, -threshold_time) == Ordering::Less,
         None => true,
     };
     let is_regression = in_focus
@@ -1957,6 +1991,57 @@ mod tests {
         // Share-only rows keep the fallback and still gate on a significant mean.
         assert_eq!(hot["gate_basis"], json!("share_only"));
         assert_eq!(compared["has_regression"], json!(true));
+    }
+
+    #[test]
+    fn float_cmp_int_matches_cpython_at_the_representability_boundary() {
+        // 2**53 + 4 is a finite f64 but the integer 2**53 + 3 immediately below
+        // it is not exactly representable, so casting the threshold through f64
+        // would round it up to the same double and swallow the ordering. The
+        // exact comparison must keep them distinct, matching CPython float>int.
+        let delta = 9_007_199_254_740_996.0_f64; // 2**53 + 4
+        assert_eq!(
+            float_cmp_int(delta, 9_007_199_254_740_995),
+            Ordering::Greater
+        );
+        assert_eq!(float_cmp_int(delta, 9_007_199_254_740_996), Ordering::Equal);
+        assert_eq!(float_cmp_int(delta, 9_007_199_254_740_997), Ordering::Less);
+        // A fractional mean breaks exact-integer ties by the fraction's sign.
+        assert_eq!(float_cmp_int(4.5, 4), Ordering::Greater);
+        assert_eq!(float_cmp_int(4.0, 4), Ordering::Equal);
+        assert_eq!(float_cmp_int(-4.5, -4), Ordering::Less);
+        assert_eq!(float_cmp_int(-4.0, -4), Ordering::Equal);
+        assert_eq!(float_cmp_int(-3.5, -4), Ordering::Greater);
+    }
+
+    #[test]
+    fn multi_run_time_threshold_is_exact_at_the_representability_boundary() {
+        // Two identical runs (zero variance -> significant) with a delta of
+        // 2**53 + 4 ns. A threshold one below the delta must keep the row a
+        // regression (Python compares the integer exactly); a lossy f64 cast of
+        // the threshold would round it up to the delta and drop to 'stable'.
+        let delta = 9_007_199_254_740_996_u64; // 2**53 + 4
+        let befores: Vec<Value> = (0..2)
+            .map(|_| timed_report(100, json!([{"name": "app", "pct": 10.0, "time_ns": 0}])))
+            .collect();
+        let afters: Vec<Value> = (0..2)
+            .map(|_| timed_report(100, json!([{"name": "app", "pct": 50.0, "time_ns": delta}])))
+            .collect();
+        let below = CompareOptions {
+            threshold_time_ns: (delta - 1) as i64,
+            ..CompareOptions::default()
+        };
+        let compared =
+            compare_slice_runs_json(&befores, &afters, &below).expect("multi-run compares");
+        assert_eq!(compared["slices"][0]["status"], json!("regression"));
+        assert_eq!(compared["has_regression"], json!(true));
+        let at = CompareOptions {
+            threshold_time_ns: delta as i64,
+            ..CompareOptions::default()
+        };
+        let compared = compare_slice_runs_json(&befores, &afters, &at).expect("multi-run compares");
+        assert_eq!(compared["slices"][0]["status"], json!("stable"));
+        assert_eq!(compared["has_regression"], json!(false));
     }
 
     #[test]

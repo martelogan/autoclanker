@@ -1698,6 +1698,70 @@ def test_feasibility_folding_penalizes_costly_failures(
     )
 
 
+def test_predict_valid_probability_is_stable_for_strongly_negative_logits() -> None:
+    """A candidate whose every gene contributes the all-failing feature floor
+    accumulates a large-magnitude negative logit. The old ``1/(1+exp(-x))``
+    sigmoid overflowed ``math.exp`` past ~709 magnitude and raised
+    ``OverflowError`` inside ``predict_valid_probability``/``rank_candidates``;
+    the sign-split stable form must instead saturate smoothly toward 0.0. The
+    per-feature mean here (``_logit(1e-3) - _logit(0.5)``) is exactly the floor
+    the real fit path produces for an all-failing feature vs a 0.5 baseline, so
+    these posteriors are genuinely reachable."""
+    from autoclanker.bayes_layer.surrogate_feasibility import (
+        _logit,  # pyright: ignore[reportPrivateUsage]
+        _sigmoid,  # pyright: ignore[reportPrivateUsage]
+        predict_valid_probability,
+    )
+
+    floor_mean = _logit(1e-3) - _logit(0.5)
+    # 120 all-failing genes drive the accumulated logit well past the ~-709.78
+    # exp-overflow boundary (crossover is ~102 features against a 0.0 baseline).
+    n_features = 120
+    feature_names = tuple(f"main:gene_{i}=fail" for i in range(n_features))
+    posterior = FeasibilityPosterior(
+        era_id="era_0",
+        baseline_valid_probability=0.0,
+        features=tuple(
+            PosteriorFeature(
+                feature_name=name,
+                target_kind="feasibility_logit",
+                posterior_mean=floor_mean,
+                posterior_variance=0.01,
+                support=1000,
+                prior_mean=0.0,
+            )
+            for name in feature_names
+        ),
+        failure_mode_biases={},
+        observation_count=1000,
+    )
+    candidate = EncodedCandidate(
+        candidate_id="all_fail",
+        genotype=tuple(
+            GeneStateRef(gene_id=f"gene_{i}", state_id="fail")
+            for i in range(n_features)
+        ),
+        main_effects=feature_names,
+        pair_effects=(),
+        global_features={"active_gene_count": float(n_features)},
+    )
+
+    probability = predict_valid_probability(candidate, posterior=posterior)
+    assert math.isfinite(probability)
+    assert 0.0 <= probability <= 1.0
+    # Deeply infeasible: the probability collapses to (rounds to) exactly 0.0.
+    assert probability == 0.0
+
+    # The stable sigmoid stays in [0, 1] and never overflows across the full
+    # signed range, including the magnitudes that crashed the naive form.
+    for logit in (-1000.0, -710.0, -709.0, 0.0, 709.0, 710.0, 1000.0):
+        value = _sigmoid(logit)
+        assert 0.0 <= value <= 1.0
+    assert _sigmoid(0.0) == 0.5
+    assert _sigmoid(-1000.0) == 0.0
+    assert _sigmoid(1000.0) == 1.0
+
+
 @covers("M2-006")
 def test_commit_gate_fires_on_solved_fixture_within_30_evals() -> None:
     adapter = _make_fixture_adapter()
@@ -2300,4 +2364,29 @@ def test_load_bayes_layer_config_rejects_non_positive_noise(tmp_path: Path) -> N
         bad_path = tmp_path / f"config_{new.replace(' ', '').replace(':', '_')}.yaml"
         bad_path.write_text(poisoned, encoding="utf-8")
         with pytest.raises(_ValidationFailure, match=match):
+            load_bayes_layer_config(bad_path)
+
+
+def test_load_bayes_layer_config_rejects_non_positive_min_contrast_std(
+    tmp_path: Path,
+) -> None:
+    """A zero or negative ``commit.min_contrast_std`` is refused at load,
+    mirroring the observation-noise fix: it is the floor of the commit
+    gain-probability divisor (``predicted_gain / max(contrast_std,
+    min_contrast_std)`` in ``commit_policy``), so a ``0.0`` floor divides by
+    zero on a zero-contrast incumbent/candidate pair, and a negative floor
+    yields a non-physical divisor. ``_require_positive_float`` enforces
+    positivity at intake, before the divisor is ever reached."""
+    from autoclanker.bayes_layer.config import DEFAULT_BAYES_LAYER_CONFIG_PATH
+    from autoclanker.bayes_layer.types import ValidationFailure as _ValidationFailure
+
+    base_text = DEFAULT_BAYES_LAYER_CONFIG_PATH.read_text(encoding="utf-8")
+    for replacement in ("min_contrast_std: 0.0", "min_contrast_std: -1.0e-6"):
+        poisoned = base_text.replace("min_contrast_std: 1.0e-6", replacement)
+        assert poisoned != base_text
+        bad_path = (
+            tmp_path / f"config_{replacement.replace(' ', '').replace(':', '_')}.yaml"
+        )
+        bad_path.write_text(poisoned, encoding="utf-8")
+        with pytest.raises(_ValidationFailure, match="positive"):
             load_bayes_layer_config(bad_path)

@@ -59,11 +59,16 @@ def _require_positive_float(mapping: Mapping[str, object], key: str) -> float:
     The observation-noise floor and default are divisors in the exact and
     heuristic objective posteriors (``_observation_precision`` floors variance
     at ``max(floor, ...)`` before dividing, and the heuristic backend divides
-    by ``max(floor, sigma2_pool, ...)``). A ``0.0`` or negative value passes the
-    plain :func:`_require_float` finiteness check yet drives those divisions to
-    ``ZeroDivisionError`` (or a negative, non-physical precision) at fit time —
-    a loud crash after the config already loaded. Enforcing positivity here
-    keeps the finite-precision contract at intake, before any division site.
+    by ``max(floor, sigma2_pool, ...)``). The commit ``min_contrast_std`` is
+    likewise the floor of the gain-probability divisor
+    (``predicted_gain / max(contrast_std, min_contrast_std)`` in
+    ``commit_policy``), so a zero-contrast incumbent/candidate pair divides by
+    ``0.0`` when the floor is not positive. A ``0.0`` or negative value passes
+    the plain :func:`_require_float` finiteness check yet drives those divisions
+    to ``ZeroDivisionError`` (or a negative, non-physical precision) at fit or
+    commit time — a loud crash after the config already loaded. Enforcing
+    positivity here keeps the finite-precision contract at intake, before any
+    division site.
     """
 
     numeric = _require_float(mapping, key)
@@ -426,7 +431,9 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
             epsilon_commit_spread_fraction=_require_float(
                 commit_mapping, "epsilon_commit_spread_fraction"
             ),
-            min_contrast_std=_require_float(commit_mapping, "min_contrast_std"),
+            min_contrast_std=_require_positive_float(
+                commit_mapping, "min_contrast_std"
+            ),
         ),
         session_store=SessionStoreConfig(
             default_root=_require_str(session_store_mapping, "default_root"),

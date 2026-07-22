@@ -714,6 +714,62 @@ def test_clankerprof_rust_compare_multi_run_matches_python(tmp_path: Path) -> No
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_multi_run_threshold_time_is_exact(
+    tmp_path: Path,
+) -> None:
+    # The multi-run mean time delta widens to f64, but --threshold-time-ns stays
+    # an integer. Python compares them exactly (float > int); Rust must not cast
+    # the integer threshold through f64, or a threshold one below a delta of
+    # 2**53 + 4 (not f64-representable) rounds up to the same double as the delta
+    # and the gate flips to 'stable' where Python reports 'regression'. Probe the
+    # thresholds straddling that exact-integer delta and require byte parity plus
+    # the same exit code on every one.
+    delta = 9_007_199_254_740_996  # 2**53 + 4: not exactly representable as f64
+
+    def timed(app_pct: float, app_time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_slices",
+            "summary": {"total_time_ns": 100},
+            "slices": [{"name": "app", "pct": app_pct, "time_ns": app_time}],
+        }
+
+    before_path = tmp_path / "thr-before.json"
+    after_path = tmp_path / "thr-after.json"
+    before_path.write_text(json.dumps(timed(10.0, 0)), encoding="utf-8")
+    after_path.write_text(json.dumps(timed(50.0, delta)), encoding="utf-8")
+
+    # Two identical paired runs keep the paired test significant (zero variance)
+    # so only the time-threshold axis governs the verdict.
+    base_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+    ]
+    # delta - 1 and below: below the threshold-narrowing, still a regression
+    # (exit 5). delta and above: the time delta no longer exceeds the threshold,
+    # so the row is stable (exit 0). The boundary case is delta itself.
+    for threshold, expected_status, expected_code in (
+        (delta - 1, "regression", 5),
+        (delta, "stable", 0),
+        (delta + 1, "stable", 0),
+    ):
+        argv = [*base_argv, "--threshold-time-ns", str(threshold)]
+        python_run = _run_python_cli_raw(argv)
+        rust_run = _run_rust_cli_raw(argv)
+        assert rust_run.stdout == python_run.stdout, threshold
+        assert python_run.returncode == expected_code, python_run.stderr
+        assert rust_run.returncode == expected_code, rust_run.stderr
+        verdict = json.loads(python_run.stdout)
+        assert verdict["slices"][0]["status"] == expected_status, threshold
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
 def test_clankerprof_rust_compare_emit_lines_match_python(tmp_path: Path) -> None:
     # --emit-goalloop-metrics/--emit-eval-evidence stdout (verdict or receipt
     # JSON, then the machine lines) must be byte-identical across languages:
