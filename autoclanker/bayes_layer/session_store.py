@@ -5,7 +5,7 @@ import json
 
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Literal, Protocol, cast
@@ -233,6 +233,23 @@ class SessionStore(Protocol):
     def write_compiled_priors(
         self, session_id: str, payload: Mapping[str, JsonValue]
     ) -> Path: ...
+
+    def install_compiled_priors(
+        self,
+        session_id: str,
+        payload: Mapping[str, JsonValue],
+        *,
+        expected_era_id: str,
+        expected_preview_digest: str,
+    ) -> SessionManifest: ...
+
+    def install_relocked_contract(
+        self,
+        session_id: str,
+        contract: EvalContractSnapshot,
+        *,
+        expected_era_id: str,
+    ) -> SessionManifest: ...
 
     def append_observation(
         self, session_id: str, observation: ValidEvalResult
@@ -688,6 +705,88 @@ class FilesystemSessionStore:
             self._artifact_path(session_id, self._artifacts.compiled_priors),
             payload,
         )
+
+    def install_compiled_priors(
+        self,
+        session_id: str,
+        payload: Mapping[str, JsonValue],
+        *,
+        expected_era_id: str,
+        expected_preview_digest: str,
+    ) -> SessionManifest:
+        """Install compiled priors + the applied manifest as one guarded step.
+
+        The compiled-priors write and the manifest flip share one hold of
+        the observations write lock with ``reinitialize_session``, and the
+        manifest is re-read inside the critical section: an apply in flight
+        across a forced re-init observes the fresh era or preview digest
+        and is refused fail-closed BEFORE anything is written, instead of
+        round-tripping the caller's stale manifest snapshot back over the
+        fresh session (silently undoing the re-init). The flip is applied
+        to the freshly re-read manifest — never the caller's snapshot — so
+        fields updated concurrently under the same lock (for example a
+        relocked contract digest) survive the apply.
+        """
+        with self.observations_write_lock(session_id):
+            manifest = self.load_manifest(session_id)
+            if (
+                manifest.era_id != expected_era_id
+                or manifest.preview_digest != expected_preview_digest
+            ):
+                raise SessionFailure(
+                    f"Session {session_id!r} was re-initialized while beliefs "
+                    f"were being applied: manifest era {manifest.era_id!r} / "
+                    f"preview digest {manifest.preview_digest!r} no longer "
+                    f"match era {expected_era_id!r} / preview digest "
+                    f"{expected_preview_digest!r} that the apply was compiled "
+                    "against. Nothing was installed; re-run `session status` "
+                    "and start again from the fresh session state."
+                )
+            self.write_compiled_priors(session_id, payload)
+            updated = replace(
+                manifest,
+                beliefs_status="applied",
+                compiled_priors_active=True,
+            )
+            self.write_manifest(updated)
+            return updated
+
+    def install_relocked_contract(
+        self,
+        session_id: str,
+        contract: EvalContractSnapshot,
+        *,
+        expected_era_id: str,
+    ) -> SessionManifest:
+        """Install a re-captured contract + manifest digest flip atomically.
+
+        Same critical-section rule as ``install_compiled_priors``: the
+        eval-contract write and the manifest's digest flip re-read the
+        manifest under the observations write lock shared with
+        ``reinitialize_session`` and fail closed when the session was
+        re-initialized mid-relock, instead of writing the pre-relock
+        manifest snapshot back over the fresh era. The digest flip is
+        applied to the freshly re-read manifest, never the stale snapshot.
+        """
+        with self.observations_write_lock(session_id):
+            manifest = self.load_manifest(session_id)
+            if manifest.era_id != expected_era_id:
+                raise SessionFailure(
+                    f"Session {session_id!r} was re-initialized while the "
+                    f"contract was being relocked: manifest era "
+                    f"{manifest.era_id!r} no longer matches era "
+                    f"{expected_era_id!r} that the relock started from. "
+                    "Nothing was installed; the forced re-init already "
+                    "captured a fresh contract."
+                )
+            self.write_eval_contract(session_id, contract)
+            updated = replace(
+                manifest,
+                eval_contract_digest=contract.contract_digest,
+                workspace_snapshot_mode=contract.workspace_snapshot_mode,
+            )
+            self.write_manifest(updated)
+            return updated
 
     def append_observation(self, session_id: str, observation: ValidEvalResult) -> Path:
         path = self._artifact_path(session_id, self._artifacts.observations)

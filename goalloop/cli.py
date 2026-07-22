@@ -474,8 +474,16 @@ def _post_gate_recheck(paths: LoopPaths) -> str | None:
         charter = load_charter(paths)
     except ValueError:
         return "charter unparseable after gates ran"
-    events, _ = load_history_events(paths)
+    events, quarantined = load_history_events(paths)
     locked = locked_digest_from_events(events)
+    if locked is None and quarantined:
+        # Lock-evidence honesty (R8-02): a gate or concurrent writer corrupted
+        # history to the point that no init/lock event survives. The
+        # quarantined line may BE the lock record, so "not drifted" is
+        # unverifiable — treating the missing digest as undrifted would
+        # certify a charter nobody can prove was ever locked. Never-locked
+        # loops (no quarantine) still pass through unchanged.
+        return "contract lock evidence unverifiable (history corrupted)"
     if locked is not None and locked != contract_digest(charter):
         return "contract drifted while gates ran"
     if pin_drift(charter, paths):
@@ -502,6 +510,7 @@ def run_goal(args: argparse.Namespace) -> int:
     charter = load_charter(paths)
     contract = _contract_state(charter, paths)
     digest = cast(str, contract["digest"])
+    quarantined = cast("list[int]", contract["history_quarantined"])
     # Every exit path is recorded in history BEFORE printing, so a crash
     # after the verdict is emitted can never lose the record.
     if contract["drifted"]:
@@ -521,6 +530,35 @@ def run_goal(args: argparse.Namespace) -> int:
                 "contract": contract,
                 "next": "The charter's name/gates/audit policy changed after the "
                 "last lock. Re-lock intentionally with goalloop lock.",
+            }
+        )
+        return EXIT_GOAL_BLOCKED
+    if contract["locked_digest"] is None and quarantined:
+        # Lock-evidence honesty (R8-02): quarantined history lines with no
+        # surviving init/lock event mean "not drifted" is unverifiable — the
+        # corrupt line may BE the lock record, so proceeding would let one
+        # corrupt byte launder a weakened charter as never-locked and run its
+        # gates. Blocks only when quarantine is non-empty: genuinely
+        # never-locked loops (no quarantine) are unaffected.
+        append_history(
+            paths,
+            {
+                "event": "goal",
+                "ok": False,
+                "reason": "contract lock evidence unverifiable (history corrupted)",
+                "history_quarantined": len(quarantined),
+                "contract_digest": digest,
+            },
+        )
+        _emit(
+            {
+                "ok": False,
+                "reason": "contract lock evidence unverifiable (history corrupted)",
+                "history_quarantined": len(quarantined),
+                "next": "Corrupt history lines hide whether this loop was ever "
+                "locked. Inspect goalloop.history.jsonl (quarantined line "
+                "numbers are in contract.history_quarantined), restore the "
+                "damaged lines, or re-lock intentionally with goalloop lock.",
             }
         )
         return EXIT_GOAL_BLOCKED
@@ -648,7 +686,6 @@ def run_goal(args: argparse.Namespace) -> int:
         _emit(unconverged_payload)
         return EXIT_GOAL_BLOCKED
     exit_code, results = _run_gates(charter, paths)
-    quarantined = cast("list[int]", contract["history_quarantined"])
     if exit_code != 0:
         append_history(
             paths,

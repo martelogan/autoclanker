@@ -248,10 +248,19 @@ Requirements:
   appending a previous era's observation into the re-initialized session,
   and an era-mismatched observation row encountered at read (for example a
   hand-restored archive line) is quarantined with reason `era_mismatch`
-  rather than surfaced as current-era evidence;
+  rather than surfaced as current-era evidence; the manifest-mutating
+  installs hold the same lock: `apply-beliefs`' compiled-priors install and
+  `relock-contract`'s contract flip re-read the manifest inside the critical
+  section, fail closed (writing nothing) when the session was re-initialized
+  mid-flight — a changed era or preview digest — and apply their field flips
+  to the freshly re-read manifest rather than round-tripping a stale
+  pre-lock snapshot back over the fresh session, so an in-flight apply or
+  relock can never silently undo a forced re-init;
 - support an explicit `session relock-contract` verb that re-captures the
   contract with recorded provenance (required `--reason`, both digests,
-  timestamp, and actor) instead of forcing a full re-init;
+  timestamp, and actor) instead of forcing a full re-init; the provenance
+  event is appended only after the guarded install succeeds, so a refused
+  relock never records a relock that did not happen;
 - expose current-versus-locked drift in session status;
 - reject missing or mismatched digests during `session ingest-eval`, `session run-eval`, and `session run-frontier` for newly hardened sessions; the execution paths verify the surface both before and after each candidate's adapter run, so a surface mutated mid-evaluation (including mid-batch during `run-frontier`) is refused before any observation is appended rather than stamped with the stale locked contract.
 

@@ -10,8 +10,14 @@ from typing import cast
 
 import pytest
 
+from autoclanker.bayes_layer import cli_session
 from autoclanker.bayes_layer.adapters.fixture import FixtureAdapter
-from autoclanker.bayes_layer.cli_session import handle_ingest_eval, handle_run_eval
+from autoclanker.bayes_layer.cli_session import (
+    handle_apply_beliefs,
+    handle_ingest_eval,
+    handle_relock_contract,
+    handle_run_eval,
+)
 from autoclanker.bayes_layer.session_store import FilesystemSessionStore
 from autoclanker.bayes_layer.types import (
     JsonValue,
@@ -1692,6 +1698,313 @@ def test_read_observations_quarantines_era_mismatched_rows_r7_04(
     )
     fit_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
     assert fit_payload["observation_count"] == 1
+
+
+@covers("M11-011")
+def test_apply_beliefs_reinit_race_fails_closed_r8_01(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R8-01: an apply-beliefs in flight across ``session init --force`` used
+    to write its compiled priors and round-trip its stale manifest snapshot
+    back over the fresh session — silently undoing the re-init (the manifest
+    reverted to the old era with beliefs applied, and old-era observations
+    were accepted into the supposedly fresh session again).
+
+    ``compile_beliefs`` is paused on an event so the force re-init provably
+    completes mid-apply (apply_reached_compile -> force_reinit_completed ->
+    apply_resumed). The resumed install must re-read the manifest under the
+    observations write lock and refuse fail-closed: the fresh manifest
+    survives untouched and no compiled-priors artifact is written."""
+    session_root = tmp_path / "sessions"
+    beliefs_path = ROOT / "examples/human_beliefs/basic_session.yaml"
+    assert (
+        main(
+            [
+                "session",
+                "init",
+                "--beliefs-input",
+                str(beliefs_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    init_output = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    session_id = str(init_output["session_id"])
+    preview_digest = str(init_output["preview_digest"])
+
+    in_compile = threading.Event()
+    resume = threading.Event()
+    events: list[str] = []
+    original_compile = cli_session.compile_beliefs
+
+    def _paused_compile(*args: object, **kwargs: object) -> object:
+        events.append("apply_reached_compile")
+        in_compile.set()
+        assert resume.wait(timeout=30), "force re-init never released the apply"
+        events.append("apply_resumed")
+        return original_compile(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli_session, "compile_beliefs", _paused_compile)
+
+    errors: list[BaseException] = []
+    outputs: list[dict[str, JsonValue]] = []
+
+    def _run() -> None:
+        namespace = argparse.Namespace(
+            adapter_config=None,
+            session_root=str(session_root),
+            session_id=session_id,
+            preview_digest=preview_digest,
+        )
+        try:
+            outputs.append(handle_apply_beliefs(namespace))
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion
+            errors.append(exc)
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    try:
+        assert in_compile.wait(timeout=30), "worker never reached compile_beliefs"
+        # Force re-init to a fresh era while the apply is provably paused.
+        assert (
+            main(
+                [
+                    "session",
+                    "init",
+                    "--session-id",
+                    session_id,
+                    "--era-id",
+                    "era_fresh_v2",
+                    "--session-root",
+                    str(session_root),
+                    "--force",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        events.append("force_reinit_completed")
+    finally:
+        resume.set()
+        worker.join(timeout=60)
+    assert not worker.is_alive()
+
+    # The re-init provably completed before the paused apply resumed.
+    assert events == [
+        "apply_reached_compile",
+        "force_reinit_completed",
+        "apply_resumed",
+    ]
+
+    # The stale install was refused fail-closed, never silently applied.
+    assert outputs == []
+    assert len(errors) == 1
+    assert isinstance(errors[0], SessionFailure)
+    assert "re-initialized while beliefs were being applied" in str(errors[0])
+
+    # The fresh manifest survives the race untouched...
+    store = FilesystemSessionStore(root=session_root)
+    manifest = store.load_manifest(session_id)
+    assert manifest.era_id == "era_fresh_v2"
+    assert manifest.beliefs_status == "absent"
+    assert manifest.compiled_priors_active is False
+    # ...and no compiled-priors artifact was written for the fresh epoch.
+    assert not (session_root / session_id / "compiled_priors.json").exists()
+
+
+@covers("M11-011")
+def test_relock_contract_reinit_race_fails_closed_r8_01(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R8-01 sibling hole: relock-contract round-tripped the same stale
+    load-manifest-then-write_manifest snapshot as apply-beliefs, so a relock
+    in flight across ``session init --force`` wrote the pre-reinit manifest
+    (old era, old belief epoch) back over the fresh session. The install must
+    re-read the manifest under the observations write lock and refuse
+    fail-closed, recording no relock provenance event for the refused act."""
+    session_root = tmp_path / "sessions"
+    session_id = "relock_race_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+
+    in_capture = threading.Event()
+    resume = threading.Event()
+    pause_taken = threading.Event()
+    events: list[str] = []
+    original_capture = FixtureAdapter.capture_eval_contract
+
+    def _paused_capture(
+        self: FixtureAdapter, *args: object, **kwargs: object
+    ) -> object:
+        # Pause only the first capture — the relock's. The force re-init and
+        # the status paths capture the contract too and must pass through.
+        if not pause_taken.is_set():
+            pause_taken.set()
+            events.append("relock_capture_started")
+            in_capture.set()
+            assert resume.wait(timeout=30), "force re-init never released relock"
+            events.append("relock_resumed")
+        return original_capture(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(FixtureAdapter, "capture_eval_contract", _paused_capture)
+
+    errors: list[BaseException] = []
+    outputs: list[dict[str, JsonValue]] = []
+
+    def _run() -> None:
+        namespace = argparse.Namespace(
+            adapter_config=None,
+            session_root=str(session_root),
+            session_id=session_id,
+            reason="race regression probe",
+        )
+        try:
+            outputs.append(handle_relock_contract(namespace))
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion
+            errors.append(exc)
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    store = FilesystemSessionStore(root=session_root)
+    try:
+        assert in_capture.wait(timeout=30), "worker never reached capture"
+        assert (
+            main(
+                [
+                    "session",
+                    "init",
+                    "--session-id",
+                    session_id,
+                    "--era-id",
+                    "era_fresh_v2",
+                    "--session-root",
+                    str(session_root),
+                    "--force",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        events.append("force_reinit_completed")
+        reinit_digest = store.load_manifest(session_id).eval_contract_digest
+    finally:
+        resume.set()
+        worker.join(timeout=60)
+    assert not worker.is_alive()
+
+    assert events == [
+        "relock_capture_started",
+        "force_reinit_completed",
+        "relock_resumed",
+    ]
+
+    # The stale relock was refused fail-closed.
+    assert outputs == []
+    assert len(errors) == 1
+    assert isinstance(errors[0], SessionFailure)
+    assert "re-initialized while the contract was being relocked" in str(errors[0])
+
+    # The fresh manifest — era and the re-init's own locked digest — survives.
+    manifest = store.load_manifest(session_id)
+    assert manifest.era_id == "era_fresh_v2"
+    assert manifest.eval_contract_digest == reinit_digest
+
+    # No relock provenance event was recorded for the refused act.
+    contract_events_path = session_root / session_id / "contract_events.jsonl"
+    recorded_events = [
+        cast(dict[str, object], json.loads(line))
+        for line in contract_events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [event["event"] for event in recorded_events] == ["force_reinit"]
+
+
+@covers("M11-011")
+def test_guarded_installs_reject_changed_expectations_store_level_r8_01(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R8-01 store-level contract: both guarded installs re-read the manifest
+    under the observations write lock and refuse when the session no longer
+    matches the expectations the caller started from — writing nothing on
+    refusal — while matching expectations install against the freshly
+    re-read manifest, never a stale snapshot."""
+    session_root = tmp_path / "sessions"
+    beliefs_path = ROOT / "examples/human_beliefs/basic_session.yaml"
+    assert (
+        main(
+            [
+                "session",
+                "init",
+                "--beliefs-input",
+                str(beliefs_path),
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    init_output = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    session_id = str(init_output["session_id"])
+    preview_digest = str(init_output["preview_digest"])
+    store = FilesystemSessionStore(root=session_root)
+    manifest = store.load_manifest(session_id)
+    payload: dict[str, JsonValue] = {"marker": "r8_01_store_level"}
+
+    # A changed era refuses before anything is written.
+    with pytest.raises(SessionFailure, match="re-initialized while beliefs"):
+        store.install_compiled_priors(
+            session_id,
+            payload,
+            expected_era_id="era_someone_else",
+            expected_preview_digest=preview_digest,
+        )
+    # A changed preview digest refuses too.
+    with pytest.raises(SessionFailure, match="re-initialized while beliefs"):
+        store.install_compiled_priors(
+            session_id,
+            payload,
+            expected_era_id=manifest.era_id,
+            expected_preview_digest="sha256:" + "0" * 64,
+        )
+    assert not (session_root / session_id / "compiled_priors.json").exists()
+    untouched = store.load_manifest(session_id)
+    assert untouched.beliefs_status == manifest.beliefs_status
+    assert untouched.compiled_priors_active is False
+
+    # Matching expectations install: priors written, manifest flipped.
+    updated = store.install_compiled_priors(
+        session_id,
+        payload,
+        expected_era_id=manifest.era_id,
+        expected_preview_digest=preview_digest,
+    )
+    assert updated.beliefs_status == "applied"
+    assert updated.compiled_priors_active is True
+    assert store.load_manifest(session_id).beliefs_status == "applied"
+    assert (session_root / session_id / "compiled_priors.json").exists()
+
+    # The relock install refuses a changed era the same way...
+    contract = _fixture_adapter().capture_eval_contract()
+    with pytest.raises(SessionFailure, match="re-initialized while the contract"):
+        store.install_relocked_contract(
+            session_id, contract, expected_era_id="era_someone_else"
+        )
+    # ...and applies its digest flip to the FRESH manifest when eras match:
+    # the beliefs_status the apply above installed survives the relock.
+    relocked = store.install_relocked_contract(
+        session_id, contract, expected_era_id=manifest.era_id
+    )
+    assert relocked.eval_contract_digest == contract.contract_digest
+    assert relocked.beliefs_status == "applied"
+    assert store.load_manifest(session_id).eval_contract_digest == (
+        contract.contract_digest
+    )
 
 
 @covers("M11-008")

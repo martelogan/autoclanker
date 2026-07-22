@@ -2159,6 +2159,110 @@ def test_corrupt_history_lines_quarantine_instead_of_bricking(
     assert payload["history_quarantined"] == 2
 
 
+@covers("M10-004")
+def test_goal_blocks_when_lock_evidence_is_quarantined_r8_02(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R8-02: with the sole init/lock event corrupted, the locked digest reads
+    as None while the quarantine is non-empty — and treating that None as
+    "not drifted" certified a weakened charter (the quarantined line may BE
+    the lock record). goal must block fail-closed with the lock-evidence
+    reason instead of running the weakened gate; a loop with no lock evidence
+    AND no quarantine (genuinely never locked) stays unaffected."""
+    _init_loop(tmp_path)
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    charter_path = tmp_path / "goalloop.charter.md"
+    capsys.readouterr()
+
+    # Sanity: the intact loop passes, and the weakened charter is caught as
+    # plain contract drift while the init event is still readable.
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+    charter_path.write_text(
+        charter_path.read_text(encoding="utf-8").replace(
+            "- 'true'", "- 'echo attacker-weakened-gate'"
+        ),
+        encoding="utf-8",
+    )
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    assert _last_json(capsys)["reason"] == "contract drifted"
+
+    # The attack: corrupt line 1 — the init event carrying the locked digest.
+    history_path = tmp_path / HISTORY_FILENAME
+    lines = history_path.read_text(encoding="utf-8").splitlines()
+    lines[0] = "{corrupted-not-json"
+    history_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Before R8-02 this read as "goal met" (exit 0) and RAN the weakened
+    # gate. Now: blocked pre-gate, so the payload carries no gate results.
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["reason"] == (
+        "contract lock evidence unverifiable (history corrupted)"
+    )
+    assert payload["history_quarantined"] == 1
+    assert "results" not in payload
+    last_event = json.loads(history_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last_event["event"] == "goal"
+    assert last_event["reason"] == (
+        "contract lock evidence unverifiable (history corrupted)"
+    )
+
+    # status keeps reporting without blocking — the loop stays inspectable.
+    assert goalloop_main(["status", "--root", str(tmp_path)]) == 0
+    contract = _last_json(capsys)["contract"]
+    assert contract["locked"] is False
+    assert contract["history_quarantined"] == [1]
+
+    # Control: no lock evidence AND no quarantine — locked None alone never
+    # blocks, so genuinely never-locked loops keep working.
+    control = tmp_path / "never_locked"
+    control.mkdir()
+    _init_loop(control)
+    _write_tracker(control, ["| A-01 | first | check | done | |"])
+    (control / HISTORY_FILENAME).unlink()
+    capsys.readouterr()
+    assert goalloop_main(["goal", "--root", str(control)]) == 0
+    assert _last_json(capsys)["reason"] == "goal met"
+
+
+@covers("M10-004")
+def test_goal_recheck_blocks_lock_evidence_corrupted_while_gates_ran_r8_02(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R8-02 post-gate half: a gate (or concurrent writer) corrupting the
+    history lines that carry the lock evidence while gates run must trip the
+    post-gate recheck. Previously the recheck discarded the quarantine list
+    ``load_history_events`` returned and read the missing locked digest as
+    undrifted, recording "goal met" over destroyed lock evidence."""
+    history_path = tmp_path / HISTORY_FILENAME
+    corrupt_gate = (
+        f'{sys.executable} -c "import pathlib; '
+        f"p = pathlib.Path({str(history_path)!r}); "
+        "lines = p.read_text(encoding='utf-8').splitlines(); "
+        "lines[0] = '{corrupted-not-json'; "
+        "p.write_text('\\n'.join(lines) + '\\n', encoding='utf-8')\""
+    )
+    _init_loop(tmp_path, gates=(corrupt_gate,))
+    _write_tracker(tmp_path, ["| A-01 | first | check | done | |"])
+    capsys.readouterr()
+
+    assert goalloop_main(["goal", "--root", str(tmp_path)]) == 3
+    payload = _last_json(capsys)
+    assert payload["ok"] is False
+    assert payload["reason"] == (
+        "contract lock evidence unverifiable (history corrupted)"
+    )
+    # The gate itself passed — the block came from the post-gate recheck.
+    assert payload["results"][0]["exit_code"] == 0
+    last_event = json.loads(history_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last_event["event"] == "goal"
+    assert last_event["reason"] == (
+        "contract lock evidence unverifiable (history corrupted)"
+    )
+
+
 @covers("M10-002")
 def test_audit_log_rejects_noncontiguous_or_duplicate_rounds(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]

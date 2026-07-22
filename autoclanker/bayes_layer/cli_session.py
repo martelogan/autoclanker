@@ -1032,11 +1032,12 @@ def handle_apply_beliefs(args: argparse.Namespace) -> dict[str, JsonValue]:
         raise SessionFailure(
             f"Session {args.session_id!r} does not have stored beliefs."
         )
-    if manifest.preview_digest is None:
+    preview_digest = manifest.preview_digest
+    if preview_digest is None:
         raise SessionFailure(
             f"Session {args.session_id!r} did not record a preview digest."
         )
-    if args.preview_digest != manifest.preview_digest:
+    if args.preview_digest != preview_digest:
         raise SessionFailure(
             "Preview digest mismatch. Re-run `autoclanker session status` and apply the recorded digest."
         )
@@ -1051,18 +1052,19 @@ def handle_apply_beliefs(args: argparse.Namespace) -> dict[str, JsonValue]:
         registry,
         EraState(era_id=manifest.era_id),
     )
-    store.write_compiled_priors(
+    # The compiled-priors install and the manifest flip are one critical
+    # section under the session's observations write lock — the same lock
+    # forced re-init holds for its archival + fresh-manifest install. The
+    # store re-reads the manifest inside it and refuses fail-closed when the
+    # era or preview digest changed (a `session init --force` completed
+    # mid-apply), so this handler can never round-trip its stale manifest
+    # snapshot back over the fresh session (R8-01).
+    updated_manifest = store.install_compiled_priors(
         args.session_id,
         cast(dict[str, JsonValue], to_json_value(compiled)),
+        expected_era_id=manifest.era_id,
+        expected_preview_digest=preview_digest,
     )
-    store.write_manifest(
-        replace(
-            manifest,
-            beliefs_status="applied",
-            compiled_priors_active=True,
-        )
-    )
-    updated_manifest = store.load_manifest(args.session_id)
     return _status_payload(
         store=store,
         manifest=updated_manifest,
@@ -1161,13 +1163,17 @@ def handle_relock_contract(args: argparse.Namespace) -> dict[str, JsonValue]:
         None if stored_contract is None else stored_contract.contract_digest
     )
     current_contract = load_adapter(adapter_config).capture_eval_contract()
-    store.write_eval_contract(args.session_id, current_contract)
-    store.write_manifest(
-        replace(
-            manifest,
-            eval_contract_digest=current_contract.contract_digest,
-            workspace_snapshot_mode=current_contract.workspace_snapshot_mode,
-        )
+    # Same critical-section rule as apply-beliefs (R8-01): the eval-contract
+    # install + manifest digest flip re-read the manifest under the
+    # observations write lock and fail closed when the session was
+    # re-initialized mid-relock, instead of writing this handler's stale
+    # manifest snapshot back over the fresh era. The relock provenance event
+    # is appended only after the install succeeds, so a refused relock never
+    # records a relock that did not happen.
+    updated_manifest = store.install_relocked_contract(
+        args.session_id,
+        current_contract,
+        expected_era_id=manifest.era_id,
     )
     store.append_contract_event(
         args.session_id,
@@ -1180,7 +1186,6 @@ def handle_relock_contract(args: argparse.Namespace) -> dict[str, JsonValue]:
             "actor": _actor(),
         },
     )
-    updated_manifest = store.load_manifest(args.session_id)
     payload = _status_payload(
         store=store,
         manifest=updated_manifest,
