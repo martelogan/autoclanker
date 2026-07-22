@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -189,6 +190,10 @@ class SessionStore(Protocol):
 
     def archive_session_evidence(self, session_id: str) -> ArchivedSessionEvidence: ...
 
+    def reinitialize_session(
+        self, manifest: SessionManifest
+    ) -> ArchivedSessionEvidence: ...
+
     def append_contract_event(
         self, session_id: str, event: Mapping[str, JsonValue]
     ) -> Path: ...
@@ -362,6 +367,51 @@ class FilesystemSessionStore:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def _observations_write_lock_path(self, session_id: str) -> Path:
+        return self._artifact_path(session_id, f"{self._artifacts.observations}.lock")
+
+    @contextmanager
+    def observations_write_lock(self, session_id: str) -> Generator[None]:
+        """Hold the session's observation-append / forced-reinit lock.
+
+        A stable sidecar (``observations.jsonl.lock``, never renamed by
+        archival) rather than the observations file itself: forced re-init
+        renames ``observations.jsonl`` aside, so a lock on that inode could
+        not serialize appenders against the rename — a fresh appender would
+        lock the *new* file while an in-flight writer still held the old
+        one. Every observation append and the archival + fresh-manifest
+        install of ``reinitialize_session`` run under this one lock, so an
+        eval in flight across ``session init --force`` can never interleave
+        with the era flip.
+        """
+        with locked_file(self._observations_write_lock_path(session_id), mode="a"):
+            yield
+
+    def _require_observation_matches_manifest_era(
+        self, session_id: str, observation: ValidEvalResult
+    ) -> None:
+        """Era gate at the append boundary, under the held write lock.
+
+        The manifest is re-loaded *inside* the critical section shared with
+        ``reinitialize_session``, so an eval that started before a forced
+        re-init observes the fresh era and is refused instead of appending
+        a previous era's observation into the re-initialized session.
+        Sessions without a readable manifest pass unchanged (direct store
+        use in tests); every supported CLI path writes one at init.
+        """
+        try:
+            manifest_era_id = self.load_manifest(session_id).era_id
+        except (SessionFailure, ValidationFailure):
+            return
+        if observation.era_id != manifest_era_id:
+            raise SessionFailure(
+                f"Eval result era {observation.era_id!r} did not match "
+                f"session era {manifest_era_id!r}. The manifest is re-read "
+                "under the observations write lock, so an eval in flight "
+                "across a forced re-init is refused rather than appended "
+                "into the fresh era."
+            )
+
     def init_session(self, manifest: SessionManifest) -> Path:
         session_path = self.session_path(manifest.session_id)
         session_path.mkdir(parents=True, exist_ok=True)
@@ -394,7 +444,35 @@ class FilesystemSessionStore:
         state to ``status``, ``frontier-status``, and ``review-bundle``.
         ``contract_events.jsonl`` is deliberately never archived — it is the
         append-only cross-reinit provenance log.
+
+        The renames run under the observations write lock, shared with the
+        append paths, so an in-flight append can never interleave with the
+        archival; ``reinitialize_session`` additionally installs the fresh
+        manifest inside the same critical section.
         """
+        with self.observations_write_lock(session_id):
+            return self._archive_session_evidence_locked(session_id)
+
+    def reinitialize_session(
+        self, manifest: SessionManifest
+    ) -> ArchivedSessionEvidence:
+        """Archive stale evidence and install the fresh manifest atomically.
+
+        Both steps happen under one hold of the observations write lock, so
+        an eval in flight from the previous era can neither append into the
+        stream mid-rename nor slip an old-era observation between the
+        archival and the new manifest becoming visible: its append re-reads
+        the manifest under the same lock and is refused
+        (``_require_observation_matches_manifest_era``).
+        """
+        with self.observations_write_lock(manifest.session_id):
+            archived = self._archive_session_evidence_locked(manifest.session_id)
+            self.write_manifest(manifest)
+            return archived
+
+    def _archive_session_evidence_locked(
+        self, session_id: str
+    ) -> ArchivedSessionEvidence:
         session_path = self.session_path(session_id)
         stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%S%fZ")
 
@@ -619,7 +697,12 @@ class FilesystemSessionStore:
         serialized = json.dumps(
             to_json_value(observation), sort_keys=True, allow_nan=False
         )
-        return locked_append_line(path, serialized)
+        with self.observations_write_lock(session_id):
+            # Era gate under the held lock: refuses an old-era append racing
+            # a forced re-init (the manifest re-read and the append share the
+            # lock with reinitialize_session's archival + manifest install).
+            self._require_observation_matches_manifest_era(session_id, observation)
+            return locked_append_line(path, serialized)
 
     def append_observation_if_absent(
         self, session_id: str, observation: ValidEvalResult
@@ -632,10 +715,14 @@ class FilesystemSessionStore:
         observes the winner's line while holding the lock and reports a
         dedup instead. Returns ``(stored, deduplicated)`` where ``stored``
         is the pre-existing observation when dedup fires, else
-        ``observation`` itself after a single-write append.
+        ``observation`` itself after a single-write append. The whole
+        operation additionally holds the observations write lock shared
+        with forced re-init, and the era gate re-reads the manifest inside
+        it, so an old-era append racing ``session init --force`` is refused.
         """
         if observation.run_id is None:
-            # No content-derived identity to dedup on; plain locked append.
+            # No content-derived identity to dedup on; plain locked append
+            # (append_observation takes the write lock + era gate itself).
             self.append_observation(session_id, observation)
             return observation, False
         path = self._artifact_path(session_id, self._artifacts.observations)
@@ -644,31 +731,34 @@ class FilesystemSessionStore:
         serialized = json.dumps(
             to_json_value(observation), sort_keys=True, allow_nan=False
         )
-        with locked_file(path, mode="a+") as handle:
-            handle.seek(0)
-            for line in handle.read().splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    payload = json.loads(stripped)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(payload, dict):
-                    continue
-                record = cast(dict[str, object], payload)
-                if record.get("run_id") != observation.run_id:
-                    continue
-                try:
-                    stored = validate_eval_result(record)
-                except ValidationFailure:
-                    # A same-run_id line that fails validation is quarantined
-                    # on the read path; it must not mask a valid append.
-                    continue
-                return stored, True
-            # "a+" mode keeps every write at end-of-file, so this stays a
-            # single-write append under the same lock as the check above.
-            handle.write(serialized + "\n")
+        with self.observations_write_lock(session_id):
+            self._require_observation_matches_manifest_era(session_id, observation)
+            with locked_file(path, mode="a+") as handle:
+                handle.seek(0)
+                for line in handle.read().splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        payload = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    record = cast(dict[str, object], payload)
+                    if record.get("run_id") != observation.run_id:
+                        continue
+                    try:
+                        stored = validate_eval_result(record)
+                    except ValidationFailure:
+                        # A same-run_id line that fails validation is
+                        # quarantined on the read path; it must not mask a
+                        # valid append.
+                        continue
+                    return stored, True
+                # "a+" mode keeps every write at end-of-file, so this stays a
+                # single-write append under the same lock as the check above.
+                handle.write(serialized + "\n")
         return observation, False
 
     @staticmethod
@@ -697,6 +787,7 @@ class FilesystemSessionStore:
         line_number: int,
         raw_line: str,
         error: str,
+        reason: str | None = None,
     ) -> None:
         digest = hashlib.sha256(raw_line.encode("utf-8")).hexdigest()
         record: dict[str, JsonValue] = {
@@ -706,6 +797,8 @@ class FilesystemSessionStore:
             "raw_line": raw_line,
             "line_sha256": digest,
         }
+        if reason is not None:
+            record["reason"] = reason
         # Load the existing digests, test membership, and append all under one
         # held sidecar lock (mirroring append_observation_if_absent): two
         # concurrent readers observing the same corrupt line can never both
@@ -730,6 +823,12 @@ class FilesystemSessionStore:
         ``observations.quarantine.jsonl`` and skipped, keeping status and
         fit readable. Write paths still validate strictly before appending;
         quarantine only shields reads from historical corruption.
+
+        Era defense-in-depth: a syntactically valid observation whose
+        ``era_id`` contradicts the manifest's current era (a hand-restored
+        archive, or a row written before the append-time era gate existed)
+        is quarantined with reason ``era_mismatch`` instead of being
+        presented as current-era evidence.
         """
         path = self._artifact_path(session_id, self._artifacts.observations)
         if not path.exists():
@@ -737,6 +836,11 @@ class FilesystemSessionStore:
         quarantine_path = self._artifact_path(
             session_id, self._artifacts.observations_quarantine
         )
+        try:
+            manifest_era_id: str | None = self.load_manifest(session_id).era_id
+        except (SessionFailure, ValidationFailure):
+            # No readable manifest to gate against (direct store use).
+            manifest_era_id = None
         observations: list[ValidEvalResult] = []
         quarantined_count = 0
         for line_number, line in enumerate(
@@ -746,6 +850,7 @@ class FilesystemSessionStore:
             if not stripped:
                 continue
             error: str | None = None
+            reason: str | None = None
             payload: object = None
             try:
                 payload = json.loads(stripped)
@@ -755,13 +860,21 @@ class FilesystemSessionStore:
                 error = f"Observation line {line_number} in {path} was not an object."
             if error is None:
                 try:
-                    observations.append(
-                        validate_eval_result(cast(dict[str, object], payload))
-                    )
-                    continue
+                    observation = validate_eval_result(cast(dict[str, object], payload))
                 except ValidationFailure as exc:
                     error = (
                         f"Invalid observation in {path} at line {line_number}: {exc}"
+                    )
+                else:
+                    if manifest_era_id is None or observation.era_id == manifest_era_id:
+                        observations.append(observation)
+                        continue
+                    reason = "era_mismatch"
+                    error = (
+                        f"Era-mismatched observation in {path} at line "
+                        f"{line_number}: observation era "
+                        f"{observation.era_id!r} did not match session era "
+                        f"{manifest_era_id!r}."
                     )
             quarantined_count += 1
             self._quarantine_observation_line(
@@ -769,6 +882,7 @@ class FilesystemSessionStore:
                 line_number=line_number,
                 raw_line=line,
                 error=error,
+                reason=reason,
             )
         return tuple(observations), quarantined_count
 

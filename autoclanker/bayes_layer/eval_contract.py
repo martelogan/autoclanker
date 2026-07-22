@@ -97,9 +97,18 @@ def _collect_tree_digest_entries(
     copy materializes. ``visited`` holds resolved directories already
     walked — cycle protection for links pointing back at an ancestor.
 
-    Symlink-free trees emit the exact historical entry stream, keeping
-    their digests byte-identical (frozen-vector guarded), so existing
-    locked contracts over symlink-free surfaces are unaffected.
+    Non-symlink directories that the execution copy would materialize as
+    *empty* — no direct child surviving the ``_COPY_IGNORE_NAMES`` filter —
+    contribute a ``:dir:empty`` marker entry: ``shutil.copytree`` creates
+    such directories in the snapshot even though nothing is copied into
+    them, so adding or removing one changes what candidate code can observe
+    and must drift the digest. Directories with surviving children emit no
+    entry of their own (their contents already pin them).
+
+    Trees without symlinks and without empty-materialized directories emit
+    the exact historical entry stream, keeping their digests byte-identical
+    (frozen-vector guarded), so existing locked contracts over such
+    surfaces are unaffected.
     """
     for candidate in sorted(root.rglob("*")):
         relative = candidate.relative_to(root)
@@ -128,6 +137,15 @@ def _collect_tree_digest_entries(
                 entries.append(f"{logical}:{_file_digest(candidate)}")
             continue
         if candidate.is_dir():
+            # R7-01: copytree materializes this directory even when nothing
+            # inside it survives the copy-ignore filter, so an
+            # empty-materialized directory gets a marker entry — otherwise
+            # adding or removing it would leave a locked contract reporting
+            # "unchanged" while the execution snapshot's layout changed.
+            if not any(
+                child.name not in _COPY_IGNORE_NAMES for child in candidate.iterdir()
+            ):
+                entries.append(f"{logical}:dir:empty")
             continue
         entries.append(f"{logical}:{_file_digest(candidate)}")
 

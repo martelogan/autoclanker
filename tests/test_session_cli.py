@@ -4,6 +4,7 @@ import argparse
 import json
 import threading
 
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -1457,6 +1458,240 @@ def test_session_init_force_archives_run_derived_artifacts_r6_03(
     )
     tampered_bundle = cast(dict[str, object], json.loads(capsys.readouterr().out))
     assert tampered_bundle["proposals"] == []
+
+
+@covers("M11-010")
+def test_session_init_force_era_race_refuses_old_era_append_r7_04(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R7-04: an eval in flight across ``session init --force`` used to
+    append its old-era observation into the freshly re-initialized session
+    (the executor kept the pre-force manifest in memory and the append had
+    no era check under the observations lock), silently seeding the new
+    era's posterior with previous-era evidence.
+
+    The adapter is paused on an event so the force re-init provably
+    completes mid-evaluation (the triage's repro ordering:
+    eval_started -> force_reinit_completed -> eval_resumed). The resumed
+    append must re-read the manifest under the observations write lock and
+    refuse fail-closed; the fresh era keeps zero observations."""
+    session_root = tmp_path / "sessions"
+    session_id = "force_era_race_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    candidate_path = _write_candidate(tmp_path, "cand_era_race")
+
+    in_eval = threading.Event()
+    resume = threading.Event()
+    events: list[str] = []
+    original_evaluate = FixtureAdapter.evaluate_candidate
+
+    def _paused_evaluate(
+        self: FixtureAdapter, *args: object, **kwargs: object
+    ) -> object:
+        events.append("eval_started")
+        in_eval.set()
+        assert resume.wait(timeout=30), "force re-init never released the eval"
+        events.append("eval_resumed")
+        return original_evaluate(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(FixtureAdapter, "evaluate_candidate", _paused_evaluate)
+
+    errors: list[BaseException] = []
+    outputs: list[dict[str, JsonValue]] = []
+
+    def _run() -> None:
+        namespace = argparse.Namespace(
+            adapter_config=None,
+            session_root=str(session_root),
+            session_id=session_id,
+            candidate_input=str(candidate_path),
+            seed=7,
+            replication_index=0,
+        )
+        try:
+            outputs.append(handle_run_eval(namespace))
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion
+            errors.append(exc)
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    try:
+        assert in_eval.wait(timeout=30), "worker never reached the adapter"
+        # Force re-init to a new era while the eval is provably paused.
+        assert (
+            main(
+                [
+                    "session",
+                    "init",
+                    "--session-id",
+                    session_id,
+                    "--era-id",
+                    "era_dedup_v2",
+                    "--session-root",
+                    str(session_root),
+                    "--force",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        events.append("force_reinit_completed")
+    finally:
+        resume.set()
+        worker.join(timeout=60)
+    assert not worker.is_alive()
+
+    # The re-init provably completed before the paused eval resumed.
+    assert events == ["eval_started", "force_reinit_completed", "eval_resumed"]
+
+    # The old-era append was refused fail-closed, never silently stored.
+    assert outputs == []
+    assert len(errors) == 1
+    assert isinstance(errors[0], SessionFailure)
+    assert "did not match session era 'era_dedup_v2'" in str(errors[0])
+
+    # The fresh era holds zero observations — nothing leaked across.
+    observations_path = session_root / session_id / "observations.jsonl"
+    if observations_path.exists():
+        assert observations_path.read_text(encoding="utf-8").strip() == ""
+    assert (
+        main(
+            [
+                "session",
+                "status",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    status_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert status_payload["era_id"] == "era_dedup_v2"
+    assert status_payload["observation_count"] == 0
+
+
+@covers("M11-010")
+def test_append_observation_era_gate_refuses_mismatch_under_lock_r7_04(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R7-04 store-level gate: both append paths re-read the manifest inside
+    the observations write lock and refuse an era-mismatched observation
+    with the ingest-mirroring message; a matching-era append still lands."""
+    session_root = tmp_path / "sessions"
+    session_id = "era_gate_store_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    store = FilesystemSessionStore(root=session_root)
+    adapter = _fixture_adapter()
+    genotype = adapter.build_registry().default_genotype()
+
+    stale = adapter.evaluate_candidate(
+        era_id="era_rogue", candidate_id="cand_stale", genotype=genotype, seed=3
+    )
+    with pytest.raises(SessionFailure, match="did not match session era"):
+        store.append_observation(session_id, stale)
+    with pytest.raises(SessionFailure, match="did not match session era"):
+        store.append_observation_if_absent(session_id, stale)
+    with pytest.raises(SessionFailure, match="did not match session era"):
+        store.append_observation_if_absent(
+            session_id, replace(stale, run_id="sha256:" + "0" * 64)
+        )
+    observations_path = session_root / session_id / "observations.jsonl"
+    assert (
+        not observations_path.exists()
+        or observations_path.read_text(encoding="utf-8").strip() == ""
+    )
+
+    fresh = adapter.evaluate_candidate(
+        era_id="era_dedup_v1", candidate_id="cand_fresh", genotype=genotype, seed=3
+    )
+    store.append_observation(session_id, fresh)
+    assert len(store.read_observations(session_id)) == 1
+
+
+@covers("M11-010")
+def test_read_observations_quarantines_era_mismatched_rows_r7_04(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R7-04 read-side defense-in-depth: a syntactically valid observation
+    whose era contradicts the manifest (a hand-restored archive line that
+    bypassed the append-time gate) is quarantined with reason
+    ``era_mismatch`` instead of surfacing as current-era evidence; status
+    and fit stay readable."""
+    session_root = tmp_path / "sessions"
+    session_id = "era_read_gate_demo"
+    _init_plain_session(session_root=session_root, session_id=session_id, capsys=capsys)
+    candidate_path = _write_candidate(tmp_path, "cand_current_era")
+    _run_eval(
+        session_root=session_root,
+        session_id=session_id,
+        candidate_path=candidate_path,
+        capsys=capsys,
+    )
+
+    # Simulate a hand-restored stale-era archive line: valid shape, wrong
+    # era, written directly to the log behind the store's write gate.
+    adapter = _fixture_adapter()
+    stale = adapter.evaluate_candidate(
+        era_id="era_stale",
+        candidate_id="cand_stale_row",
+        genotype=adapter.build_registry().default_genotype(),
+        seed=9,
+    )
+    observations_path = session_root / session_id / "observations.jsonl"
+    with observations_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(to_json_value(stale), sort_keys=True) + "\n")
+
+    assert (
+        main(
+            [
+                "session",
+                "status",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    status_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert status_payload["observation_count"] == 1
+    assert status_payload["quarantined_observation_count"] == 1
+
+    quarantine_path = session_root / session_id / "observations.quarantine.jsonl"
+    records = [
+        cast(dict[str, object], json.loads(line))
+        for line in quarantine_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(records) == 1
+    assert records[0]["reason"] == "era_mismatch"
+    assert "did not match session era" in str(records[0]["error"])
+    # The log itself is append-only: the stale line stays in place.
+    assert "era_stale" in observations_path.read_text(encoding="utf-8")
+
+    # fit proceeds over the current-era rows only.
+    assert (
+        main(
+            [
+                "session",
+                "fit",
+                "--session-id",
+                session_id,
+                "--session-root",
+                str(session_root),
+            ]
+        )
+        == 0
+    )
+    fit_payload = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert fit_payload["observation_count"] == 1
 
 
 @covers("M11-008")

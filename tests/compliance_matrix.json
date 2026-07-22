@@ -520,5 +520,11 @@
     "gate": "required",
     "description": "A genotype holds at most one state per gene: duplicate gene states are rejected fail-closed at every genotype boundary — frontier candidate intake and eval-result genotype validation raise a validation error, feature encoding refuses to score a conflicted genotype for fit or suggest, and every adapter's materialize/evaluate boundary raises an adapter failure before gene-keyed materialization (GOALLOOP_GENE_* environment variables, settings maps) can silently drop all but one requested state.",
     "status": "active"
+  },
+  {
+    "requirement_id": "M11-010",
+    "gate": "required",
+    "description": "Observation appends are era-gated inside the held observations write lock: both append paths re-read the session manifest under the same lock that serializes forced re-init's evidence archival and fresh-manifest install, so an eval in flight across session init --force is refused fail-closed instead of appending a previous era's observation into the re-initialized session, and era-mismatched rows encountered at read are quarantined with reason era_mismatch rather than surfaced as current-era evidence.",
+    "status": "active"
   }
 ]

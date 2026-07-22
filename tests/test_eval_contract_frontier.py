@@ -14,6 +14,7 @@ import pytest
 from autoclanker.bayes_layer.eval_contract import (
     capture_eval_contract,
     compare_eval_contracts,
+    drift_status_for_contracts,
     isolated_execution_workspace,
 )
 from autoclanker.bayes_layer.frontier import parse_frontier_payload
@@ -1503,6 +1504,87 @@ def test_r6_01_dir_symlink_cycle_terminates_deterministically(
     first = capture_eval_contract(config, kind="fixture")
     second = capture_eval_contract(config, kind="fixture")
     assert first.benchmark_tree_digest == second.benchmark_tree_digest
+
+
+# Computed with the R7-01 empty-dir-aware algorithm over the exact tree built
+# in the frozen-vector test below (the R6-01 symlink-free tree plus one empty
+# directory and one directory whose only child the copy-ignore filter drops).
+# Trees containing empty-materialized directories must keep emitting this
+# byte-identical digest forever.
+_R7_01_FROZEN_EMPTY_DIR_TREE_DIGEST = (
+    "sha256:2b3ed69e9ce6dc961f342d3c8a51c6bb6421075ffd1e8b624bb1078bccb06be1"
+)
+
+
+def test_r7_01_empty_dir_tree_digest_frozen_vector(tmp_path: Path) -> None:
+    """R7-01 compatibility guard: a directory the copy-mode snapshot
+    materializes as empty contributes a pinned marker entry, and the
+    resulting digest — computed once at fix time — must hold byte-for-byte.
+    The tree extends the R6-01 frozen tree with one truly empty directory
+    and one directory whose only child is dropped by the copy-ignore
+    filter (both materialize as empty directories in the execution copy)."""
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (tree / "sub" / "b.txt").write_text("bravo\n", encoding="utf-8")
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__" / "skip.txt").write_text("ignored\n", encoding="utf-8")
+    (tree / "required-empty").mkdir()
+    (tree / "holder" / "__pycache__").mkdir(parents=True)
+    (tree / "holder" / "__pycache__" / "skip.txt").write_text(
+        "ignored\n", encoding="utf-8"
+    )
+
+    snapshot = capture_eval_contract(_benchmark_only_config(tree), kind="fixture")
+    assert snapshot.benchmark_tree_digest == _R7_01_FROZEN_EMPTY_DIR_TREE_DIGEST
+
+
+def test_r7_01_empty_dir_add_and_remove_drift_locked_contract(
+    tmp_path: Path,
+) -> None:
+    """R7-01: the historical ``is_dir()`` skip made empty directories
+    invisible to the tree digest while the copytree execution snapshot
+    materialized them — a benchmark could gain (or lose) a directory that
+    candidate code observes, with the locked contract still reporting
+    ``locked``. Adding an empty directory must drift the digest, removing
+    it must restore the locked contract exactly, and a directory whose
+    only children the copy-ignore filter drops digests identically to a
+    truly empty one (both materialize the same execution-copy layout)."""
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    (bench / "task.txt").write_text("payload-v1\n", encoding="utf-8")
+
+    config = _benchmark_only_config(bench)
+    locked = capture_eval_contract(config, kind="fixture")
+
+    # Adding an empty directory drifts the locked contract.
+    sentinel = bench / "required-empty-sentinel"
+    sentinel.mkdir()
+    with_empty = capture_eval_contract(config, kind="fixture")
+    assert "benchmark_tree_digest" in compare_eval_contracts(locked, with_empty)
+    assert drift_status_for_contracts(locked, with_empty) == "drifted"
+
+    # A directory holding only copy-ignored children materializes as the
+    # same empty directory in the execution copy — identical digest.
+    (sentinel / "__pycache__").mkdir()
+    (sentinel / "__pycache__" / "skip.txt").write_text("ignored\n", encoding="utf-8")
+    with_ignored_only = capture_eval_contract(config, kind="fixture")
+    assert with_ignored_only.benchmark_tree_digest == with_empty.benchmark_tree_digest
+
+    # A surviving file inside flips the directory to non-empty: the marker
+    # disappears and the file's own entry pins the content instead.
+    (sentinel / "now-a-file.txt").write_text("x\n", encoding="utf-8")
+    with_file = capture_eval_contract(config, kind="fixture")
+    assert with_file.benchmark_tree_digest != with_empty.benchmark_tree_digest
+
+    # Removing the directory restores the locked contract exactly.
+    (sentinel / "now-a-file.txt").unlink()
+    (sentinel / "__pycache__" / "skip.txt").unlink()
+    (sentinel / "__pycache__").rmdir()
+    sentinel.rmdir()
+    restored = capture_eval_contract(config, kind="fixture")
+    assert compare_eval_contracts(locked, restored) == ()
+    assert drift_status_for_contracts(locked, restored) == "locked"
 
 
 def test_r6_02_run_eval_refuses_response_that_does_not_echo_request(

@@ -533,7 +533,12 @@ names (only `contract_events.jsonl` stays in place, as the append-only
 provenance log), so a re-initialized session reports an empty frontier and no
 inherited proposals until new evidence arrives, and a session
 whose overlay artifact disagrees with its manifest flag fails closed rather
-than silently applying a stale gene surface. Repeated executions of the same candidate, seed,
+than silently applying a stale gene surface. An eval still in flight when the
+re-init lands is refused at append: archival and the fresh manifest install
+share the store's observations write lock with every observation append, which
+re-reads the manifest and rejects era-mismatched observations fail-closed
+(era-mismatched rows found at read are quarantined with reason
+`era_mismatch`). Repeated executions of the same candidate, seed,
 and replication under the same locked contract deduplicate by a content-derived
 `run_id`, so retried loops never double-count observations.
 

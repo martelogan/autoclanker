@@ -931,21 +931,6 @@ def handle_init(args: argparse.Namespace) -> dict[str, JsonValue]:
         except (SessionFailure, ValidationFailure):
             previous_contract_digest = None
     eval_contract = adapter.capture_eval_contract()
-    archived: ArchivedSessionEvidence | None = None
-    if reinitializing:
-        archived = store.archive_session_evidence(session_id)
-        store.append_contract_event(
-            session_id,
-            {
-                "event": "force_reinit",
-                "archived_observations": archived.observation_count,
-                "archived_artifacts": list(archived.archived_artifacts),
-                "previous_contract_digest": previous_contract_digest,
-                "new_contract_digest": eval_contract.contract_digest,
-                "at": datetime.now(tz=UTC).isoformat(),
-                "actor": _actor(),
-            },
-        )
     if beliefs is not None:
         preview = preview_compiled_beliefs(beliefs, registry, EraState(era_id=era_id))
         preview_payload = cast(dict[str, JsonValue], to_json_value(preview))
@@ -976,7 +961,28 @@ def handle_init(args: argparse.Namespace) -> dict[str, JsonValue]:
         eval_contract_required=True,
         workspace_snapshot_mode=eval_contract.workspace_snapshot_mode,
     )
-    store.init_session(manifest)
+    archived: ArchivedSessionEvidence | None = None
+    if reinitializing:
+        # Evidence archival and the fresh-manifest install are one atomic
+        # step under the store's observations write lock: an eval in flight
+        # from the previous era can never append between the rename and the
+        # era flip — its append re-reads the manifest under the same lock
+        # and is refused (R7-04).
+        archived = store.reinitialize_session(manifest)
+        store.append_contract_event(
+            session_id,
+            {
+                "event": "force_reinit",
+                "archived_observations": archived.observation_count,
+                "archived_artifacts": list(archived.archived_artifacts),
+                "previous_contract_digest": previous_contract_digest,
+                "new_contract_digest": eval_contract.contract_digest,
+                "at": datetime.now(tz=UTC).isoformat(),
+                "actor": _actor(),
+            },
+        )
+    else:
+        store.init_session(manifest)
     store.write_eval_contract(session_id, eval_contract)
     store.write_surface_snapshot(
         session_id,
