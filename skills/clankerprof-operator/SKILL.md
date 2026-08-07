@@ -79,8 +79,74 @@ clankerprof slices --facts profile-facts.json --config clankerprof-slices.yml --
 clankerprof compare --before before-scopes.json --after after-scopes.json --focus-scopes "Request render"
 ```
 
+The compare gate is dual-axis (`clankerprof.compare.v2`): a row regresses only
+when its share crosses `--threshold-abs`/`--threshold-rel` AND its absolute
+time grows by more than `--threshold-time-ns` (default 0 — any increase). A
+uniformly faster profile whose mix shifts is never flagged; rows without time
+fields keep the legacy share-only gate, recorded per row as
+`"gate_basis": "share_only"`. Branch on exit codes, not output scraping:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | No regression; verdict JSON on stdout. |
+| 5 | Regression found; verdict JSON on stdout. |
+| 2 | Validation or usage error; `{"ok": false, "error": ...}` on stderr. |
+
+The same codes apply through `autoclanker pprof compare` and `clankerprof-rs`.
+
+For a statistically defensible verdict, gate on several benchmark runs instead
+of one noisy sample. `--before`/`--after` are repeatable (equal, non-zero
+counts on each side): run `i` pairs `before[i]` with `after[i]`. A single pair
+is byte-identical to the single-run verdict; two or more aggregate the per-run
+share deltas and add a one-sided paired Student t significance gate — a
+regression then needs the dual-axis conjunction on the mean values AND a
+significant paired result. Recommend three or more runs so the test has power.
+
+```bash
+clankerprof compare \
+  --before r1-before.json --after r1-after.json \
+  --before r2-before.json --after r2-after.json \
+  --before r3-before.json --after r3-after.json
+```
+
+Multi-run verdicts add a per-row `"paired"` block (`n`, `mean_delta_pct`,
+`std_delta_pct`, `t_stat`, `significant`), a top-level `"runs"`, per-run
+`before_total_ns_runs`/`after_total_ns_runs` integer arrays, and float run-mean
+totals. Unequal or zero counts exit `2` with
+`Compare requires the same number of --before and --after reports.`
+
+To wire the verdict into a goalloop charter gate, add
+`--emit-goalloop-metrics` (and optionally `--emit-eval-evidence`): machine
+lines print to stdout after the verdict or receipt JSON, byte-identical in
+Python, the umbrella alias, and `clankerprof-rs`:
+
+```bash
+clankerprof compare \
+  --before before-slices.json --after after-slices.json \
+  --emit-goalloop-metrics --emit-eval-evidence
+```
+
+`GOALLOOP_METRICS={...}` carries `delta_perf`/`utility` =
+`(before_total - after_total) / before_total` (positive = faster), totals,
+`has_regression`, row status counts, and up to 8 flattened scalar
+`delta_time_ns:<row-id>` keys; `GOALLOOP_EVIDENCE={...}` carries the row-level
+envelope, which the adapter merges into the observation's `evidence_metadata`
+under the schema-validated `clankerprof_compare` key. The goalloop adapter
+accepts exactly one `GOALLOOP_METRICS` line and at most one
+`GOALLOOP_EVIDENCE` line across all of a loop's gates, so
+make the compare gate the only metrics-emitting gate. A regressing compare
+still exits `5` and the adapter still parses the failed gate's stdout, so the
+observation records a truthful negative `delta_perf`.
+
+For a self-contained training example of the whole gate (uniformly faster
+profile whose app share still climbs — stable under the dual-axis gate), use
+the shipped deterministic pair `examples/clankerprof/profiles/before.pb.gz` /
+`after.pb.gz` with its `slices.yml`; `examples/clankerprof/profiles/README.md`
+documents the expected outputs, exit codes, and regeneration snippet.
+
 When real-profile reference artifacts are available locally, use the parity
-helper. Do not commit profiles or private reference outputs.
+helper. Do not commit real profiles or private reference outputs (the
+synthetic committed pair above is the only exception).
 
 ```bash
 CLANKERPROF_REAL_PROFILE_PARITY=1 \

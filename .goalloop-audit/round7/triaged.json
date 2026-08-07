@@ -1,0 +1,38 @@
+[
+ {
+  "title": "empty directories omitted from locked eval-surface tree digests",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Probe calling real capture_eval_contract/compare_eval_contracts/isolated_execution_workspace on a copy-mode subprocess config: after mkdir bench/required-empty-sentinel the output was tree_digest_unchanged=true, contract_digest_unchanged=true, compare_mismatches=[], drift_status=locked, yet isolation_mode=copy with copied_empty_dir_exists=true and listing [required-empty-sentinel, task.txt]; control file add drifted and empty-dir removal was also unchanged (probe.py under scratchpad/r7-triage/R7-01/)."
+ },
+ {
+  "title": "pin-files canonicalizes in-root symlinks away, so retargeting swaps the gate without pin drift",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "lock --pin-files gate.sh recorded key gate-v1.sh (charter pins: gate-v1.sh:4d8fe247); goal rc=7 with gate.sh->gate-v1.sh; after ln -sf gate-v2.sh gate.sh status pins.drifted=[] contract.drifted=false and goal rc=0 reason goal met with the exit-0 gate now executing"
+ },
+ {
+  "title": "post-gate recheck reuses the stale charter, certifying mid-gate contract/pin drift",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Probe in scratchpad r7-triage/post-gate-charter-drift against the real CLI: loop locked as name=before with a passing gate rewriting the charter to name=after gave goal_rc 0, goal_ok True, reason goal met, history goal event recorded stale digest e9030869dd86... while immediate status showed contract drifted True with fresh digest 57058f068fb1...; cli.py:435-461 rechecks only tracker/audit and GOALLOOP.md both promises exit 0 only without contract drift and admits contract and pin drift stay pre-gate-only."
+ },
+ {
+  "title": "in-flight eval across init --force appends an old-era observation into the fresh era",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Probe with real handlers and event-ordered pause (eval_started_era=era_1 -> force_reinit_completed -> eval_resumed) appended era_1 row into the era_2 session with no error: stored_observation_eras ['era_1'], status era era_2 observation_count 1 with matching digest counts, fit era era_2 observation_count 1 objective_excluded_observation_count 0 aggregate_count 1 valid_baseline 1.0; root cause cli_session.py:591-754 (in-memory old manifest, no session transaction), session_store.py:624-672 (no era check under observations lock), session_store.py:775/1227 (no era gate on observation reads), while ingest already enforces era==manifest at cli_session.py:1072-1075 but outside the lock."
+ },
+ {
+  "title": "malformed GOALLOOP_MAX_ITERATIONS disables the stop-hook runaway cap",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Repro in scratchpad/r7-triage/R7-max-iter with GOALLOOP_BIN=/usr/bin/false: control run (cap=25, counter 999) allows stop with escalation notice; identical state with GOALLOOP_MAX_ITERATIONS=typo emits 'line 66: [: typo: integer expression expected' and outputs decision:block at counter 1000; three fresh consecutive runs block at counters 1,2,3 with the same error each time, contradicting the fail-closed contract in examples/goalloop/README.md:74-80 and docs/GOALLOOP.md:381-386."
+ },
+ {
+  "title": "negative frontier budget weights yield non-normalized allocations",
+  "verdict": "confirmed",
+  "severity": "minor",
+  "evidence": "Repro at scratchpad/r7-triage/negative-frontier-weights/repro.py via parse_frontier_payload+summarize_frontier (frontier.py:60-70 finite-only, frontier.py:178/201, schema line 66-68 has no minimum; reachable from suggest via cli_session.py:1262-848): weights {famA:-1,famB:2} -> allocations {famA:-1.0,famB:2.0}; weights {famA:-1,famB:1} -> allocations sum 0.000 not 1; weights {famA:-2,famB:-1} -> {famA:0.667,famB:0.333} inverting priority."
+ }
+]

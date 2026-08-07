@@ -9,6 +9,52 @@ gates.
   <img src="./sample-facts-hero.png" width="840" alt="clankerprof call graph to sample facts visual">
 </p>
 
+## 60-Second Quickstart
+
+No profile required: the repo ships a deterministic sample pair under
+`examples/clankerprof/profiles/`, so these commands run from a fresh checkout.
+Paths are relative to the repository root (this README is packaged with the
+wheel, but the sample profiles live in the repo's `examples/` tree only).
+
+```bash
+# 1. Who owns the CPU? Slice the shipped sample profile.
+clankerprof slices \
+  --profile examples/clankerprof/profiles/before.pb.gz \
+  --slices examples/clankerprof/profiles/slices.yml
+```
+
+Two slices split the 10s profile evenly: `app` and `default`, each at
+`"pct": 50.0` / `"time_ns": 5000000000`.
+
+```bash
+# 2. Explain the CPU below one parent frame.
+clankerprof targets \
+  --profile examples/clankerprof/profiles/before.pb.gz \
+  --target app_parse
+```
+
+The `app_parse` boundary reports `"total_time_ns": 5000000000` with all cost
+accounted for as `Other` until you configure category labels.
+
+```bash
+# 3. Decode once into versioned sample facts, then replay projections.
+clankerprof facts \
+  --profile examples/clankerprof/profiles/before.pb.gz \
+  --output tmp/sample-facts.json
+clankerprof slices \
+  --facts tmp/sample-facts.json \
+  --slices examples/clankerprof/profiles/slices.yml
+```
+
+The facts receipt reports `"schema_version": "clankerprof.sample_facts.v2"`
+and `"total_primary_value": 10000000000`; the replayed slice report is
+identical to step 1 without touching the raw profile again.
+
+Next step: the before/after dual-axis compare walk — exit code `5` on a real
+regression, plus the goalloop machine lines — is documented with expected
+outputs in
+[`examples/clankerprof/profiles/README.md`](../examples/clankerprof/profiles/README.md).
+
 `clankerprof` is call-graph first: keep the sampled stack intact, then choose
 the attribution level that answers the question.
 
@@ -28,7 +74,10 @@ and `selector`; older `boundary`, `category`, `bucket`, `domain`,
 ## Start With Defaults
 
 Start with a broad profile read. Add config only when the useful projection is
-clear.
+clear. No profile handy? The repo ships a deterministic sample pair under
+`examples/clankerprof/profiles/` (`before.pb.gz` / `after.pb.gz` with a
+matching `slices.yml` and a documented facts → slices → compare walk), so
+every command below is runnable straight from a checkout.
 
 ```bash
 # Broad "what frames own CPU?" view. No slice config required.
@@ -117,7 +166,7 @@ callers, or compare gates.
 | slice JSON | Responsibility view with top frames and metadata. |
 | sample-facts JSON | Stable decoded facts that target and slice projections can replay. |
 | semantic callers CSV | Runtime/native leaves such as `Object#new` mapped back to callers. |
-| compare JSON + exit code | Before/after regression gate for benchmark or CI use. |
+| compare JSON + exit code | Before/after dual-axis regression gate (`clankerprof.compare.v2`) for benchmark or CI use: exit 5 = regression found, exit 2 = validation error. |
 
 ## Architecture
 
@@ -491,19 +540,97 @@ alias for existing scripts.
 
 ## Compare Gates
 
-`compare` consumes two slice or boundary JSON reports and fails with exit code
-`2` when a focused row crosses both absolute and relative thresholds:
+`compare` consumes two slice or boundary JSON reports and emits a versioned
+`clankerprof.compare.v2` verdict. A row is a regression only when BOTH axes
+worsen: its share crosses the absolute (`--threshold-abs` percentage points)
+and relative (`--threshold-rel` percent) thresholds AND its absolute time
+grows by more than `--threshold-time-ns` nanoseconds (default 0: any absolute
+increase). A uniformly faster profile whose mix shifts is therefore never
+flagged. Per-row absolute time comes from the report's own fields (`time_ns`
+on slice/bucket/category/domain rows, `total_time_ns` on boundary rows); rows
+without time fields keep the legacy share-only gate, recorded per row as
+`"gate_basis": "share_only"` (`"share_and_time"` when both axes were judged)
+alongside `before_time_ns`/`after_time_ns`/`delta_time_ns`:
 
 ```bash
 clankerprof compare \
   --before tmp/before.json \
   --after tmp/after.json \
   --threshold-abs 2.0 \
-  --threshold-rel 15.0
+  --threshold-rel 15.0 \
+  --threshold-time-ns 0
 ```
 
-This makes profile evidence usable in CI or benchmark harnesses without
-depending on terminal-only summaries.
+When a regression is found the verdict prints to stdout and the CLI exits
+with code `5` — distinct from validation errors, which exit `2` with an error
+envelope on stderr — so exit-code-only consumers (CI, goalloop gates) can
+tell a measured regression from garbage input. The same codes apply through
+`autoclanker pprof compare` and `clankerprof-rs`. This makes profile evidence
+usable in CI or benchmark harnesses without depending on terminal-only
+summaries.
+
+### Multi-run gating
+
+`--before`/`--after` are repeatable: pass one pair per benchmark run (an equal,
+non-zero count on each side, or the CLI exits `2` with
+`Compare requires the same number of --before and --after reports.`). Run `i`
+pairs `before[i]` with `after[i]`. A single pair is byte-identical to the
+single-run verdict above; two or more runs aggregate the per-run share deltas
+and add a one-sided paired Student t significance gate (alpha=0.05), so a noisy
+one-off swing no longer trips the gate:
+
+```bash
+clankerprof compare \
+  --before run1-before.json --after run1-after.json \
+  --before run2-before.json --after run2-after.json \
+  --before run3-before.json --after run3-after.json
+```
+
+In multi-run mode a row regresses only when the dual-axis conjunction holds on
+the aggregate (mean) values AND the paired test is significant in the
+regression direction. The statistic is exact and table-driven — an embedded
+critical-value table (`scipy.stats.t.ppf(0.95, dof)` for `dof` 1..30, the
+normal limit beyond) pinned as identical `f64` literals in Python and Rust, so
+no p-values or special functions enter the gate and the verdict stays
+byte-identical across languages. Each row gains a `"paired"` block
+(`n`, `mean_delta_pct`, `std_delta_pct`, `t_stat`, `significant`); the top level
+gains `"runs"`, per-run integer `before_total_ns_runs`/`after_total_ns_runs`
+arrays, and `before_total_ns`/`after_total_ns` as run means (widened to float).
+Zero-variance runs report `t_stat: null` and stay significant in the shared
+direction. Recommended: three or more runs so the paired test has power.
+
+### Goal-loop machine lines
+
+`--emit-goalloop-metrics` and `--emit-eval-evidence` (combinable, in Python,
+the umbrella alias, and `clankerprof-rs` byte-identically) append machine
+lines to stdout AFTER the verdict — or, with `--output`, after the receipt —
+so the JSON stays a parseable prefix and the artifact bytes are unchanged:
+
+```bash
+clankerprof compare \
+  --before before-slices.json \
+  --after after-slices.json \
+  --emit-goalloop-metrics --emit-eval-evidence
+```
+
+The first line, `GOALLOOP_METRICS={...}`, is the goalloop adapter's gate
+metrics contract: `delta_perf` is
+`(before_total - after_total) / before_total` (0.0 when the before total is
+zero) so a genuinely faster profile reports POSITIVE `delta_perf`/`utility`,
+alongside `before_total_ns`/`after_total_ns`, `has_regression`,
+`regressed_rows`/`improved_rows` counts, `compare_schema_version`, and up to 8
+flattened scalar `delta_time_ns:<row-id>` keys (row id = slice name, or
+`<kind>/<boundary>/<name>` for boundary rows) ranked by absolute delta —
+scalars only, because eval-result raw_metrics reject objects. `peak_vram_mb`
+is intentionally omitted. The second line, `GOALLOOP_EVIDENCE={...}`, wraps a
+`clankerprof_compare` envelope (schema_version, projection, totals, the
+threshold options, and up to 32 rows with `gate_basis` and any `paired`
+block); the adapter merges it into the observation's `evidence_metadata`
+under the schema-validated `clankerprof_compare` key (at most one evidence
+line across all gates, mirroring the metrics contract). When a compare gate
+regresses, the gate still exits `5` and the
+adapter still parses the metrics line from the failed gate's stdout, so the
+observation records a truthful negative `delta_perf`.
 
 ## Library Map
 

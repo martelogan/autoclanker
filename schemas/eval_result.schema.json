@@ -47,6 +47,11 @@
     "delta_perf": { "type": "number" },
     "utility": { "type": "number" },
     "replication_index": { "type": "integer", "minimum": 0 },
+    "run_id": { "type": "string", "minLength": 1 },
+    "metric_provenance": {
+      "type": "string",
+      "enum": ["real", "heuristic", "fixture", "absent"]
+    },
     "stdout_digest": { "type": "string" },
     "stderr_digest": { "type": "string" },
     "artifact_paths": {
@@ -60,7 +65,10 @@
     "evidence_metadata": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Structured non-scalar evidence that should be preserved with the eval observation but not modeled as a raw metric, such as paired-test statistics, callsite attribution, confidence notes, or profiler summaries."
+      "properties": {
+        "clankerprof_compare": { "$ref": "#/$defs/ClankerprofCompareEvidence" }
+      },
+      "description": "Structured non-scalar evidence preserved with the eval observation, such as paired-test statistics, callsite attribution, confidence notes, or profiler summaries. Free-form keys stay free-form and are never modeled; designated keys declared here (currently clankerprof_compare) carry a validated shape and may inform modeling."
     },
     "eval_contract": {
       "$ref": "#/$defs/EvalContractSnapshot"
@@ -70,6 +78,25 @@
     }
   },
   "$defs": {
+    "ClankerprofCompareEvidence": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "has_regression",
+        "before_total_ns",
+        "after_total_ns"
+      ],
+      "properties": {
+        "schema_version": { "const": "clankerprof.compare.v2" },
+        "has_regression": { "type": "boolean" },
+        "before_total_ns": { "type": "number" },
+        "after_total_ns": { "type": "number" },
+        "projection": { "type": "string" },
+        "options": { "type": "object" },
+        "rows": { "type": "array" }
+      },
+      "additionalProperties": true
+    },
     "GeneStateRef": {
       "type": "object",
       "additionalProperties": false,
@@ -120,7 +147,7 @@
       "properties": {
         "isolation_mode": {
           "type": "string",
-          "enum": ["git_worktree", "copy", "fixture"]
+          "enum": ["git_worktree", "copy", "fixture", "none"]
         },
         "workspace_root": { "type": "string", "minLength": 1 },
         "workspace_snapshot_id": { "type": "string", "minLength": 1 },

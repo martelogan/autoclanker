@@ -1,0 +1,32 @@
+[
+ {
+  "title": "nested directory symlinks invisible to eval-contract tree digests while copytree materializes them",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Probe on Python 3.11.14 via capture_eval_contract with metadata benchmark_root containing dir symlink cases/data: tampering the file behind the link and retargeting the link to a different dataset both left benchmark_tree_digest at sha256:a3179277... unchanged and compare_eval_contracts returned () so the drift refusal would not fire, yet the copytree execution copy contained cases/data/dataset.txt with the swapped BBB content; a real-file edit did change the digest (sanity), proving the hole is symlink-specific and reachable from real operator-supplied benchmark_root/environment_paths/workspace trees."
+ },
+ {
+  "title": "adapter responses can persist identity contradicting their content-derived run_id (no echo check)",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Reproduced via real CLI (not just the auditor fixture): session init + session run-eval --seed 3 --replication-index 0 with a python_module delegate (external.py:236-286 passes delegate EvalResult through verbatim) that returns era-other/cand-other/gene:different/seed=99/replication=7 exited successfully and appended an observation storing those lied fields under request-derived run_id sha256:cc795dc6a216a1ee..., while recomputing compute_run_id from the stored fields yields sha256:b67e6383fae010fd... (mismatch); the ingest path (cli_session.py ~1000-1050) rejects exactly this shape (era mismatch + run_id-not-recomputable, citing SPEC invariant 4) so the run path persists observations ingest would refuse; a retry of the legitimate request then fail-closes forever with 'candidate_id cand-requested was reused for a different genotype', permanently poisoning that dedup cell and mis-attribut"
+ },
+ {
+  "title": "init --force leaves run-derived artifacts live, presenting the prior era as current",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Real CLI repro at d8e3b94: era_1 session driven via apply-beliefs, session next x3, recommend-commit, then session init --force --era-id era_2 left posterior_summary/query/frontier_status/commit_decision/proposal_ledger/influence_summary/RESULTS.md live; status reported era_id era_2, beliefs_status absent, observation_count 0 yet frontier_candidate_count 24, last_objective_backend exact_joint_linear, latest_proposal_id proposal_cand_auto_021 deferred, proposal_entry_count 3; frontier-status returned the full era_1 frontier_summary; review-bundle showed session/era_id era_2 while recommending era_1 proposal_cand_auto_021 \u2014 archive list gap at session_store.py archive_session_evidence (~375-428), stale reads at status (~1271-1403) and review_bundle.py (~894-913)."
+ },
+ {
+  "title": "stop-hook runaway cap fails open when its counter file cannot be persisted",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Repro in scratchpad r6-triage/stop-hook-fail-open: chmod-555 root with GOALLOOP_MAX_ITERATIONS=1 and GOALLOOP_BIN=/usr/bin/false produced decision:block at exit 0 on 3 consecutive invocations with 'line 49: ... Permission denied' on stderr and no counter file ever created; control run with a writable root correctly allowed the stop on invocation 2 (counter=2); a nonexistent GOALLOOP_ROOT (realistic typo, no chmod) reproduced the same infinite block; tests/test_goalloop_recipes.py:169-189 covers the cap only via a pre-seeded writable counter, never a failed write."
+ },
+ {
+  "title": "audit ingest crashes with a traceback on non-scalar severity instead of exit-2 validation JSON",
+  "verdict": "confirmed",
+  "severity": "minor",
+  "evidence": "Repro in scratch loop: severity [] gave TypeError unhashable type list at cli.py:1062 exit 1; severity {\"level\":\"major\"} gave TypeError unhashable type dict exit 1; severity \"bogus\" gave clean validation JSON exit 2; FINDING_SEVERITIES is frozenset at model.py:46 and main() at cli.py catches only ValueError."
+ }
+]

@@ -11,6 +11,7 @@ from clankerprof.compare import (
     CompareOptions,
     compare_boundary_json,
     compare_json,
+    compare_runs_json,
     compare_slice_json,
 )
 from clankerprof.facts import (
@@ -99,6 +100,7 @@ __all__ = [
     "categorize_frame",
     "compare_boundary_json",
     "compare_json",
+    "compare_runs_json",
     "compare_slice_json",
     "decode_profile_bytes",
     "dumps_sample_facts",

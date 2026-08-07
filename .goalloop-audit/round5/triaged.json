@@ -1,0 +1,32 @@
+[
+ {
+  "title": "goal verdict TOCTOU: success emitted from pre-gate snapshot without post-gate revalidation",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Repro at e4b7fa0: loop with A-01 done and gate script appending row R9-001 todo to the tracker; goalloop goal printed ok true reason goal met and exited 0, tracker tail immediately after showed R9-001 todo, status showed wave R9 pending, and history recorded event goal ok true pending 0 \u2014 a durable false completion verdict; run_goal contains no loop_lock and no post-gate revalidation (cli.py:519 load vs :580 gates vs :582 verdict)."
+ },
+ {
+  "title": "session init --force leaves stale surface_overlay.json silently applied by all handlers",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "repro at scratchpad/r5-triage/stale-overlay-force-init: init s1 with overlay gene domain.settings then init --force without beliefs leaves sessions/s1/surface_overlay.json while session_manifest.yaml says surface_overlay_active: false; session suggest --candidates-input with genotype domain.settings=aot_money_format exits 0 and ranks cand_overlay_probe on s1, whereas control session s2 with identical manifest state but no stale file exits 2 with Unknown registry reference 'domain.settings':'aot_money_format'"
+ },
+ {
+  "title": "duplicate gene states pass intake and scoring but collapse to one state at adapters",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "repro.py at e4b7fa0: parse_frontier_payload accepted genotype [tuning.chunk:chunk_small, tuning.chunk:chunk_large]; encode_candidate emitted main:tuning.chunk=chunk_large, main:tuning.chunk=chunk_small, pair:tuning.chunk=chunk_large+tuning.chunk=chunk_small, active_gene_count=2.0; GoalloopAdapter.materialize_candidate returned environment {GOALLOOP_GENE_TUNING_CHUNK: chunk_small} (single env var, chunk_large silently dropped) while its materialized genotype listed both states."
+ },
+ {
+  "title": "repair --apply rebuilds audit log from a pre-lock snapshot, deleting concurrently ingested rounds",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "repro.py patched goalloop.cli.loop_lock so two real CLI ingests (round 2 resume + new round 3) commit inside repair's read-to-lock window; repair --apply then rewrote goalloop.audit.md from the stale snapshot: rounds_after=[Round 1, digestless Round 2], Round 3 deleted, Round 2 digest+REFUTED line gone, repair exit 0 ok:true, tracker keeps wave R3, next fresh ingest fails exit 2 'Tracker already contains wave R3'"
+ },
+ {
+  "title": "row add/edit/drop cell validation misses Unicode line boundaries, persisting a corrupt tracker",
+  "verdict": "confirmed",
+  "severity": "minor",
+  "evidence": "Repro at e4b7fa0 in scratch loops: row add A-90 with chr(0x2028) in --requirement passed _row_cell, exited 2 only after atomic write persisted the split line, then status and goal both exit 2 with Tracker-row-must-have-5-cells (loop bricked, no rollback); row add A-91 with chr(0x2028) in --notes returned exit 0 ok:true while the persisted tracker reparses with notes truncated to the pre-separator half plus stray skipped line FORGED-LINE, proving ok-result corruption; grep confirms _row_cell never calls reject_line_boundary_chars though cli.py:67 imports it and cli.py:987 uses it for findings."
+ }
+]

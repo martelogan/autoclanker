@@ -20,6 +20,7 @@ beliefs:
     per_eval_multiplier: 0.92
     cross_era_main_effect_transfer: 0.35
     cross_era_pair_effect_transfer: 0.2
+  preference_delta_per_strength_unit: 0.1
   preview_required: true
 objective:
   utility:
@@ -31,6 +32,10 @@ objective:
     include_active_gene_count: true
     include_metadata_features: true
     max_pair_features: 200
+    observation_noise:
+      floor: 1.0e-4
+      default: 0.25
+      prior_count: 2.0
 feasibility:
   surrogate:
     kind: bayesian_logistic
@@ -44,6 +49,7 @@ vram:
   surrogate:
     kind: bayesian_linear
 candidate_pool:
+  limit: 24
   mix:
     posterior_guided_ga: 0.5
     local_bayesian_neighbors: 0.2
@@ -54,7 +60,8 @@ candidate_pool:
     min_hamming_distance: 1
 acquisition:
   kind: constrained_thompson_sampling
-  score_formula: p_valid_times_sampled_utility
+  score_formula: p_valid_times_sampled_utility_plus_failure_term
+  failure_utility_delta: -0.25
 query_policy:
   enabled: true
   max_queries_per_era: 5
@@ -67,7 +74,9 @@ query_policy:
 commit:
   posterior_gain_probability_threshold: 0.9
   min_valid_probability: 0.8
-  epsilon_commit_floor: 0.25
+  epsilon_commit_floor_min: 0.02
+  epsilon_commit_spread_fraction: 0.1
+  min_contrast_std: 1.0e-6
 replication:
   enabled: true
   fraction: 0.1
@@ -104,6 +113,8 @@ session_store:
     compiled_preview: compiled_preview.json
     compiled_priors: compiled_priors.json
     observations: observations.jsonl
+    observations_quarantine: observations.quarantine.jsonl
+    contract_events: contract_events.jsonl
     posterior_summary: posterior_summary.json
     belief_delta_summary: belief_delta_summary.json
     query: query.json

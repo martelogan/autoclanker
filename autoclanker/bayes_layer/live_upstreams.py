@@ -16,14 +16,20 @@ from pathlib import Path
 from typing import Any, cast
 
 from autoclanker.bayes_layer.adapters.external import resolved_repo_path
-from autoclanker.bayes_layer.adapters.protocols import AdapterProbeResult
+from autoclanker.bayes_layer.adapters.protocols import (
+    AdapterProbeResult,
+    require_single_state_per_gene,
+)
+from autoclanker.bayes_layer.proc import run_bounded_argv
 from autoclanker.bayes_layer.registry import GeneRegistry
+from autoclanker.bayes_layer.timeouts import subprocess_timeout_sec
 from autoclanker.bayes_layer.types import (
     AdapterFailure,
     EvalExecutionContext,
     EvalStatus,
     GeneStateRef,
     JsonValue,
+    MetricProvenance,
     ValidAdapterConfig,
     ValidEvalResult,
 )
@@ -218,7 +224,13 @@ def _canonicalize_genotype(
     registry: GeneRegistry,
     genotype: Sequence[GeneStateRef],
 ) -> tuple[GeneStateRef, ...]:
-    return registry.canonicalize_members(genotype)
+    # Shared genotype boundary for both live adapters' materialize and
+    # evaluate paths: _state_ids_by_gene collapses refs into a gene-keyed
+    # dict, so a duplicate-gene genotype would silently drop all but one
+    # state; refuse it before any settings map is built.
+    ordered = registry.canonicalize_members(genotype)
+    require_single_state_per_gene(ordered, adapter_kind="live_upstream")
+    return ordered
 
 
 def _state_ids_by_gene(
@@ -445,45 +457,77 @@ class AutoresearchUpstreamAdapter:
         assignment_literals = _assignment_literals(_AUTORESEARCH_SPECS, state_ids)
         patched = _apply_assignment_literals(original, assignment_literals)
         train_path.write_text(patched, encoding="utf-8")
+        timeout_sec = subprocess_timeout_sec()
         try:
-            completed = subprocess.run(
-                _subprocess_command(
-                    self.config,
-                    fallback=(sys.executable, "train.py"),
-                ),
-                cwd=workspace_root,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            parsed_metrics = _parse_numeric_metrics(completed.stdout)
-            if completed.returncode == 0 and "val_bpb" in parsed_metrics:
-                val_bpb = float(parsed_metrics["val_bpb"])
-                training_seconds = float(parsed_metrics.get("training_seconds", 60.0))
-                total_seconds = float(
-                    parsed_metrics.get("total_seconds", training_seconds)
+            metrics: dict[str, JsonValue]
+            metric_provenance: MetricProvenance
+            try:
+                # The shared bounded runner kills the run's whole process
+                # group on expiry, so a timed-out train.py cannot leave
+                # workers or wrappers mutating the workspace after the
+                # honest 'timeout' observation is recorded.
+                completed = run_bounded_argv(
+                    _subprocess_command(
+                        self.config,
+                        fallback=(sys.executable, "train.py"),
+                    ),
+                    cwd=workspace_root,
+                    timeout_sec=timeout_sec,
                 )
-                peak_vram_mb = float(parsed_metrics.get("peak_vram_mb", 18_000.0))
-                metrics: dict[str, JsonValue] = {
-                    "status": "valid",
-                    "val_bpb": val_bpb,
-                    "training_seconds": training_seconds,
-                    "total_seconds": total_seconds,
-                    "peak_vram_mb": peak_vram_mb,
-                    "mfu_percent": float(parsed_metrics.get("mfu_percent", 38.0)),
-                    "delta_perf": 1.0 - val_bpb,
-                    "utility": (1.0 - val_bpb) - (0.01 * (peak_vram_mb / 1024.0)),
-                    "failure_metadata": None,
-                    "execution_backend": "repo_subprocess_metrics",
-                    "metric_source": "subprocess_output",
-                    "stdout_excerpt": completed.stdout[-4000:],
+            except subprocess.TimeoutExpired:
+                # A timeout must never fall into the heuristic scoring path:
+                # fabricated metrics for a run that never finished would poison
+                # the posterior. Record an honest 'timeout' observation instead.
+                metric_provenance = "absent"
+                metrics = {
+                    "status": "timeout",
+                    "val_bpb": 0.0,
+                    "training_seconds": 0.0,
+                    "total_seconds": timeout_sec,
+                    "peak_vram_mb": 0.0,
+                    "mfu_percent": 0.0,
+                    "delta_perf": 0.0,
+                    "utility": 0.0,
+                    "failure_metadata": {
+                        "reason": "subprocess_timeout",
+                        "timeout_sec": timeout_sec,
+                    },
+                    "execution_backend": "repo_subprocess_timeout",
+                    "metric_source": "none",
                 }
             else:
-                metrics = _score_autoresearch_settings(state_ids)
-                metrics["execution_backend"] = "repo_subprocess_heuristic_fallback"
-                metrics["metric_source"] = "local_heuristic"
-                metrics["stdout_excerpt"] = completed.stdout[-4000:]
-                metrics["stderr_excerpt"] = completed.stderr[-4000:]
+                parsed_metrics = _parse_numeric_metrics(completed.stdout)
+                if completed.returncode == 0 and "val_bpb" in parsed_metrics:
+                    val_bpb = float(parsed_metrics["val_bpb"])
+                    training_seconds = float(
+                        parsed_metrics.get("training_seconds", 60.0)
+                    )
+                    total_seconds = float(
+                        parsed_metrics.get("total_seconds", training_seconds)
+                    )
+                    peak_vram_mb = float(parsed_metrics.get("peak_vram_mb", 18_000.0))
+                    metric_provenance = "real"
+                    metrics = {
+                        "status": "valid",
+                        "val_bpb": val_bpb,
+                        "training_seconds": training_seconds,
+                        "total_seconds": total_seconds,
+                        "peak_vram_mb": peak_vram_mb,
+                        "mfu_percent": float(parsed_metrics.get("mfu_percent", 38.0)),
+                        "delta_perf": 1.0 - val_bpb,
+                        "utility": (1.0 - val_bpb) - (0.01 * (peak_vram_mb / 1024.0)),
+                        "failure_metadata": None,
+                        "execution_backend": "repo_subprocess_metrics",
+                        "metric_source": "subprocess_output",
+                        "stdout_excerpt": completed.stdout[-4000:],
+                    }
+                else:
+                    metric_provenance = "heuristic"
+                    metrics = _score_autoresearch_settings(state_ids)
+                    metrics["execution_backend"] = "repo_subprocess_heuristic_fallback"
+                    metrics["metric_source"] = "local_heuristic"
+                    metrics["stdout_excerpt"] = completed.stdout[-4000:]
+                    metrics["stderr_excerpt"] = completed.stderr[-4000:]
             artifact_path = self._write_autoresearch_artifacts(
                 candidate_id=candidate_id,
                 state_ids=state_ids,
@@ -528,6 +572,7 @@ class AutoresearchUpstreamAdapter:
                 dict[str, JsonValue] | None,
                 metrics["failure_metadata"],
             ),
+            metric_provenance=metric_provenance,
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:
@@ -657,89 +702,124 @@ class CevolveUpstreamAdapter:
         )
         target_path.write_text(patched, encoding="utf-8")
         session_dir = workspace
+        timeout_sec = subprocess_timeout_sec()
         try:
-            completed = subprocess.run(
-                _subprocess_command(
-                    self.config,
-                    fallback=(sys.executable, "train.py"),
-                ),
-                cwd=workspace,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            parsed_metrics = _parse_numeric_metrics(completed.stdout)
-            if completed.returncode == 0 and "time_ms" in parsed_metrics:
-                candidate_time_ms = float(parsed_metrics["time_ms"])
-                baseline_time_ms = 120.0
-                delta_perf = baseline_time_ms - candidate_time_ms
-                utility = delta_perf - (0.02 * active_gene_count)
-                status: EvalStatus = "valid"
+            status: EvalStatus
+            metrics: dict[str, JsonValue]
+            metric_provenance: MetricProvenance
+            failure_metadata: dict[str, JsonValue] | None
+            try:
+                # The shared bounded runner kills the run's whole process
+                # group on expiry, so a timed-out benchmark cannot leave
+                # descendants mutating the workspace after the honest
+                # 'timeout' observation is recorded.
+                completed = run_bounded_argv(
+                    _subprocess_command(
+                        self.config,
+                        fallback=(sys.executable, "train.py"),
+                    ),
+                    cwd=workspace,
+                    timeout_sec=timeout_sec,
+                )
+            except subprocess.TimeoutExpired:
+                # A timeout must never fall into the private-API fallback: that
+                # path would re-run the benchmark that just exceeded its budget.
+                # Record an honest 'timeout' observation instead.
+                candidate_time_ms = timeout_sec * 1000.0
+                baseline_time_ms = candidate_time_ms
+                delta_perf = 0.0
+                utility = 0.0
+                status = "timeout"
+                metric_provenance = "absent"
                 metrics = {
                     "time_ms": candidate_time_ms,
                     "baseline_time_ms": baseline_time_ms,
-                    "execution_backend": "repo_benchmark_subprocess",
-                    "metric_source": "subprocess_output",
-                    "stdout_excerpt": completed.stdout[-4000:],
-                    **parsed_metrics,
+                    "execution_backend": "repo_subprocess_timeout",
+                    "metric_source": "none",
                 }
-                failure_metadata = None
+                failure_metadata = {
+                    "reason": "subprocess_timeout",
+                    "timeout_sec": timeout_sec,
+                }
             else:
-                session_name = (
-                    f"autoclanker-{candidate_id}-{seed}-{replication_index}".replace(
-                        "/", "-"
-                    ).replace(":", "-")
-                )
-                Session, Idea = _load_cevolve_api(self._repo_path)
-                session = Session.create(
-                    name=session_name,
-                    ideas=self._cevolve_ideas(Idea),
-                    bench_command=f"{shlex.quote(sys.executable)} train.py",
-                    metric="time_ms",
-                    direction="lower",
-                    population_size=1,
-                    max_evaluations=2,
-                    rethink_interval=99,
-                    revert_strategy="single",
-                    target_file="train.py",
-                    work_dir=str(workspace),
-                )
-                baseline = session.population[0]
-                baseline_result = session.eval(baseline.id)
-                candidate = session._create_individual(
-                    self._cevolve_gene_map(state_ids)
-                )
-                session.population.append(candidate)
-                session._save()
-                candidate_result = session.eval(candidate.id)
-                candidate_time_ms = (
-                    float(candidate_result.fitness)
-                    if candidate_result.fitness is not None
-                    else 1_000_000.0
-                )
-                baseline_time_ms = (
-                    float(baseline_result.fitness)
-                    if baseline_result.fitness is not None
-                    else candidate_time_ms
-                )
-                delta_perf = baseline_time_ms - candidate_time_ms
-                utility = delta_perf - (0.02 * active_gene_count)
-                status = "valid" if candidate_result.error is None else "runtime_fail"
-                metrics = {
-                    "time_ms": candidate_time_ms,
-                    "baseline_time_ms": baseline_time_ms,
-                    "execution_backend": "private_api_fallback",
-                    "metric_source": "private_api",
-                    "stdout_excerpt": completed.stdout[-4000:],
-                    "stderr_excerpt": completed.stderr[-4000:],
-                    **dict(candidate_result.metrics),
-                }
-                failure_metadata: dict[str, JsonValue] | None = (
-                    None
-                    if candidate_result.error is None
-                    else {"reason": str(candidate_result.error)}
-                )
-                session_dir = Path(session.session_dir)
+                parsed_metrics = _parse_numeric_metrics(completed.stdout)
+                if completed.returncode == 0 and "time_ms" in parsed_metrics:
+                    candidate_time_ms = float(parsed_metrics["time_ms"])
+                    baseline_time_ms = 120.0
+                    delta_perf = baseline_time_ms - candidate_time_ms
+                    utility = delta_perf - (0.02 * active_gene_count)
+                    status = "valid"
+                    metric_provenance = "real"
+                    metrics = {
+                        "time_ms": candidate_time_ms,
+                        "baseline_time_ms": baseline_time_ms,
+                        "execution_backend": "repo_benchmark_subprocess",
+                        "metric_source": "subprocess_output",
+                        "stdout_excerpt": completed.stdout[-4000:],
+                        **parsed_metrics,
+                    }
+                    failure_metadata = None
+                else:
+                    session_name = (
+                        (f"autoclanker-{candidate_id}-{seed}-{replication_index}")
+                        .replace("/", "-")
+                        .replace(":", "-")
+                    )
+                    Session, Idea = _load_cevolve_api(self._repo_path)
+                    session = Session.create(
+                        name=session_name,
+                        ideas=self._cevolve_ideas(Idea),
+                        bench_command=f"{shlex.quote(sys.executable)} train.py",
+                        metric="time_ms",
+                        direction="lower",
+                        population_size=1,
+                        max_evaluations=2,
+                        rethink_interval=99,
+                        revert_strategy="single",
+                        target_file="train.py",
+                        work_dir=str(workspace),
+                    )
+                    baseline = session.population[0]
+                    baseline_result = session.eval(baseline.id)
+                    candidate = session._create_individual(
+                        self._cevolve_gene_map(state_ids)
+                    )
+                    session.population.append(candidate)
+                    session._save()
+                    candidate_result = session.eval(candidate.id)
+                    candidate_time_ms = (
+                        float(candidate_result.fitness)
+                        if candidate_result.fitness is not None
+                        else 1_000_000.0
+                    )
+                    baseline_time_ms = (
+                        float(baseline_result.fitness)
+                        if baseline_result.fitness is not None
+                        else candidate_time_ms
+                    )
+                    delta_perf = baseline_time_ms - candidate_time_ms
+                    utility = delta_perf - (0.02 * active_gene_count)
+                    status = (
+                        "valid" if candidate_result.error is None else "runtime_fail"
+                    )
+                    # The private-API fallback still executes the real cevolve
+                    # benchmark, so its measurements are genuinely 'real'.
+                    metric_provenance = "real"
+                    metrics = {
+                        "time_ms": candidate_time_ms,
+                        "baseline_time_ms": baseline_time_ms,
+                        "execution_backend": "private_api_fallback",
+                        "metric_source": "private_api",
+                        "stdout_excerpt": completed.stdout[-4000:],
+                        "stderr_excerpt": completed.stderr[-4000:],
+                        **dict(candidate_result.metrics),
+                    }
+                    failure_metadata = (
+                        None
+                        if candidate_result.error is None
+                        else {"reason": str(candidate_result.error)}
+                    )
+                    session_dir = Path(session.session_dir)
         finally:
             target_path.write_text(original, encoding="utf-8")
 
@@ -782,6 +862,7 @@ class CevolveUpstreamAdapter:
                 str(Path(session_dir)),
             ),
             failure_metadata=failure_metadata,
+            metric_provenance=metric_provenance,
         )
 
     def commit_candidate(self, candidate_id: str) -> Mapping[str, JsonValue]:

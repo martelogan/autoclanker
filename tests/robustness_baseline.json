@@ -1,0 +1,50 @@
+{
+  "_comment": "Robustness-playbook baseline enforced by tests/test_robustness_playbook.py (the M11 matrix family). missing_timeout is the fully-shrunk subprocess-timeout ratchet: every shipped call site carries a bounded timeout=, and this list must stay empty — fix new sites at the call site, never here. shell_true is the M11-007 allowlist: every shell=True subprocess invocation in shipped package code needs an entry here with a written justification, keyed by repo-relative file and enclosing function (never line numbers). direct_run is the M11-001 group-kill ratchet: subprocess.run/check_*/call kill only the DIRECT child on timeout expiry, so every such site needs a written justification that its command spawns no long-lived descendants — anything that may spawn its own children routes through the group-killing bounded runners (goalloop/proc.py for shell gates, autoclanker/bayes_layer/proc.py for no-shell argv commands) instead. Entries that no longer match a call site must be removed — the baseline only shrinks.",
+  "missing_timeout": [],
+  "shell_true": [
+    {
+      "file": "goalloop/proc.py",
+      "function": "run_bounded_shell",
+      "count": 1,
+      "justification": "Charter gates are arbitrary shell commands by the goalloop contract; this single shared runner (used by both the goalloop CLI and autoclanker's goalloop adapter) executes them in their own session under the caller's bounded gate timeout and kills the whole process group on expiry, with the documented exit-124 convention applied at the call sites."
+    }
+  ],
+  "direct_run": [
+    {
+      "file": "autoclanker/bayes_layer/adapters/goalloop_loop.py",
+      "function": "_git_toplevel",
+      "count": 1,
+      "justification": "Short-lived git plumbing (rev-parse --show-toplevel) under git_timeout_sec; git resolves and exits without detaching long-lived descendants, so killing the direct git process on expiry is sufficient."
+    },
+    {
+      "file": "autoclanker/bayes_layer/eval_contract.py",
+      "function": "_git_root",
+      "count": 1,
+      "justification": "Short-lived git plumbing (rev-parse --show-toplevel) under git_timeout_sec; git resolves and exits without detaching long-lived descendants, so killing the direct git process on expiry is sufficient."
+    },
+    {
+      "file": "autoclanker/bayes_layer/eval_contract.py",
+      "function": "_git_head",
+      "count": 1,
+      "justification": "Short-lived git plumbing (rev-parse HEAD) under git_timeout_sec; git resolves and exits without detaching long-lived descendants, so killing the direct git process on expiry is sufficient."
+    },
+    {
+      "file": "autoclanker/bayes_layer/eval_contract.py",
+      "function": "_git_is_clean",
+      "count": 1,
+      "justification": "Short-lived git plumbing (status --porcelain) under git_timeout_sec; git resolves and exits without detaching long-lived descendants, so killing the direct git process on expiry is sufficient."
+    },
+    {
+      "file": "autoclanker/bayes_layer/eval_contract.py",
+      "function": "isolated_execution_workspace",
+      "count": 2,
+      "justification": "git worktree add/remove under git_timeout_sec: the same short-lived git plumbing shape — no detached descendants to reap, and the remove call already tolerates expiry via suppress(TimeoutExpired)."
+    },
+    {
+      "file": "clankerprof/parity.py",
+      "function": "_run_rust_to_json",
+      "count": 1,
+      "justification": "Developer-side parity harness (never in the library eval path) running cargo under the bounded cargo timeout; expiry raises a loud ValueError, and cargo's compile children exit on their own once the direct cargo process dies. Accepted residual, recorded here."
+    }
+  ]
+}

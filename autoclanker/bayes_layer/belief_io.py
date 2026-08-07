@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import re
 import shutil
 
@@ -39,6 +40,7 @@ from autoclanker.bayes_layer.types import (
     IsolationMode,
     JsonValue,
     MainEffectTarget,
+    MetricProvenance,
     PairEffectTarget,
     PreferenceBelief,
     PreferenceDirection,
@@ -97,7 +99,38 @@ def _require_float(mapping: Mapping[str, object], key: str) -> float:
     value = mapping.get(key)
     if not isinstance(value, (int, float)):
         raise ValidationFailure(f"Expected {key!r} to be numeric.")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValidationFailure(
+            f"Expected {key!r} to be finite, got {result!r}: NaN and infinite "
+            "values are rejected at intake so they can never reach a posterior."
+        )
+    return result
+
+
+def _require_finite_json_tree(value: JsonValue, label: str) -> None:
+    """Reject non-finite floats anywhere inside a nested JSON container.
+
+    Reserved numeric fields go through ``_require_float``/``_optional_float``,
+    but the free-form containers (``raw_metrics``, ``failure_metadata``,
+    ``evidence_metadata``) can nest arbitrarily deep values that RFC 8259
+    cannot represent. Walking them at validation time keeps the write path
+    fail-closed: a nested NaN/Infinity is a recorded ValidationFailure before
+    any observation is appended, never a serialization error that fires after
+    session state was already mutated.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValidationFailure(
+            f"Expected {label} to be finite, got {value!r}: NaN and infinite "
+            "values are rejected at intake so they can never reach a "
+            "posterior or be written as non-RFC JSON."
+        )
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _require_finite_json_tree(item, f"{label}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _require_finite_json_tree(item, f"{label}[{index}]")
 
 
 def _optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
@@ -115,7 +148,13 @@ def _optional_float(mapping: Mapping[str, object], key: str) -> float | None:
         return None
     if not isinstance(value, (int, float)):
         raise ValidationFailure(f"Expected {key!r} to be numeric.")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValidationFailure(
+            f"Expected {key!r} to be finite, got {result!r}: NaN and infinite "
+            "values are rejected at intake so they can never reach a posterior."
+        )
+    return result
 
 
 def _optional_string_list(mapping: Mapping[str, object], key: str) -> tuple[str, ...]:
@@ -201,19 +240,36 @@ def parse_gene_state_refs(
     label: str,
     *,
     preserve_order: bool = False,
+    unique_genes: bool = False,
 ) -> tuple[GeneStateRef, ...]:
+    """Parse a list of gene-state references.
+
+    ``unique_genes=True`` is the genotype intake mode: a genotype holds at
+    most one state per gene, so a repeated ``gene_id`` (with any state) is a
+    validation failure. Belief member/scope lists keep the default, since a
+    belief may legitimately reference several states of one gene.
+    """
     if not isinstance(items, list):
         raise ValidationFailure(f"{label} must be a list.")
     raw_items = cast(list[object], items)
     refs: list[GeneStateRef] = []
     seen: set[str] = set()
+    seen_gene_states: dict[str, str] = {}
     for index, item in enumerate(raw_items):
         ref = _normalize_gene_state_ref(_require_mapping(item, f"{label}[{index}]"))
         if ref.canonical_key in seen:
             raise ValidationFailure(
                 f"{label} contains duplicate member {ref.canonical_key!r}."
             )
+        if unique_genes and ref.gene_id in seen_gene_states:
+            raise ValidationFailure(
+                f"{label} contains conflicting states "
+                f"{seen_gene_states[ref.gene_id]!r} and {ref.state_id!r} for "
+                f"gene {ref.gene_id!r}; a genotype holds at most one state "
+                "per gene."
+            )
         seen.add(ref.canonical_key)
+        seen_gene_states[ref.gene_id] = ref.state_id
         refs.append(ref)
     if preserve_order:
         return tuple(refs)
@@ -268,9 +324,19 @@ def load_serialized_payload_from_text(
     stripped = text.lstrip()
     if not stripped:
         raise ValidationFailure(f"{source_name} was empty.")
+
+    def _reject_non_rfc_constant(token: str) -> object:
+        # json.loads accepts the non-RFC tokens NaN/Infinity/-Infinity by
+        # default; accepting them here would certify a payload the JSON
+        # contract cannot represent and let NaN poison the posterior.
+        raise ValidationFailure(
+            f"{source_name} contains the non-RFC-JSON token {token}; "
+            "NaN and Infinity are rejected at intake."
+        )
+
     try:
         if stripped.startswith("{") or stripped.startswith("["):
-            payload = json.loads(text)
+            payload = json.loads(text, parse_constant=_reject_non_rfc_constant)
         else:
             payload = yaml.safe_load(text)
     except (json.JSONDecodeError, yaml.YAMLError) as exc:
@@ -377,12 +443,11 @@ def load_schema_document(schema_filename: str) -> dict[str, object]:
     return load_serialized_payload(schema_path)
 
 
-def validate_payload_against_schema(
+def _validate_payload_against_schema_document(
     payload: Mapping[str, object],
-    schema_filename: str,
+    schema: Mapping[str, object],
 ) -> None:
-    schema = load_schema_document(schema_filename)
-    validator = jsonschema.Draft202012Validator(schema)
+    validator = jsonschema.Draft202012Validator(cast(Any, dict(schema)))
     payload_for_validation = cast(Any, dict(payload))
     validator_any = cast(Any, validator)
     errors: list[Any]
@@ -398,6 +463,39 @@ def validate_payload_against_schema(
                 json_path = f"{json_path}.{part}"
             messages.append(f"{json_path}: {error.message}")
         raise ValidationFailure("; ".join(messages))
+
+
+def validate_payload_against_schema(
+    payload: Mapping[str, object],
+    schema_filename: str,
+) -> None:
+    _validate_payload_against_schema_document(
+        payload, cast(Mapping[str, object], load_schema_document(schema_filename))
+    )
+
+
+def validate_evidence_metadata_shape(payload: Mapping[str, object]) -> None:
+    """Validate an ``evidence_metadata`` object's designated-key shapes.
+
+    Applies exactly the ``evidence_metadata`` fragment of
+    ``schemas/eval_result.schema.json`` (with its ``$defs`` in scope):
+    free-form evidence keys stay free-form, while designated keys such as
+    ``clankerprof_compare`` must carry their declared shape. Producers that
+    embed evidence into observations call this at the boundary so a
+    schema-invalid designated payload is refused up front instead of being
+    appended and quarantined later.
+    """
+    schema = load_schema_document("eval_result.schema.json")
+    properties = _require_mapping(schema.get("properties"), "schema properties")
+    evidence_schema = _require_mapping(
+        properties.get("evidence_metadata"),
+        "eval_result.schema.json evidence_metadata property",
+    )
+    fragment_schema: dict[str, object] = {
+        **dict(evidence_schema),
+        "$defs": schema.get("$defs") or {},
+    }
+    _validate_payload_against_schema_document(payload, fragment_schema)
 
 
 def _parse_session_context(payload: Mapping[str, object]) -> SessionContext:
@@ -1286,11 +1384,13 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         normalized_payload.get("intended_genotype"),
         "intended_genotype",
         preserve_order=True,
+        unique_genes=True,
     )
     realized = parse_gene_state_refs(
         normalized_payload.get("realized_genotype"),
         "realized_genotype",
         preserve_order=True,
+        unique_genes=True,
     )
     raw_metrics_mapping = _require_mapping(
         normalized_payload.get("raw_metrics"), "raw_metrics"
@@ -1298,6 +1398,7 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
     raw_metrics = {
         key: to_json_value(value) for key, value in raw_metrics_mapping.items()
     }
+    _require_finite_json_tree(raw_metrics, "raw_metrics")
     failure_metadata_raw = _optional_mapping(
         normalized_payload.get("failure_metadata"), "failure_metadata"
     )
@@ -1306,6 +1407,8 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         if failure_metadata_raw is None
         else {key: to_json_value(value) for key, value in failure_metadata_raw.items()}
     )
+    if failure_metadata is not None:
+        _require_finite_json_tree(failure_metadata, "failure_metadata")
     evidence_metadata_raw = _optional_mapping(
         normalized_payload.get("evidence_metadata"), "evidence_metadata"
     )
@@ -1314,6 +1417,8 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         if evidence_metadata_raw is None
         else {key: to_json_value(value) for key, value in evidence_metadata_raw.items()}
     )
+    if evidence_metadata is not None:
+        _require_finite_json_tree(evidence_metadata, "evidence_metadata")
     eval_contract_raw = _optional_mapping(
         normalized_payload.get("eval_contract"), "eval_contract"
     )
@@ -1410,6 +1515,11 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         delta_perf=_require_float(normalized_payload, "delta_perf"),
         utility=_require_float(normalized_payload, "utility"),
         replication_index=_require_int(normalized_payload, "replication_index"),
+        run_id=_optional_string(normalized_payload, "run_id"),
+        metric_provenance=cast(
+            MetricProvenance | None,
+            _optional_string(normalized_payload, "metric_provenance"),
+        ),
         stdout_digest=_optional_string(normalized_payload, "stdout_digest"),
         stderr_digest=_optional_string(normalized_payload, "stderr_digest"),
         artifact_paths=_optional_path_list(normalized_payload, "artifact_paths"),
@@ -1418,6 +1528,33 @@ def validate_eval_result(payload: Mapping[str, object]) -> ValidEvalResult:
         execution_metadata=execution_metadata,
         evidence_metadata=evidence_metadata,
     )
+
+
+_METRIC_SOURCE_PROVENANCE: dict[str, MetricProvenance] = {
+    "subprocess_output": "real",
+    "private_api": "real",
+    "local_heuristic": "heuristic",
+    "none": "absent",
+}
+
+
+def effective_metric_provenance(result: ValidEvalResult) -> MetricProvenance:
+    """Resolve where an observation's metrics came from.
+
+    The explicit ``metric_provenance`` field always wins. Legacy observations
+    that predate the field are classified from their ``raw_metrics``
+    ``metric_source`` marker when present, and default to ``"real"`` otherwise
+    so old sessions keep their historical semantics.
+    """
+
+    if result.metric_provenance is not None:
+        return result.metric_provenance
+    metric_source = result.raw_metrics.get("metric_source")
+    if isinstance(metric_source, str):
+        mapped = _METRIC_SOURCE_PROVENANCE.get(metric_source)
+        if mapped is not None:
+            return mapped
+    return "real"
 
 
 def resolve_relative_path(path_value: str, *, base_dir: Path | None) -> Path:

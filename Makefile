@@ -1,4 +1,4 @@
-.PHONY: help setup deps-upstreams deps-autoresearch deps-cevolve format lint typecheck pylint test test-unit test-integration test-full test-upstream-live test-live test-max-live test-all build check doctor strict-env-status strict-env-validate
+.PHONY: help setup deps-upstreams deps-autoresearch deps-cevolve format lint typecheck pylint test test-unit test-integration test-full test-upstream-live test-live test-max-live test-all build build-goalloop check doctor strict-env-status strict-env-validate
 
 .DEFAULT_GOAL := help
 
@@ -21,6 +21,7 @@ help:
 	@echo "  make test-max-live"
 	@echo "  make test-all"
 	@echo "  make build"
+	@echo "  make build-goalloop"
 	@echo "  make check"
 	@echo "  make doctor"
 	@echo "  make strict-env-status"
@@ -76,6 +77,9 @@ test-all:
 
 build:
 	./bin/dev build
+
+build-goalloop:
+	./bin/dev build-goalloop
 
 check:
 	./bin/dev check

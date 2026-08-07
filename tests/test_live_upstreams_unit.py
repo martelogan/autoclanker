@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
+import signal
+import sys
 import textwrap
+import time
 
 from pathlib import Path
 from typing import Literal, cast
@@ -9,6 +13,7 @@ import pytest
 
 from autoclanker.bayes_layer.adapters.autoresearch import AutoresearchAdapter
 from autoclanker.bayes_layer.adapters.cevolve import CevolveAdapter
+from autoclanker.bayes_layer.belief_io import effective_metric_provenance
 from autoclanker.bayes_layer.live_upstreams import (
     AutoresearchUpstreamAdapter,
     CevolveUpstreamAdapter,
@@ -17,6 +22,7 @@ from autoclanker.bayes_layer.live_upstreams import (
 from autoclanker.bayes_layer.types import (
     AdapterFailure,
     GeneStateRef,
+    JsonValue,
     ValidAdapterConfig,
     ValidEvalResult,
 )
@@ -338,6 +344,69 @@ def test_cevolve_live_upstream_adapter_unit_exercise(tmp_path: Path) -> None:
     assert Path(improved.artifact_paths[1]).exists()
 
 
+@covers("M5-001", "M5-002")
+def test_heuristic_path_carries_heuristic_provenance(tmp_path: Path) -> None:
+    """Heuristic-table scoring is stamped 'heuristic' alongside its markers."""
+
+    repo = _make_autoresearch_repo(tmp_path)
+    adapter = AutoresearchUpstreamAdapter(_autoclanker_config("autoresearch", repo))
+    evaluation = adapter.evaluate_candidate(
+        era_id="era_unit_002",
+        candidate_id="cand_ar_heuristic_provenance",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    # The provenance field rides alongside the pinned marker strings.
+    assert (
+        evaluation.raw_metrics["execution_backend"]
+        == "repo_subprocess_heuristic_fallback"
+    )
+    assert evaluation.raw_metrics["metric_source"] == "local_heuristic"
+    assert evaluation.metric_provenance == "heuristic"
+    assert effective_metric_provenance(evaluation) == "heuristic"
+
+    cevolve_repo = _make_cevolve_repo(tmp_path)
+    cevolve_adapter = CevolveUpstreamAdapter(
+        _autoclanker_config("cevolve", cevolve_repo)
+    )
+    measured = cevolve_adapter.evaluate_candidate(
+        era_id="era_unit_002",
+        candidate_id="cand_ce_measured_provenance",
+        genotype=cevolve_adapter.build_registry().default_genotype(),
+        seed=3,
+    )
+
+    assert measured.raw_metrics["metric_source"] == "subprocess_output"
+    assert measured.metric_provenance == "real"
+    assert effective_metric_provenance(measured) == "real"
+
+
+@covers("M11-009")
+def test_live_upstream_adapters_refuse_duplicate_gene_states_r5_03(
+    tmp_path: Path,
+) -> None:
+    """R5-03: the live adapters collapse genotypes into gene-keyed settings
+    maps (_state_ids_by_gene), so two states of one gene would silently drop
+    one while the observation recorded both as realized. The shared
+    canonicalization boundary now refuses the genotype before any settings
+    map or patched source file is built."""
+    repo = _make_autoresearch_repo(tmp_path)
+    adapter = AutoresearchUpstreamAdapter(_autoclanker_config("autoresearch", repo))
+    conflicted = tuple(adapter.build_registry().default_genotype()) + (
+        GeneStateRef(gene_id="train.depth", state_id="depth_10"),
+    )
+    with pytest.raises(AdapterFailure, match="conflicting states.*train.depth"):
+        adapter.materialize_candidate(conflicted)
+    with pytest.raises(AdapterFailure, match="conflicting states.*train.depth"):
+        adapter.evaluate_candidate(
+            era_id="era_unit_001",
+            candidate_id="cand_ar_dup",
+            genotype=conflicted,
+        )
+    # The target file was never patched by the refused evaluation.
+    assert "DEPTH = 8" in (repo / "train.py").read_text(encoding="utf-8")
+
+
 def test_live_upstream_probes_report_missing_files(tmp_path: Path) -> None:
     autoresearch_probe = AutoresearchUpstreamAdapter(
         _autoclanker_config("autoresearch", tmp_path / "missing-autoresearch")
@@ -414,3 +483,173 @@ def test_first_party_live_wrappers_resolve_relative_repo_paths_from_config_base_
     assert cevolve_probe.available is True
     assert "Resolved real autoresearch checkout" in autoresearch_probe.detail
     assert "Resolved real cevolve checkout" in cevolve_probe.detail
+
+
+def test_autoresearch_upstream_timeout_never_fabricates_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_autoresearch_repo(tmp_path)
+    train_path = repo / "train.py"
+    original = train_path.read_text(encoding="utf-8") + "import time\ntime.sleep(5)\n"
+    train_path.write_text(original, encoding="utf-8")
+    adapter = AutoresearchUpstreamAdapter(_autoclanker_config("autoresearch", repo))
+    monkeypatch.setenv("AUTOCLANKER_SUBPROCESS_TIMEOUT_SEC", "1")
+
+    result = adapter.evaluate_candidate(
+        era_id="era_unit_001",
+        candidate_id="cand_ar_timeout",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    assert result.status == "timeout"
+    assert result.raw_metrics["execution_backend"] == "repo_subprocess_timeout"
+    assert result.raw_metrics["metric_source"] == "none"
+    assert "local_heuristic" not in result.raw_metrics.values()
+    assert "repo_subprocess_heuristic_fallback" not in result.raw_metrics.values()
+    assert result.failure_metadata == {
+        "reason": "subprocess_timeout",
+        "timeout_sec": 1.0,
+    }
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+    assert result.runtime_sec == 1.0
+    assert train_path.read_text(encoding="utf-8") == original
+
+
+def test_cevolve_upstream_timeout_never_uses_private_api_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_cevolve_repo(tmp_path)
+    adapter = CevolveUpstreamAdapter(
+        ValidAdapterConfig(
+            kind="cevolve",
+            mode="auto",
+            session_root=".autoclanker-live",
+            repo_path=str(repo),
+            allow_missing=False,
+            metadata={
+                "public_eval_command": [
+                    sys.executable,
+                    "-c",
+                    "import time; time.sleep(5)",
+                ]
+            },
+        )
+    )
+    monkeypatch.setenv("AUTOCLANKER_SUBPROCESS_TIMEOUT_SEC", "1")
+
+    result = adapter.evaluate_candidate(
+        era_id="era_unit_001",
+        candidate_id="cand_ce_timeout",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    assert result.status == "timeout"
+    assert result.raw_metrics["execution_backend"] == "repo_subprocess_timeout"
+    assert result.raw_metrics["metric_source"] == "none"
+    assert "private_api" not in result.raw_metrics.values()
+    assert "private_api_fallback" not in result.raw_metrics.values()
+    assert result.failure_metadata == {
+        "reason": "subprocess_timeout",
+        "timeout_sec": 1.0,
+    }
+    assert result.delta_perf == 0.0
+    assert result.utility == 0.0
+    assert result.runtime_sec == 1.0
+
+
+def _spawning_eval_command(pid_path: Path) -> list[JsonValue]:
+    """An eval command that spawns a grandchild, records its pid, then hangs."""
+    body = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "with open(sys.argv[1], 'w', encoding='utf-8') as handle:\n"
+        "    handle.write(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    return [sys.executable, "-c", body, str(pid_path)]
+
+
+def _assert_process_dies(pid: int, *, deadline_sec: float = 5.0) -> None:
+    """Poll until ``pid`` is gone (reparenting/reaping may lag the kill)."""
+    deadline = time.monotonic() + deadline_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)  # never leak the probe child on failure
+    pytest.fail(f"descendant process {pid} survived the eval-run timeout")
+
+
+def test_autoresearch_upstream_timeout_kills_descendant_processes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out autoresearch eval run cannot leak descendant processes.
+
+    Regression: ``subprocess.run(timeout=...)`` killed only the direct child
+    on expiry, so a worker the run spawned kept mutating the workspace after
+    the honest 'timeout' observation was recorded; the shared bounded runner
+    kills the run's whole process group.
+    """
+    repo = _make_autoresearch_repo(tmp_path)
+    pid_path = tmp_path / "descendant.pid"
+    adapter = AutoresearchUpstreamAdapter(
+        ValidAdapterConfig(
+            kind="autoresearch",
+            mode="auto",
+            session_root=".autoclanker-live",
+            repo_path=str(repo),
+            allow_missing=False,
+            metadata={"public_eval_command": _spawning_eval_command(pid_path)},
+        )
+    )
+    monkeypatch.setenv("AUTOCLANKER_SUBPROCESS_TIMEOUT_SEC", "1")
+
+    result = adapter.evaluate_candidate(
+        era_id="era_unit_001",
+        candidate_id="cand_ar_timeout_tree",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    assert result.status == "timeout"
+    assert result.raw_metrics["execution_backend"] == "repo_subprocess_timeout"
+    _assert_process_dies(int(pid_path.read_text(encoding="utf-8")))
+
+
+def test_cevolve_upstream_timeout_kills_descendant_processes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out cevolve eval run cannot leak descendant processes.
+
+    Same regression shape as the autoresearch probe: the benchmark's whole
+    process group is killed on expiry, not just the direct child.
+    """
+    repo = _make_cevolve_repo(tmp_path)
+    pid_path = tmp_path / "descendant.pid"
+    adapter = CevolveUpstreamAdapter(
+        ValidAdapterConfig(
+            kind="cevolve",
+            mode="auto",
+            session_root=".autoclanker-live",
+            repo_path=str(repo),
+            allow_missing=False,
+            metadata={"public_eval_command": _spawning_eval_command(pid_path)},
+        )
+    )
+    monkeypatch.setenv("AUTOCLANKER_SUBPROCESS_TIMEOUT_SEC", "1")
+
+    result = adapter.evaluate_candidate(
+        era_id="era_unit_001",
+        candidate_id="cand_ce_timeout_tree",
+        genotype=adapter.build_registry().default_genotype(),
+    )
+
+    assert result.status == "timeout"
+    assert result.raw_metrics["execution_backend"] == "repo_subprocess_timeout"
+    _assert_process_dies(int(pid_path.read_text(encoding="utf-8")))

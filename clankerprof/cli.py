@@ -11,7 +11,7 @@ import zlib
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, Final, NoReturn, cast
 
 import yaml
 
@@ -47,7 +47,12 @@ from clankerprof.analysis import (
     runtime_rules_from_file,
     validate_slice_definitions,
 )
-from clankerprof.compare import CompareOptions, compare_json
+from clankerprof.compare import (
+    CompareOptions,
+    compare_runs_json,
+    goalloop_evidence_line,
+    goalloop_metrics_line,
+)
 from clankerprof.facts import (
     SampleFactsInput,
     dumps_sample_facts,
@@ -69,6 +74,12 @@ from clankerprof.render import (
     strict_int64,
 )
 from clankerprof.stats import CategoryStats
+
+# A measured regression is not a malformed input: exit-code-only consumers
+# (goalloop gates, CI) must be able to tell 'regression found' (5, verdict on
+# stdout) from validation errors (2, error envelope on stderr). Mirrored by
+# clankerprof-rs and the autoclanker pprof umbrella.
+EXIT_REGRESSION: Final = 5
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
@@ -1381,6 +1392,9 @@ def run_boundaries(args: argparse.Namespace) -> dict[str, Any]:
 
 
 _COMPARE_THRESHOLD_MESSAGE = "Compare thresholds must be finite, non-negative numbers."
+_COMPARE_TIME_THRESHOLD_MESSAGE = (
+    "Compare time threshold must be a non-negative integer."
+)
 
 
 def _compare_threshold(raw: object) -> float:
@@ -1393,33 +1407,65 @@ def _compare_threshold(raw: object) -> float:
     return value
 
 
-def run_compare(args: argparse.Namespace) -> dict[str, Any]:
-    before = parse_strict_json(Path(args.before).read_text(encoding="utf-8"))
-    after = parse_strict_json(Path(args.after).read_text(encoding="utf-8"))
-    if not isinstance(before, dict) or not isinstance(after, dict):
+def _compare_time_threshold(raw: str) -> int:
+    """Strict shared grammar with the Rust core: ASCII digits only (no sign,
+    whitespace, or underscores), range 0..=i64::MAX."""
+    if re.fullmatch(r"\d+", raw, re.ASCII) is None:
+        raise ValueError(_COMPARE_TIME_THRESHOLD_MESSAGE)
+    value = int(raw)
+    if value > 2**63 - 1:
+        raise ValueError(_COMPARE_TIME_THRESHOLD_MESSAGE)
+    return value
+
+
+def _load_compare_report(path: str) -> dict[str, Any]:
+    parsed = parse_strict_json(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
         raise ValueError("Compare inputs must be JSON objects.")
-    payload = compare_json(
-        cast(dict[str, Any], before),
-        cast(dict[str, Any], after),
-        CompareOptions(
-            threshold_abs=_compare_threshold(args.threshold_abs),
-            threshold_rel=_compare_threshold(args.threshold_rel),
-            focus_slices=_focus_slices(args.focus_slices),
-            focus_boundaries=_focus_slices(args.focus_boundaries),
-        ),
+    return cast(dict[str, Any], parsed)
+
+
+def run_compare(args: argparse.Namespace) -> dict[str, Any]:
+    # --before/--after are repeatable (action='append'); run i pairs
+    # before[i] with after[i]. n==1 is byte-identical to the single-run
+    # verdict; unequal or zero counts fail closed with the shared message.
+    befores = [_load_compare_report(path) for path in args.before]
+    afters = [_load_compare_report(path) for path in args.after]
+    options = CompareOptions(
+        threshold_abs=_compare_threshold(args.threshold_abs),
+        threshold_rel=_compare_threshold(args.threshold_rel),
+        threshold_time_ns=_compare_time_threshold(args.threshold_time_ns),
+        focus_slices=_focus_slices(args.focus_slices),
+        focus_boundaries=_focus_slices(args.focus_boundaries),
     )
+    payload = compare_runs_json(befores, afters, options)
+    # Machine lines for the goalloop conduit always ride stdout AFTER the
+    # verdict or receipt JSON: 'emit_lines' is popped by _emit_json before
+    # rendering (and never written to --output), so the artifact bytes are
+    # unchanged by the flags.
+    emit_lines: list[str] = []
+    if args.emit_goalloop_metrics:
+        emit_lines.append(goalloop_metrics_line(payload))
+    if args.emit_eval_evidence:
+        emit_lines.append(goalloop_evidence_line(payload, options))
     if args.output:
         Path(args.output).write_text(
             render_json_payload(payload) + "\n", encoding="utf-8"
         )
         # The receipt keeps the regression gate intact: main() reads the tool
         # and has_regression keys to decide the exit code.
-        return {
+        receipt: dict[str, Any] = {
             "tool": "clankerprof_compare",
             "ok": True,
             "output": args.output,
+            "schema_version": payload["schema_version"],
             "has_regression": payload["has_regression"],
         }
+        if emit_lines:
+            receipt["emit_lines"] = emit_lines
+        return receipt
+    if emit_lines:
+        payload["emit_lines"] = emit_lines
     return payload
 
 
@@ -1648,17 +1694,41 @@ def register_commands(subparsers: Any) -> None:
         "compare",
         help="Compare two clankerprof JSON slice or boundary outputs.",
     )
-    compare.add_argument("--before", required=True)
-    compare.add_argument("--after", required=True)
+    # Repeatable: pass --before/--after once per run. Run i pairs before[i]
+    # with after[i]; n>=2 aggregates with a paired-t significance gate.
+    compare.add_argument("--before", required=True, action="append")
+    compare.add_argument("--after", required=True, action="append")
     # Strings, not type=float: the strict shared grammar (Rust f64::from_str)
     # rejects spellings like '1_0' and ' 2 ' that bare float() accepts.
     compare.add_argument("--threshold-abs", default=2.0)
     compare.add_argument("--threshold-rel", default=15.0)
+    # String for the same reason: the shared digits-only int grammar rejects
+    # signs, whitespace, and underscores identically in both languages. The
+    # default 0 makes any absolute-time increase a necessary condition while
+    # keeping identical reports non-regressing (strictly-greater gate).
+    compare.add_argument("--threshold-time-ns", default="0")
     compare.add_argument("--focus-slices")
     compare.add_argument(
         "--focus-boundaries",
         "--focus-scopes",
         dest="focus_boundaries",
+    )
+    compare.add_argument(
+        "--emit-goalloop-metrics",
+        action="store_true",
+        help=(
+            "Print a GOALLOOP_METRICS= machine line after the verdict or "
+            "receipt JSON so a goalloop gate reports the measured deltas."
+        ),
+    )
+    compare.add_argument(
+        "--emit-eval-evidence",
+        action="store_true",
+        help=(
+            "Print a GOALLOOP_EVIDENCE= machine line after the verdict or "
+            "receipt JSON (merged by the goalloop adapter into the "
+            "observation's evidence_metadata)."
+        ),
     )
     compare.add_argument("--output")
     compare.set_defaults(handler=_contracted(run_compare))
@@ -1691,11 +1761,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
+    # emit_lines (compare's goalloop machine lines) always print AFTER the
+    # JSON so the verdict/receipt stays a parseable prefix of stdout.
+    emit_lines = cast(list[str], payload.pop("emit_lines", None) or [])
     raw_output = payload.pop("raw_output", None)
     if raw_output is not None:
         print(raw_output)
-        return
-    print(render_json_payload(payload))
+    else:
+        print(render_json_payload(payload))
+    for line in emit_lines:
+        print(line)
 
 
 def _hoist_global_output(argv: Sequence[str]) -> list[str]:
@@ -1752,8 +1827,14 @@ _PATH_OPTION_DESTS = frozenset(
 def _reject_empty_path_options(args: argparse.Namespace) -> None:
     for dest in sorted(_PATH_OPTION_DESTS):
         value = getattr(args, dest, None)
-        if isinstance(value, str) and not value:
-            flag = "--" + dest.replace("_", "-")
+        flag = "--" + dest.replace("_", "-")
+        # --before/--after are repeatable (action='append'), so their value is a
+        # list; an empty element is still an empty path and must fail closed.
+        if isinstance(value, list):
+            items = cast(list[object], value)
+            if any(isinstance(item, str) and not item for item in items):
+                raise ValueError(f"{flag} requires a non-empty path.")
+        elif isinstance(value, str) and not value:
             raise ValueError(f"{flag} requires a non-empty path.")
 
 
@@ -1768,7 +1849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if payload.get("tool") == "clankerprof_compare" and payload.get(
             "has_regression"
         ):
-            return 2
+            return EXIT_REGRESSION
         return 0
     except ValueError as exc:
         print(

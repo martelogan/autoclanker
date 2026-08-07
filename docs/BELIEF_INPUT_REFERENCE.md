@@ -181,7 +181,7 @@ The same beginner shapes also exist as commented YAML teaching files, including
 | Field | Required | Allowed values | Free-form? |
 | --- | --- | --- | --- |
 | `session_context.era_id` | yes | non-empty string | yes |
-| `session_context.session_id` | no, but recommended for `session init` | non-empty string | yes |
+| `session_context.session_id` | no, but recommended for `session init` | non-empty single path component (no `/` or `\`, not `.` or `..`) | yes |
 | `session_context.author` | no | non-empty string | yes |
 | `session_context.user_profile` | no | `basic`, `expert` | no |
 | `beliefs[].id` | yes | unique non-empty string within the file | yes |
@@ -219,6 +219,19 @@ Each risk value is bounded to `0`, `1`, `2`, or `3`.
 | `constraint` | `constraint_type`, `severity`, `scope` | `constraint_type`: `hard_exclude`, `soft_avoid`, `require`, `budget_cap`; `severity`: `1` to `3` |
 | `expert_prior` | `target`, `prior_family`, `mean`, `scale` | `target.target_kind`: `main_effect`, `pair_effect`, `feasibility_logit`, `vram_effect`; `prior_family`: `normal`, `logit_normal`; `scale > 0`; `observation_weight > 0` if present |
 | `graph_directive` | `members`, `directive`, `strength` | `directive`: `screen_include`, `screen_exclude`, `linkage_positive`, `linkage_negative`; `strength`: `1` to `3` |
+
+A `hard_exclude` constraint (and the hard mask co-compiled from an `exclusion`
+relation) is enforced, not advisory: any candidate containing every gene-state
+in its `scope` is filtered out of automatic candidate pools and excluded from
+candidate rankings. Explicitly running an eval on a masked candidate remains
+allowed as an operator override.
+
+A `preference` belief is evidence, not advisory metadata: it compiles into a
+pairwise-difference pseudo-observation of the utility difference between the
+two patterns' completed genotypes and enters the exact objective fit as a
+difference row, shifting the posterior toward the preferred side (`tie` pulls
+the two sides' predictions together). Preference rows are never counted as
+eval observations.
 
 Decay override bounds for `expert_prior.decay_override`:
 
@@ -334,6 +347,12 @@ or the richer frontier shape:
 The richer frontier document is what enables persisted lineage metadata,
 normalized family budget allocations, heuristic merge suggestions, and
 `session frontier-status`.
+
+In both shapes a candidate `genotype` may hold at most one state per gene:
+listing two states of the same `gene_id` is rejected at intake with a
+validation error, because gene-keyed adapter materialization (for example
+the goalloop adapter's `GOALLOOP_GENE_*` environment variables) could only
+realize one of them.
 
 Useful commands:
 

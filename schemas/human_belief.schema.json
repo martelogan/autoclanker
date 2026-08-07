@@ -31,7 +31,8 @@
         },
         "session_id": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "^(?!\\.{1,2}$)[^/\\\\]+$"
         },
         "user_profile": {
           "type": "string",

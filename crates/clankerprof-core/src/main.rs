@@ -1,4 +1,4 @@
-use clankerprof_core::compare::{compare_json, CompareOptions};
+use clankerprof_core::compare::{compare_runs_json, CompareOptions, COMPARE_SCHEMA_VERSION};
 use clankerprof_core::facts::sample_facts_from_json;
 use clankerprof_core::model::ProfileFacts;
 use clankerprof_core::render::{
@@ -288,12 +288,13 @@ struct ReportArgs {
 
 #[derive(Args)]
 struct CompareArgs {
-    /// Baseline report JSON path.
-    #[arg(long, overrides_with = "before")]
-    before: PathBuf,
-    /// Candidate report JSON path.
-    #[arg(long, overrides_with = "after")]
-    after: PathBuf,
+    /// Baseline report JSON path(s). Repeatable: run i pairs before[i] with
+    /// after[i]; n>=2 aggregates with a paired-t significance gate.
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    before: Vec<PathBuf>,
+    /// Candidate report JSON path(s). Repeatable, paired with --before.
+    #[arg(long, action = clap::ArgAction::Append, required = true)]
+    after: Vec<PathBuf>,
     /// Absolute percentage-point regression threshold.
     // String, not f64: the strict shared grammar (f64::from_str + finiteness,
     // mirrored by Python's strict_float) owns the error message.
@@ -312,6 +313,16 @@ struct CompareArgs {
         overrides_with = "threshold_rel"
     )]
     threshold_rel: String,
+    /// Absolute time-increase threshold in nanoseconds for the dual-axis gate.
+    // String, not i64: the strict shared grammar (digits only — no sign,
+    // whitespace, or underscores) owns the error message in both languages.
+    #[arg(
+        long,
+        default_value = "0",
+        allow_negative_numbers = true,
+        overrides_with = "threshold_time_ns"
+    )]
+    threshold_time_ns: String,
     /// Comma-delimited slice names to gate on.
     #[arg(long, overrides_with = "focus_slices")]
     focus_slices: Option<String>,
@@ -322,6 +333,15 @@ struct CompareArgs {
         overrides_with = "focus_boundaries"
     )]
     focus_boundaries: Option<String>,
+    /// Print a GOALLOOP_METRICS= machine line after the verdict or receipt
+    /// JSON so a goalloop gate reports the measured deltas.
+    #[arg(long, overrides_with = "emit_goalloop_metrics")]
+    emit_goalloop_metrics: bool,
+    /// Print a GOALLOOP_EVIDENCE= machine line after the verdict or receipt
+    /// JSON (merged by the goalloop adapter into the observation's
+    /// evidence_metadata).
+    #[arg(long, overrides_with = "emit_eval_evidence")]
+    emit_eval_evidence: bool,
     /// Write the comparison to this path instead of stdout.
     #[arg(long, overrides_with = "output")]
     output: Option<PathBuf>,
@@ -1344,20 +1364,46 @@ fn parse_compare_threshold(raw: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+/// Strict shared grammar with Python's `_compare_time_threshold`: ASCII
+/// digits only (no sign, whitespace, or underscores), range 0..=i64::MAX.
+fn parse_compare_time_threshold(raw: &str) -> Result<i64, String> {
+    let message = "Compare time threshold must be a non-negative integer.";
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(message.to_string());
+    }
+    raw.parse::<i64>().map_err(|_| message.to_string())
+}
+
 fn run_compare(args: CompareArgs) -> Result<i32, String> {
     let options = CompareOptions {
         threshold_abs: parse_compare_threshold(&args.threshold_abs)?,
         threshold_rel: parse_compare_threshold(&args.threshold_rel)?,
+        threshold_time_ns: parse_compare_time_threshold(&args.threshold_time_ns)?,
         focus_slices: split_focus(args.focus_slices.as_deref()),
         focus_boundaries: split_focus(args.focus_boundaries.as_deref()),
     };
-    let before_payload = clankerprof_core::jsonio::parse_strict_json(
-        &std::fs::read_to_string(&args.before).map_err(|error| error.to_string())?,
-    )?;
-    let after_payload = clankerprof_core::jsonio::parse_strict_json(
-        &std::fs::read_to_string(&args.after).map_err(|error| error.to_string())?,
-    )?;
-    let payload = compare_json(&before_payload, &after_payload, &options)?;
+    // --before/--after are repeatable; run i pairs before[i] with after[i].
+    // n==1 is byte-identical to the single-run verdict; unequal or zero counts
+    // fail closed with the shared message inside compare_runs_json.
+    let before_payloads = args
+        .before
+        .iter()
+        .map(|path| {
+            clankerprof_core::jsonio::parse_strict_json(
+                &std::fs::read_to_string(path).map_err(|error| error.to_string())?,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let after_payloads = args
+        .after
+        .iter()
+        .map(|path| {
+            clankerprof_core::jsonio::parse_strict_json(
+                &std::fs::read_to_string(path).map_err(|error| error.to_string())?,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let payload = compare_runs_json(&before_payloads, &after_payloads, &options)?;
     let has_regression = payload
         .get("has_regression")
         .and_then(serde_json::Value::as_bool)
@@ -1370,12 +1416,30 @@ fn run_compare(args: CompareArgs) -> Result<i32, String> {
             "has_regression": has_regression,
             "ok": true,
             "output": output_path.to_string_lossy(),
+            "schema_version": COMPARE_SCHEMA_VERSION,
             "tool": "clankerprof_compare",
         }),
         None => serde_json::Value::Null,
     };
     emit_with_receipt(&rendered, args.output.as_ref(), receipt)?;
-    Ok(if has_regression { 2 } else { 0 })
+    // Machine lines for the goalloop conduit always print AFTER the verdict
+    // or receipt JSON — never into the --output artifact — byte-identical to
+    // the Python CLIs.
+    if args.emit_goalloop_metrics {
+        println!(
+            "{}",
+            clankerprof_core::compare::goalloop_metrics_line(&payload)
+        );
+    }
+    if args.emit_eval_evidence {
+        println!(
+            "{}",
+            clankerprof_core::compare::goalloop_evidence_line(&payload, &options)
+        );
+    }
+    // 5, not 2: a measured regression must stay distinguishable from
+    // validation errors for exit-code-only consumers (goalloop gates, CI).
+    Ok(if has_regression { 5 } else { 0 })
 }
 
 fn split_focus(value: Option<&str>) -> BTreeSet<String> {

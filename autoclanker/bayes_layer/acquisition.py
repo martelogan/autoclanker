@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy
 
@@ -12,6 +14,7 @@ from autoclanker.bayes_layer.registry import GeneRegistry
 from autoclanker.bayes_layer.surrogate_feasibility import predict_valid_probability
 from autoclanker.bayes_layer.surrogate_objective import encode_and_score_candidate
 from autoclanker.bayes_layer.types import (
+    CandidatePool,
     CompiledPriorBundle,
     EncodedCandidate,
     FeasibilityPosterior,
@@ -19,6 +22,8 @@ from autoclanker.bayes_layer.types import (
     GeneStateRef,
     ObjectivePosterior,
     RankedCandidate,
+    SessionFailure,
+    ValidationFailure,
 )
 
 _THOMPSON_DRAW_COUNT = 32
@@ -26,21 +31,90 @@ _OPTIMISM_WEIGHT = 0.5
 _SAMPLE_JITTER_STEPS = (0.0, 1.0e-10, 1.0e-8, 1.0e-6)
 
 
+def genotype_matches_pattern_ref(
+    genotype: Sequence[GeneStateRef],
+    target_ref: str,
+    *,
+    registry: GeneRegistry,
+) -> bool:
+    """Return True when the pattern's members are a subset of the genotype.
+
+    Pattern refs use the ``pattern:g1=s1,g2=s2,...`` format emitted by
+    ``GeneRegistry.pattern_ref``. Matching uses subset semantics — a candidate
+    is matched when it contains every listed gene-state member — never
+    full-string equality. Malformed refs return False; operator-authored data
+    must never crash matching.
+    """
+
+    if not target_ref.startswith("pattern:"):
+        return False
+    body = target_ref.removeprefix("pattern:")
+    if not body:
+        return False
+    members: set[tuple[str, str]] = set()
+    for chunk in body.split(","):
+        if "=" not in chunk:
+            return False
+        gene_id, state_id = chunk.split("=", maxsplit=1)
+        if not gene_id or not state_id:
+            return False
+        members.add((gene_id, state_id))
+    try:
+        canonical = registry.canonicalize_members(genotype)
+    except ValidationFailure:
+        canonical = tuple(genotype)
+    genotype_members = {(ref.gene_id, ref.state_id) for ref in canonical}
+    return members.issubset(genotype_members)
+
+
+def masked_candidate_ids(
+    candidates: Sequence[tuple[str, Sequence[GeneStateRef]]],
+    *,
+    registry: GeneRegistry,
+    compiled_priors: CompiledPriorBundle | None,
+) -> tuple[str, ...]:
+    """Return the candidate IDs excluded by compiled hard masks."""
+
+    if compiled_priors is None or not compiled_priors.hard_masks:
+        return ()
+    mask_refs = tuple(spec.item.target_ref for spec in compiled_priors.hard_masks)
+    return tuple(
+        candidate_id
+        for candidate_id, genotype in candidates
+        if any(
+            genotype_matches_pattern_ref(genotype, mask_ref, registry=registry)
+            for mask_ref in mask_refs
+        )
+    )
+
+
 def generate_candidate_pool(
     registry: GeneRegistry,
     *,
     compiled_priors: CompiledPriorBundle,
     limit: int = 24,
-) -> tuple[tuple[str, tuple[GeneStateRef, ...]], ...]:
+) -> CandidatePool:
     default_genotype = list(registry.default_genotype(materializable_only=True))
     default_by_gene = {ref.gene_id: ref for ref in default_genotype}
     candidates: list[tuple[str, tuple[GeneStateRef, ...]]] = []
     seen: set[tuple[str, ...]] = set()
+    mask_refs = tuple(spec.item.target_ref for spec in compiled_priors.hard_masks)
+    mask_filtered_count = 0
 
     def add_candidate(genotype: Sequence[GeneStateRef]) -> None:
+        nonlocal mask_filtered_count
         ordered = tuple(sorted(genotype, key=registry.sort_key))
         signature = tuple(ref.canonical_key for ref in ordered)
         if signature in seen or len(candidates) >= limit:
+            return
+        if any(
+            genotype_matches_pattern_ref(ordered, mask_ref, registry=registry)
+            for mask_ref in mask_refs
+        ):
+            # Filter before ID assignment so cand_auto IDs stay contiguous
+            # and deterministic; count each distinct masked genotype once.
+            seen.add(signature)
+            mask_filtered_count += 1
             return
         seen.add(signature)
         candidates.append((f"cand_auto_{len(candidates) + 1:03d}", ordered))
@@ -86,7 +160,36 @@ def generate_candidate_pool(
             genotype[gene_id] = GeneStateRef(gene_id=gene_id, state_id=state_id)
         if valid_group:
             add_candidate(tuple(genotype.values()))
-    return tuple(candidates[:limit])
+
+    # Full-factorial completion: fill remaining capacity deterministically so
+    # joint non-default combinations are reachable by the automatic pool.
+    # Genes iterate in sorted order with states in declaration order; the
+    # rightmost gene varies fastest. add_candidate dedupes by canonical
+    # signature and respects the limit, so existing positional IDs stay stable.
+    gene_ids = sorted(registry.materializable_gene_ids())
+    state_axes = [
+        tuple(
+            GeneStateRef(gene_id=gene_id, state_id=state_id)
+            for state_id in registry.genes[gene_id].states
+        )
+        for gene_id in gene_ids
+    ]
+    reachable_count = 1
+    for axis in state_axes:
+        reachable_count *= len(axis)
+    for combination in itertools.product(*state_axes):
+        if len(candidates) >= limit:
+            break
+        add_candidate(combination)
+
+    enumerated = tuple(candidates[:limit])
+    return CandidatePool(
+        candidates=enumerated,
+        enumerated_count=len(enumerated),
+        reachable_count=reachable_count,
+        coverage=min(1.0, len(enumerated) / float(reachable_count)),
+        mask_filtered_count=mask_filtered_count,
+    )
 
 
 def _candidate_influence_summary(
@@ -108,7 +211,17 @@ def _candidate_influence_summary(
     )
     summaries: list[str] = []
     for spec in compiled_priors.all_items:
-        if spec.item.target_ref not in active_refs:
+        matched = spec.item.target_ref in active_refs
+        if not matched and spec.item.target_kind in ("mask", "screening_hint"):
+            # Pattern-scoped specs match by subset semantics: in registries
+            # with more genes than the pattern scope, the full-genotype
+            # pattern_ref never string-equals the spec's target_ref.
+            matched = genotype_matches_pattern_ref(
+                encoded.genotype,
+                spec.item.target_ref,
+                registry=registry,
+            )
+        if not matched:
             continue
         summaries.append(f"{spec.source_belief_id} -> {spec.item.target_ref}")
         if len(summaries) >= 4:
@@ -168,12 +281,49 @@ def _thompson_seed(
     objective_posterior: ObjectivePosterior,
     candidate_ids: Sequence[str],
 ) -> int:
+    """Deterministic sampling seed salted with the posterior state.
+
+    Hashes the era, backend, observation count, the rounded posterior mean
+    vector and covariance rows, and the candidate ids in order. The same
+    (posterior, pool) therefore always produces the same ranking — the
+    required-gate determinism contract — while any new observation changes the
+    posterior and re-rolls the draws, so the exploration pick can never freeze
+    for the lifetime of a fixed pool.
+    """
+
     digest = hashlib.sha256()
     digest.update(objective_posterior.era_id.encode("utf-8"))
     digest.update(objective_posterior.backend.encode("utf-8"))
+    digest.update(str(objective_posterior.observation_count).encode("utf-8"))
+    digest.update(
+        repr(
+            tuple(
+                round(value, 12) for value in objective_posterior.posterior_mean_vector
+            )
+        ).encode("utf-8")
+    )
+    for row in objective_posterior.posterior_covariance:
+        digest.update(repr(tuple(round(value, 12) for value in row)).encode("utf-8"))
     for candidate_id in candidate_ids:
         digest.update(candidate_id.encode("utf-8"))
     return int.from_bytes(digest.digest()[:8], byteorder="big", signed=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ThompsonDraws:
+    """Full folded Thompson score matrix plus per-candidate diagnostics.
+
+    ``folded_scores[c][k]`` is the expected-utility fold of draw ``k`` for
+    candidate ``c``: ``p_c * u_{c,k} + (1 - p_c) * u_fail``.
+    ``sampled_utilities`` holds the unfolded ``u_{c,k}`` draws. The mean/std
+    diagnostics and ``posterior_win_rate`` are computed over folded scores.
+    """
+
+    folded_scores: tuple[tuple[float, ...], ...]
+    sampled_utilities: tuple[tuple[float, ...], ...]
+    sampled_score_mean: tuple[float, ...]
+    sampled_score_std: tuple[float, ...]
+    posterior_win_rate: tuple[float, ...]
 
 
 def _thompson_scores(
@@ -181,13 +331,8 @@ def _thompson_scores(
     *,
     objective_posterior: ObjectivePosterior,
     valid_probabilities: Sequence[float],
-) -> tuple[
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-    tuple[float, ...] | None,
-]:
+    failure_utility: float,
+) -> ThompsonDraws | None:
     if (
         objective_posterior.backend != "exact_joint_linear"
         or not objective_posterior.sampleable
@@ -195,13 +340,13 @@ def _thompson_scores(
         or not objective_posterior.posterior_mean_vector
         or not objective_posterior.feature_order
     ):
-        return (None, None, None, None, None)
+        return None
 
     covariance = numpy.asarray(objective_posterior.posterior_covariance, dtype=float)
     mean_vector = numpy.asarray(objective_posterior.posterior_mean_vector, dtype=float)
     factor = _sample_factor(covariance)
     if factor is None:
-        return (None, None, None, None, None)
+        return None
 
     candidate_matrix = numpy.vstack(
         [
@@ -224,26 +369,64 @@ def _thompson_scores(
         candidate_matrix @ sampled_coefficients
     )
     valid_probability_vector = numpy.asarray(valid_probabilities, dtype=float)[:, None]
-    sampled_scores = valid_probability_vector * sampled_utilities
-    sampled_score_mean = sampled_scores.mean(axis=1)
-    sampled_score_std = sampled_scores.std(axis=1)
-    primary_scores = sampled_scores[:, 0]
-    winner_indices = sampled_scores.argmax(axis=0)
+    # Expected-utility fold: failure is priced at its actual cost, not at an
+    # implicit utility of zero.
+    folded_scores = (valid_probability_vector * sampled_utilities) + (
+        (1.0 - valid_probability_vector) * failure_utility
+    )
+    sampled_score_mean = folded_scores.mean(axis=1)
+    sampled_score_std = folded_scores.std(axis=1)
+    winner_indices = folded_scores.argmax(axis=0)
     posterior_win_rate = numpy.array(
         [
-            float((winner_indices == index).sum()) / float(_THOMPSON_DRAW_COUNT)
-            for index in range(sampled_scores.shape[0])
+            float((winner_indices == index).sum()) / float(folded_scores.shape[1])
+            for index in range(folded_scores.shape[0])
         ],
         dtype=float,
     )
-    sampled_utility = sampled_utilities[:, 0]
-    return (
-        tuple(float(item) for item in primary_scores),
-        tuple(float(item) for item in sampled_utility),
-        tuple(float(item) for item in sampled_score_mean),
-        tuple(float(item) for item in sampled_score_std),
-        tuple(float(item) for item in posterior_win_rate),
+    return ThompsonDraws(
+        folded_scores=tuple(
+            tuple(float(value) for value in row) for row in folded_scores
+        ),
+        sampled_utilities=tuple(
+            tuple(float(value) for value in row) for row in sampled_utilities
+        ),
+        sampled_score_mean=tuple(float(item) for item in sampled_score_mean),
+        sampled_score_std=tuple(float(item) for item in sampled_score_std),
+        posterior_win_rate=tuple(float(item) for item in posterior_win_rate),
     )
+
+
+def _thompson_slot_selection(
+    folded_scores: Sequence[Sequence[float]],
+    candidate_ids: Sequence[str],
+) -> tuple[tuple[int, int], ...]:
+    """Assign each ranking slot one independent posterior draw.
+
+    Slot ``j`` consumes draw column ``j mod K`` and takes the argmax of that
+    column over the still-unranked candidates (ties break on ascending
+    candidate id), so a batch consumer reading the top N gets N independent
+    draws instead of a single draw's total order. Returns
+    ``((candidate_index, draw_column), ...)`` in slot order.
+    """
+
+    if not folded_scores:
+        return ()
+    draw_count = len(folded_scores[0])
+    remaining = list(range(len(candidate_ids)))
+    selection: list[tuple[int, int]] = []
+    for slot in range(len(candidate_ids)):
+        column = slot % draw_count
+        best_index = remaining[0]
+        best_key = (-folded_scores[best_index][column], candidate_ids[best_index])
+        for index in remaining[1:]:
+            key = (-folded_scores[index][column], candidate_ids[index])
+            if key < best_key:
+                best_index = index
+                best_key = key
+        remaining.remove(best_index)
+        selection.append((best_index, column))
+    return tuple(selection)
 
 
 def _thompson_fallback_reason(
@@ -270,9 +453,14 @@ def _optimistic_scores(
     predicted_utilities: Sequence[float],
     uncertainties: Sequence[float],
     valid_probabilities: Sequence[float],
+    *,
+    failure_utility: float,
 ) -> tuple[float, ...]:
     return tuple(
-        float(valid_probability * (predicted + (_OPTIMISM_WEIGHT * uncertainty)))
+        float(
+            (valid_probability * (predicted + (_OPTIMISM_WEIGHT * uncertainty)))
+            + ((1.0 - valid_probability) * failure_utility)
+        )
         for predicted, uncertainty, valid_probability in zip(
             predicted_utilities,
             uncertainties,
@@ -280,6 +468,26 @@ def _optimistic_scores(
             strict=True,
         )
     )
+
+
+def _effective_failure_utility(
+    objective_posterior: ObjectivePosterior,
+    *,
+    failure_utility_delta: float,
+) -> float:
+    """Utility assigned to the failure branch of the expected-utility fold.
+
+    Uses the mean recorded utility of observed failures when one exists,
+    capped at the configured pessimistic default
+    (``baseline_utility + failure_utility_delta``): observed evidence can only
+    deepen the failure penalty, never lift it, so a failed gate that printed
+    an inflated utility cannot make failing look attractive.
+    """
+
+    default = objective_posterior.baseline_utility + failure_utility_delta
+    if objective_posterior.failure_utility is None:
+        return default
+    return min(objective_posterior.failure_utility, default)
 
 
 def rank_candidates(
@@ -293,6 +501,53 @@ def rank_candidates(
     config: BayesLayerConfig | None = None,
 ) -> tuple[RankedCandidate, ...]:
     active_config = config or load_bayes_layer_config()
+    # Hard masks are enforced as filters, never soft penalties: masked
+    # candidates are excluded from the returned ranking entirely (surfaced
+    # additively via posterior-summary masked_candidate_ids).
+    masked_ids = set(
+        masked_candidate_ids(
+            candidates,
+            registry=registry,
+            compiled_priors=compiled_priors,
+        )
+    )
+    if masked_ids and compiled_priors is not None:
+        unmasked = [
+            (candidate_id, genotype)
+            for candidate_id, genotype in candidates
+            if candidate_id not in masked_ids
+        ]
+        if not unmasked:
+            # A frontier whose every candidate is hard-masked is a recorded
+            # domain failure naming the masks, never a raw numeric crash:
+            # the operator supplied candidates their own applied beliefs bar.
+            matched_mask_refs = sorted(
+                {
+                    spec.item.target_ref
+                    for spec in compiled_priors.hard_masks
+                    if any(
+                        genotype_matches_pattern_ref(
+                            genotype,
+                            spec.item.target_ref,
+                            registry=registry,
+                        )
+                        for _candidate_id, genotype in candidates
+                    )
+                }
+            )
+            raise SessionFailure(
+                f"All {len(masked_ids)} frontier candidate(s) are excluded by "
+                f"compiled hard masks ({', '.join(matched_mask_refs)}). "
+                "Supply at least one unmasked candidate or revise the mask "
+                "beliefs."
+            )
+        candidates = unmasked
+    if not candidates:
+        # Empty pools rank to an empty tuple (automatic pools filter masked
+        # genotypes before IDs are assigned, so a fully masked registry lands
+        # here); reaching Thompson sampling with zero candidates would crash
+        # in numpy.vstack.
+        return ()
     pair_whitelist = _objective_pair_whitelist(objective_posterior) or {
         feature.feature_name
         for feature in objective_posterior.features
@@ -318,22 +573,21 @@ def rank_candidates(
             predict_valid_probability(encoded, posterior=feasibility_posterior)
         )
 
-    sampled_payload = _thompson_scores(
+    failure_utility = _effective_failure_utility(
+        objective_posterior,
+        failure_utility_delta=active_config.acquisition.failure_utility_delta,
+    )
+    draws = _thompson_scores(
         encoded_candidates,
         objective_posterior=objective_posterior,
         valid_probabilities=valid_probabilities,
+        failure_utility=failure_utility,
     )
-    (
-        sampled_scores,
-        sampled_utilities,
-        sampled_score_mean,
-        sampled_score_std,
-        win_rates,
-    ) = sampled_payload
     optimistic_scores = _optimistic_scores(
         predicted_utilities,
         uncertainties,
         valid_probabilities,
+        failure_utility=failure_utility,
     )
     requested_thompson = (
         active_config.acquisition.kind == "constrained_thompson_sampling"
@@ -341,17 +595,23 @@ def rank_candidates(
     use_thompson = (
         requested_thompson
         and objective_posterior.observation_count > 0
-        and sampled_scores is not None
-        and sampled_utilities is not None
-        and sampled_score_mean is not None
-        and sampled_score_std is not None
-        and win_rates is not None
+        and draws is not None
     )
     acquisition_fallback_reason = (
         None
         if use_thompson or not requested_thompson
         else _thompson_fallback_reason(objective_posterior)
     )
+    # One independent posterior draw per ranking slot: slot j is decided by
+    # draw column j mod K over the not-yet-ranked candidates.
+    slot_selection: tuple[tuple[int, int], ...] = ()
+    column_by_index: dict[int, int] = {}
+    if use_thompson and draws is not None:
+        slot_selection = _thompson_slot_selection(
+            draws.folded_scores,
+            [encoded.candidate_id for encoded in encoded_candidates],
+        )
+        column_by_index = {index: column for index, column in slot_selection}
 
     ranked: list[RankedCandidate] = []
     for index, encoded in enumerate(encoded_candidates):
@@ -364,13 +624,16 @@ def rank_candidates(
         uncertainty = uncertainties[index]
         valid_probability = valid_probabilities[index]
         acquisition_score = (
-            sampled_scores[index]
-            if use_thompson and sampled_scores is not None
+            draws.folded_scores[index][column_by_index[index]]
+            if use_thompson and draws is not None
             else optimistic_scores[index]
         )
         rationale: list[str] = []
         if valid_probability >= 0.8:
             rationale.append("high feasibility")
+        # Uncertainties are honest now (epistemic covariance + unmodeled-main
+        # prior variance, no constant floor): fully modeled candidates fall
+        # well below this threshold while never-modeled ones exceed it.
         if uncertainty >= 0.6:
             rationale.append("informative uncertainty")
         if predicted_utility >= objective_posterior.baseline_utility:
@@ -398,21 +661,23 @@ def rank_candidates(
                 acquisition_fallback_reason=acquisition_fallback_reason,
                 sampled_utility=(
                     None
-                    if sampled_utilities is None or not use_thompson
-                    else sampled_utilities[index]
+                    if draws is None or not use_thompson
+                    else draws.sampled_utilities[index][column_by_index[index]]
                 ),
                 sampled_score_mean=(
                     None
-                    if sampled_score_mean is None or not use_thompson
-                    else sampled_score_mean[index]
+                    if draws is None or not use_thompson
+                    else draws.sampled_score_mean[index]
                 ),
                 sampled_score_std=(
                     None
-                    if sampled_score_std is None or not use_thompson
-                    else sampled_score_std[index]
+                    if draws is None or not use_thompson
+                    else draws.sampled_score_std[index]
                 ),
                 posterior_win_rate=(
-                    None if win_rates is None or not use_thompson else win_rates[index]
+                    None
+                    if draws is None or not use_thompson
+                    else draws.posterior_win_rate[index]
                 ),
                 rationale=tuple(rationale),
                 influence_summary=_candidate_influence_summary(
@@ -453,6 +718,10 @@ def rank_candidates(
             )
         )
 
+    if use_thompson and slot_selection:
+        # Slot order IS the ranking under Thompson selection: each position
+        # was already decided by its own independent draw.
+        return tuple(ranked[index] for index, _column in slot_selection)
     return tuple(
         sorted(
             ranked,

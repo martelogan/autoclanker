@@ -60,6 +60,24 @@
     "status": "active"
   },
   {
+    "requirement_id": "M2-004",
+    "gate": "required",
+    "description": "Automatic candidate pools enumerate the joint factorial space up to the configured limit and record pool coverage in posterior artifacts, and hard-exclude masks are enforced in pool generation and ranking.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M2-005",
+    "gate": "required",
+    "description": "Preference beliefs enter the objective fit as pairwise-difference pseudo-observations; posteriors must respond to them.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M2-006",
+    "gate": "required",
+    "description": "The commit gate evaluates the posterior-best candidate against the incumbent policy under the joint posterior and recommends commit on a solved fixture surface within 30 evaluations.",
+    "status": "active"
+  },
+  {
     "requirement_id": "M3-001",
     "gate": "required",
     "description": "Session artifacts live under a configurable filesystem root.",
@@ -110,7 +128,7 @@
   {
     "requirement_id": "M3-010",
     "gate": "required",
-    "description": "session ingest-eval rejects missing or mismatched eval-contract digests for hardened sessions.",
+    "description": "session ingest-eval, session run-eval, and session run-frontier reject missing or mismatched eval-contract digests for hardened sessions.",
     "status": "active"
   },
   {
@@ -141,6 +159,12 @@
     "requirement_id": "M3-015",
     "gate": "required",
     "description": "session review-bundle derives a normalized prior/run/posterior/proposal review model from existing session artifacts, and `RESULTS.md` renders matching review sections without persisting a default review-bundle JSON artifact.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M3-016",
+    "gate": "required",
+    "description": "session next chains suggest, run-eval, and posterior refresh into one verb: it selects the top acquisition-ranked candidate, evaluates it under the locked eval contract, appends the observation, and refreshes posterior artifacts, without bypassing the preview-then-apply gate.",
     "status": "active"
   },
   {
@@ -188,7 +212,19 @@
   {
     "requirement_id": "M4-008",
     "gate": "required",
-    "description": "The goalloop adapter kind treats a goal loop's charter gates as the locked benchmark surface: candidate genotypes reach gates as GOALLOOP_GENE_* environment variables, gate exit codes and optional GOALLOOP_METRICS output become eval results carrying the loop's contract digest, and evaluation is refused when the loop contract has drifted from its lock.",
+    "description": "The goalloop adapter kind treats a goal loop's charter gates as the locked benchmark surface: candidate genotypes reach gates as GOALLOOP_GENE_* environment variables, gate exit codes and GOALLOOP_METRICS output (exactly one stdout line; absent metrics are a recorded failure unless the adapter config allows missing metrics) become eval results carrying the loop's contract digest, gates run in the session's isolated workspace when one is provided (recording isolation_mode none otherwise), and evaluation is refused when the loop contract has drifted from its lock.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M4-009",
+    "gate": "required",
+    "description": "goalloop gates may emit a GOALLOOP_EVIDENCE={...} JSON line; its keys are preserved into the observation's evidence_metadata with the adapter's reserved provenance keys protected, and observations record whether any GOALLOOP_METRICS line was reported.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M4-010",
+    "gate": "required",
+    "description": "Profile evidence flows end-to-end: a clankerprof compare gate run by the goalloop adapter yields an eval observation whose utility derives from GOALLOOP_METRICS, whose evidence_metadata carries validated clankerprof_compare evidence next to the loop contract digest, and which feeds session fit and suggest.",
     "status": "active"
   },
   {
@@ -386,7 +422,7 @@
   {
     "requirement_id": "M10-002",
     "gate": "required",
-    "description": "goalloop supports adversarial audit convergence: an auditor charter prompt requiring reproduction, triaged findings ingestion that appends confirmed findings as new tracker waves and refutations to the audit log, a bounded round budget that escalates to a human, and goal blocking until an audit round confirms nothing new.",
+    "description": "goalloop supports adversarial audit convergence: an auditor charter prompt requiring reproduction, triaged findings ingestion that appends confirmed findings as new tracker waves and refutations to the audit log as a lock-guarded, findings-digest-idempotent, crash-recoverable transaction (with goalloop repair for torn state), a bounded round budget that escalates to a human, and goal blocking until an audit round confirms nothing new.",
     "status": "active"
   },
   {
@@ -399,6 +435,102 @@
     "requirement_id": "M10-004",
     "gate": "required",
     "description": "goalloop locks the charter's semantic contract (name, gates, audit policy) behind a recorded digest: prose edits stay free, but a drifted contract blocks the goal check until it is re-locked as an explicit, history-recorded act, mirroring the bayes-layer rule that eval results with a mismatched contract are rejected.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M10-005",
+    "gate": "required",
+    "description": "goalloop supports opt-in referent pinning: lock --pin-files records content hashes of loop-root-relative files in the charter and contract digest, goal blocks on named pin drift until an explicit re-lock, and pin state is reported in status and gate payloads.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M10-006",
+    "gate": "required",
+    "description": "goalloop supports opt-in countersigned convergence: with audit.countersign enabled, a policy-satisfying round flips converged only after the auditor countersigns the refutations via goalloop audit countersign, contests force a new round, and the self-certification boundary of the default mode is documented.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M10-007",
+    "gate": "required",
+    "description": "goalloop provides tracker row mutation verbs (row add, row edit, row drop) with validated cells, reserved R-wave protection, and stamped provenance history events carrying timestamps, actor attribution, and post-mutation tracker digests.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M10-008",
+    "gate": "required",
+    "description": "goalloop supports an opt-in tracker lock: with tracker_locked in the charter, the goal check blocks with a named reason when the tracker changed outside the CLI, and goalloop lock --accept-tracker re-baselines the tracker digest as an explicit, history-recorded act.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M10-009",
+    "gate": "required",
+    "description": "goalloop is installable as a standalone distribution whose only third-party dependency is PyYAML, with lockstep versioning against the monorepo: the staged dist manifest carries the root project version, the goalloop console script, and no sibling-package files.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-001",
+    "gate": "required",
+    "description": "Every subprocess execution in shipped packages runs under a bounded timeout; expiry maps to eval status timeout or goalloop's documented exit-124 convention, never an unbounded hang.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-002",
+    "gate": "required",
+    "description": "Whole-file session and goalloop state writes are atomic (temp file + os.replace); shared append-only logs are written as single advisory-locked appends.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-003",
+    "gate": "required",
+    "description": "Corrupt observation-log lines are quarantined to a sidecar and surfaced in session status; status and fit never fail because of a corrupt line.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-004",
+    "gate": "required",
+    "description": "Executions are idempotent: observations carry a content-derived run_id deduplicated on ingest, and goalloop audit ingestion is findings-digest idempotent and crash-resumable.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-005",
+    "gate": "required",
+    "description": "Every new observation records metric_provenance and truthful isolation metadata; failed-gate and non-real rows are excluded from objective aggregation while remaining visible to feasibility.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-006",
+    "gate": "required",
+    "description": "Destructive or contract-changing operations (session re-init, relock-contract, goalloop repair) require explicit flags and record timestamped, actor-attributed provenance events.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-007",
+    "gate": "required",
+    "description": "Every shell=True subprocess invocation in shipped package code appears in the robustness allowlist (tests/robustness_baseline.json) with a recorded justification; entries that no longer match a call site must be removed, so the allowlist only shrinks.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-008",
+    "gate": "required",
+    "description": "Identifiers that name on-disk session artifacts (session_id and candidate_id) are validated as single safe path components; traversal, separator-bearing, or absolute ids are rejected fail-closed with a validation error, so session artifacts can never escape the configured session root.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-009",
+    "gate": "required",
+    "description": "A genotype holds at most one state per gene: duplicate gene states are rejected fail-closed at every genotype boundary — frontier candidate intake and eval-result genotype validation raise a validation error, feature encoding refuses to score a conflicted genotype for fit or suggest, and every adapter's materialize/evaluate boundary raises an adapter failure before gene-keyed materialization (GOALLOOP_GENE_* environment variables, settings maps) can silently drop all but one requested state.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-010",
+    "gate": "required",
+    "description": "Observation appends are era-gated inside the held observations write lock: both append paths re-read the session manifest under the same lock that serializes forced re-init's evidence archival and fresh-manifest install, so an eval in flight across session init --force is refused fail-closed instead of appending a previous era's observation into the re-initialized session, and era-mismatched rows encountered at read are quarantined with reason era_mismatch rather than surfaced as current-era evidence.",
+    "status": "active"
+  },
+  {
+    "requirement_id": "M11-011",
+    "gate": "required",
+    "description": "Manifest-mutating installs (apply-beliefs' compiled-priors install and relock-contract's contract flip) are single critical sections under the session's observations write lock: the manifest is re-read inside the lock shared with forced re-init's archival and fresh-manifest install, the install fails closed when the session was re-initialized mid-flight (a changed era or preview digest), writing nothing, and a permitted install applies its field flips to the freshly re-read manifest — never a stale pre-lock snapshot — so an in-flight apply or relock can never silently undo a forced re-init.",
     "status": "active"
   }
 ]

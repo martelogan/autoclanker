@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import sys
 
 from collections.abc import Mapping
@@ -41,9 +42,41 @@ def _require_bool(mapping: Mapping[str, object], key: str) -> bool:
 
 def _require_float(mapping: Mapping[str, object], key: str) -> float:
     value = mapping.get(key)
-    if not isinstance(value, (int, float)):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise ValidationFailure(f"Expected {key!r} to be numeric.")
-    return float(value)
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        # A non-finite config value (e.g. a NaN noise floor) would crash the
+        # exact posterior in numpy.linalg.cond before its recorded fallback can
+        # run; reject it at load so precision stays finite by construction.
+        raise ValidationFailure(f"Expected {key!r} to be finite; got {numeric}.")
+    return numeric
+
+
+def _require_positive_float(mapping: Mapping[str, object], key: str) -> float:
+    """Numeric config value that must be finite and strictly positive.
+
+    The observation-noise floor and default are divisors in the exact and
+    heuristic objective posteriors (``_observation_precision`` floors variance
+    at ``max(floor, ...)`` before dividing, and the heuristic backend divides
+    by ``max(floor, sigma2_pool, ...)``). The commit ``min_contrast_std`` is
+    likewise the floor of the gain-probability divisor
+    (``predicted_gain / max(contrast_std, min_contrast_std)`` in
+    ``commit_policy``), so a zero-contrast incumbent/candidate pair divides by
+    ``0.0`` when the floor is not positive. A ``0.0`` or negative value passes
+    the plain :func:`_require_float` finiteness check yet drives those divisions
+    to ``ZeroDivisionError`` (or a negative, non-physical precision) at fit or
+    commit time — a loud crash after the config already loaded. Enforcing
+    positivity here keeps the finite-precision contract at intake, before any
+    division site.
+    """
+
+    numeric = _require_float(mapping, key)
+    if numeric <= 0.0:
+        raise ValidationFailure(
+            f"Expected {key!r} to be a positive number; got {numeric}."
+        )
+    return numeric
 
 
 def _require_int(mapping: Mapping[str, object], key: str) -> int:
@@ -67,9 +100,12 @@ def _mapping_to_int_float(
 ) -> dict[int, float]:
     result: dict[int, float] = {}
     for key, value in mapping.items():
-        if not isinstance(value, (int, float)):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise ValidationFailure(f"{label} values must be numeric.")
-        result[int(key)] = float(value)
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            raise ValidationFailure(f"{label} values must be finite; got {numeric}.")
+        result[int(key)] = numeric
     return result
 
 
@@ -97,6 +133,7 @@ class BeliefCompilerConfig:
     confidence_level_to_variance_scale: dict[int, float]
     relation_strength_to_pair_mean: dict[int, float]
     prior_decay: PriorDecayConfig
+    preference_delta_per_strength_unit: float
     preview_required: bool
 
 
@@ -112,6 +149,9 @@ class ObjectiveSurrogateConfig:
     include_active_gene_count: bool
     include_metadata_features: bool
     max_pair_features: int
+    observation_noise_floor: float
+    observation_noise_default: float
+    observation_noise_prior_count: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,9 +160,18 @@ class FeasibilitySurrogateConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class CandidatePoolConfig:
+    limit: int
+
+
+@dataclass(frozen=True, slots=True)
 class AcquisitionConfig:
     kind: str
     score_formula: str
+    # Fallback failure utility offset: when no failed observation has been
+    # recorded, the expected-utility fold prices a failure at
+    # ``baseline_utility + failure_utility_delta``.
+    failure_utility_delta: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +186,15 @@ class QueryPolicyConfig:
 class CommitPolicyConfig:
     posterior_gain_probability_threshold: float
     min_valid_probability: float
-    epsilon_commit_floor: float
+    # Effective epsilon = max(epsilon_commit_floor_min,
+    # epsilon_commit_spread_fraction * observed valid utility spread): the
+    # minimum-gain threshold recalibrates to the surface instead of demanding
+    # a fixed absolute gain.
+    epsilon_commit_floor_min: float
+    epsilon_commit_spread_fraction: float
+    # Numerical guard on the contrast std divisor inside the Phi gain
+    # probability; never a modeling floor.
+    min_contrast_std: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +208,8 @@ class SessionArtifactConfig:
     compiled_preview: str
     compiled_priors: str
     observations: str
+    observations_quarantine: str
+    contract_events: str
     posterior_summary: str
     belief_delta_summary: str
     query: str
@@ -179,6 +238,7 @@ class BayesLayerConfig:
     utility: UtilityConfig
     objective_surrogate: ObjectiveSurrogateConfig
     feasibility_surrogate: FeasibilitySurrogateConfig
+    candidate_pool: CandidatePoolConfig
     acquisition: AcquisitionConfig
     query_policy: QueryPolicyConfig
     commit: CommitPolicyConfig
@@ -229,10 +289,17 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
         objective_mapping.get("surrogate"),
         "objective.surrogate",
     )
+    observation_noise_mapping = _require_mapping(
+        objective_surrogate_mapping.get("observation_noise"),
+        "objective.surrogate.observation_noise",
+    )
     feasibility_mapping = _require_mapping(document.get("feasibility"), "feasibility")
     feasibility_surrogate_mapping = _require_mapping(
         feasibility_mapping.get("surrogate"),
         "feasibility.surrogate",
+    )
+    candidate_pool_mapping = _require_mapping(
+        document.get("candidate_pool"), "candidate_pool"
     )
     acquisition_mapping = _require_mapping(document.get("acquisition"), "acquisition")
     query_policy_mapping = _require_mapping(
@@ -287,6 +354,10 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
                     "cross_era_pair_effect_transfer",
                 ),
             ),
+            preference_delta_per_strength_unit=_require_float(
+                beliefs_mapping,
+                "preference_delta_per_strength_unit",
+            ),
             preview_required=_require_bool(beliefs_mapping, "preview_required"),
         ),
         utility=UtilityConfig(
@@ -306,6 +377,15 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
             max_pair_features=_require_int(
                 objective_surrogate_mapping, "max_pair_features"
             ),
+            observation_noise_floor=_require_positive_float(
+                observation_noise_mapping, "floor"
+            ),
+            observation_noise_default=_require_positive_float(
+                observation_noise_mapping, "default"
+            ),
+            observation_noise_prior_count=_require_float(
+                observation_noise_mapping, "prior_count"
+            ),
         ),
         feasibility_surrogate=FeasibilitySurrogateConfig(
             enable_failure_modes=_string_list(
@@ -313,9 +393,16 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
                 "enable_failure_modes",
             ),
         ),
+        candidate_pool=CandidatePoolConfig(
+            limit=_require_int(candidate_pool_mapping, "limit"),
+        ),
         acquisition=AcquisitionConfig(
             kind=_require_str(acquisition_mapping, "kind"),
             score_formula=_require_str(acquisition_mapping, "score_formula"),
+            failure_utility_delta=_require_float(
+                acquisition_mapping,
+                "failure_utility_delta",
+            ),
         ),
         query_policy=QueryPolicyConfig(
             enabled=_require_bool(query_policy_mapping, "enabled"),
@@ -338,7 +425,15 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
             min_valid_probability=_require_float(
                 commit_mapping, "min_valid_probability"
             ),
-            epsilon_commit_floor=_require_float(commit_mapping, "epsilon_commit_floor"),
+            epsilon_commit_floor_min=_require_float(
+                commit_mapping, "epsilon_commit_floor_min"
+            ),
+            epsilon_commit_spread_fraction=_require_float(
+                commit_mapping, "epsilon_commit_spread_fraction"
+            ),
+            min_contrast_std=_require_positive_float(
+                commit_mapping, "min_contrast_std"
+            ),
         ),
         session_store=SessionStoreConfig(
             default_root=_require_str(session_store_mapping, "default_root"),
@@ -358,6 +453,10 @@ def load_bayes_layer_config(path: Path | None = None) -> BayesLayerConfig:
                 compiled_preview=_require_str(artifact_mapping, "compiled_preview"),
                 compiled_priors=_require_str(artifact_mapping, "compiled_priors"),
                 observations=_require_str(artifact_mapping, "observations"),
+                observations_quarantine=_require_str(
+                    artifact_mapping, "observations_quarantine"
+                ),
+                contract_events=_require_str(artifact_mapping, "contract_events"),
                 posterior_summary=_require_str(artifact_mapping, "posterior_summary"),
                 belief_delta_summary=_require_str(
                     artifact_mapping, "belief_delta_summary"

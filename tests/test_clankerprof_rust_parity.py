@@ -21,6 +21,7 @@ from clankerprof.analysis import (
 from clankerprof.compare import (
     CompareOptions,
     compare_boundary_json,
+    compare_runs_json,
     compare_slice_json,
 )
 from clankerprof.facts import sample_facts_to_jsonable
@@ -575,6 +576,469 @@ def test_clankerprof_rust_compare_matches_python_boundary_compare(
     assert improvements[0]["name"] == "render"
 
 
+def test_clankerprof_compare_schema_version_is_symmetric() -> None:
+    from clankerprof.compare import COMPARE_SCHEMA_VERSION
+
+    rust_source = (
+        Path(__file__).resolve().parents[1]
+        / "crates"
+        / "clankerprof-core"
+        / "src"
+        / "compare.rs"
+    ).read_text(encoding="utf-8")
+    assert (
+        f'pub const COMPARE_SCHEMA_VERSION: &str = "{COMPARE_SCHEMA_VERSION}";'
+        in rust_source
+    )
+
+
+def test_clankerprof_compare_paired_t_table_is_symmetric() -> None:
+    # The 30 one-sided paired-t critical values and the large-dof normal limit
+    # must be the exact same f64 literals in both languages, or the multi-run
+    # significance gate diverges. This mirrors the schema-version symmetry test
+    # and needs no cargo (it reads the Rust source).
+    import clankerprof.compare as compare_module
+
+    # The pinned tables are private by design (leading underscore); the test
+    # reads them to prove the Rust literals match, mirroring how other parity
+    # tests reach into private module internals.
+    table = compare_module._T_CRIT_ONE_SIDED_P05  # pyright: ignore[reportPrivateUsage]
+    large_dof = compare_module._T_CRIT_LARGE_DOF  # pyright: ignore[reportPrivateUsage]
+
+    rust_source = (
+        Path(__file__).resolve().parents[1]
+        / "crates"
+        / "clankerprof-core"
+        / "src"
+        / "compare.rs"
+    ).read_text(encoding="utf-8")
+    assert len(table) == 30
+    for value in table:
+        assert f"    {value!r}," in rust_source, value
+    assert f"pub const T_CRIT_LARGE_DOF: f64 = {large_dof!r};" in rust_source
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_multi_run_matches_python(tmp_path: Path) -> None:
+    # n=3 paired runs: the CLI verdict (including the paired floats, run arrays,
+    # and f64 means) must be byte-identical across languages, and the in-process
+    # Python compare_runs_json must match the standalone CLI output.
+    def timed(
+        total: int, app: float, app_t: int, other: float, other_t: int
+    ) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_slices",
+            "summary": {"total_time_ns": total},
+            "slices": [
+                {"name": "app", "pct": app, "time_ns": app_t},
+                {"name": "other", "pct": other, "time_ns": other_t},
+            ],
+        }
+
+    befores = [
+        timed(10_000_000_000, 50.0, 5_000_000_000, 50.0, 5_000_000_000)
+        for _ in range(3)
+    ]
+    afters = [
+        timed(12_000_000_000, 60.0, 7_200_000_000, 40.0, 4_800_000_000),
+        timed(12_100_000_000, 61.0, 7_300_000_000, 39.0, 4_800_000_000),
+        timed(11_900_000_000, 59.0, 7_100_000_000, 41.0, 4_800_000_000),
+    ]
+    argv = ["compare"]
+    for index in range(3):
+        before_path = tmp_path / f"mr-before-{index}.json"
+        after_path = tmp_path / f"mr-after-{index}.json"
+        before_path.write_text(json.dumps(befores[index]), encoding="utf-8")
+        after_path.write_text(json.dumps(afters[index]), encoding="utf-8")
+        argv += ["--before", str(before_path), "--after", str(after_path)]
+
+    python_run = _run_python_cli_raw(argv)
+    rust_run = _run_rust_cli_raw(argv)
+    assert python_run.returncode == 5, python_run.stderr
+    assert rust_run.returncode == 5, rust_run.stderr
+    assert rust_run.stdout == python_run.stdout
+
+    verdict = json.loads(python_run.stdout)
+    assert verdict["runs"] == 3
+    assert verdict["schema_version"] == "clankerprof.compare.v2"
+    app_row = next(row for row in verdict["slices"] if row["name"] == "app")
+    assert app_row["paired"]["significant"] is True
+    assert app_row["status"] == "regression"
+    # The in-process reference matches the standalone CLI byte-for-byte.
+    in_process = render_json_payload(compare_runs_json(befores, afters))
+    assert python_run.stdout.strip() == in_process
+
+    # Boundary multi-run runs the same aggregation and stays byte-identical.
+    def boundary(total: int, pct: float, time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_boundaries",
+            "summary": {"total_time_ns": total},
+            "boundaries": [
+                {"name": "web", "pct_of_profile": pct, "total_time_ns": time}
+            ],
+        }
+
+    b_before = [boundary(1000, 40.0, 400) for _ in range(3)]
+    b_after = [
+        boundary(1200, 60.0, 720),
+        boundary(1200, 61.0, 730),
+        boundary(1200, 59.0, 710),
+    ]
+    b_argv = ["compare"]
+    for index in range(3):
+        bp = tmp_path / f"mr-bd-before-{index}.json"
+        ap = tmp_path / f"mr-bd-after-{index}.json"
+        bp.write_text(json.dumps(b_before[index]), encoding="utf-8")
+        ap.write_text(json.dumps(b_after[index]), encoding="utf-8")
+        b_argv += ["--before", str(bp), "--after", str(ap)]
+    python_boundary = _run_python_cli_raw(b_argv)
+    rust_boundary = _run_rust_cli_raw(b_argv)
+    assert rust_boundary.stdout == python_boundary.stdout
+    assert python_boundary.returncode == rust_boundary.returncode
+
+    # n==1 through the repeatable flags stays byte-identical to the single-run
+    # verdict in both languages (the existing flag matrix is unaffected).
+    single_argv = [
+        "compare",
+        "--before",
+        str(tmp_path / "mr-before-0.json"),
+        "--after",
+        str(tmp_path / "mr-after-0.json"),
+    ]
+    python_single = _run_python_cli_raw(single_argv)
+    rust_single = _run_rust_cli_raw(single_argv)
+    assert rust_single.stdout == python_single.stdout
+    single_verdict = json.loads(python_single.stdout)
+    assert "runs" not in single_verdict
+    assert all("paired" not in row for row in single_verdict["slices"])
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_multi_run_threshold_time_is_exact(
+    tmp_path: Path,
+) -> None:
+    # The multi-run mean time delta widens to f64, but --threshold-time-ns stays
+    # an integer. Python compares them exactly (float > int); Rust must not cast
+    # the integer threshold through f64, or a threshold one below a delta of
+    # 2**53 + 4 (not f64-representable) rounds up to the same double as the delta
+    # and the gate flips to 'stable' where Python reports 'regression'. Probe the
+    # thresholds straddling that exact-integer delta and require byte parity plus
+    # the same exit code on every one.
+    delta = 9_007_199_254_740_996  # 2**53 + 4: not exactly representable as f64
+
+    def timed(app_pct: float, app_time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_slices",
+            "summary": {"total_time_ns": 100},
+            "slices": [{"name": "app", "pct": app_pct, "time_ns": app_time}],
+        }
+
+    before_path = tmp_path / "thr-before.json"
+    after_path = tmp_path / "thr-after.json"
+    before_path.write_text(json.dumps(timed(10.0, 0)), encoding="utf-8")
+    after_path.write_text(json.dumps(timed(50.0, delta)), encoding="utf-8")
+
+    # Two identical paired runs keep the paired test significant (zero variance)
+    # so only the time-threshold axis governs the verdict.
+    base_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+    ]
+    # delta - 1 and below: below the threshold-narrowing, still a regression
+    # (exit 5). delta and above: the time delta no longer exceeds the threshold,
+    # so the row is stable (exit 0). The boundary case is delta itself.
+    for threshold, expected_status, expected_code in (
+        (delta - 1, "regression", 5),
+        (delta, "stable", 0),
+        (delta + 1, "stable", 0),
+    ):
+        argv = [*base_argv, "--threshold-time-ns", str(threshold)]
+        python_run = _run_python_cli_raw(argv)
+        rust_run = _run_rust_cli_raw(argv)
+        assert rust_run.stdout == python_run.stdout, threshold
+        assert python_run.returncode == expected_code, python_run.stderr
+        assert rust_run.returncode == expected_code, rust_run.stderr
+        verdict = json.loads(python_run.stdout)
+        assert verdict["slices"][0]["status"] == expected_status, threshold
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_emit_lines_match_python(tmp_path: Path) -> None:
+    # --emit-goalloop-metrics/--emit-eval-evidence stdout (verdict or receipt
+    # JSON, then the machine lines) must be byte-identical across languages:
+    # integer single-run deltas, f64 multi-run means, paired blocks, and
+    # boundary '<kind>/<boundary>/<name>' row ids all ride the lines.
+    before_path = tmp_path / "gl-before.json"
+    after_path = tmp_path / "gl-after.json"
+    before_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 10_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 50.0, "time_ns": 5_000_000_000},
+                    {"name": "other", "pct": 50.0, "time_ns": 5_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 5_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 60.0, "time_ns": 3_000_000_000},
+                    {"name": "other", "pct": 40.0, "time_ns": 2_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    single_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+        "--emit-goalloop-metrics",
+        "--emit-eval-evidence",
+    ]
+    python_single = _run_python_cli_raw(single_argv)
+    rust_single = _run_rust_cli_raw(single_argv)
+    assert python_single.returncode == 0, python_single.stderr
+    assert rust_single.returncode == 0, rust_single.stderr
+    assert rust_single.stdout == python_single.stdout
+    lines = python_single.stdout.splitlines()
+    assert lines[-2].startswith("GOALLOOP_METRICS=")
+    assert lines[-1].startswith("GOALLOOP_EVIDENCE=")
+    metrics = json.loads(lines[-2].removeprefix("GOALLOOP_METRICS="))
+    assert metrics["delta_perf"] == 0.5
+    assert metrics["utility"] == 0.5
+    assert metrics["has_regression"] is False
+
+    # Two-run boundary aggregate: f64 mean totals and per-row deltas, paired
+    # blocks in the evidence rows, kind/boundary identities in the flattened
+    # metrics keys — plus the --output receipt-then-lines shape.
+    def boundary(total: int, pct: float, time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_boundaries",
+            "summary": {"total_time_ns": total},
+            "boundaries": [
+                {
+                    "name": "render",
+                    "pct_of_profile": pct,
+                    "total_time_ns": time,
+                    "buckets": [
+                        {"name": "app", "pct": pct - 10.0, "time_ns": time - 100}
+                    ],
+                }
+            ],
+        }
+
+    multi_argv = ["compare", "--emit-goalloop-metrics", "--emit-eval-evidence"]
+    runs = [
+        (boundary(1000, 50.0, 500), boundary(900, 52.0, 468)),
+        (boundary(1100, 49.0, 539), boundary(950, 51.0, 484)),
+    ]
+    for index, (before_report, after_report) in enumerate(runs):
+        run_before = tmp_path / f"gl-bd-before-{index}.json"
+        run_after = tmp_path / f"gl-bd-after-{index}.json"
+        run_before.write_text(json.dumps(before_report), encoding="utf-8")
+        run_after.write_text(json.dumps(after_report), encoding="utf-8")
+        multi_argv += ["--before", str(run_before), "--after", str(run_after)]
+    output_path = tmp_path / "gl-verdict.json"
+    receipt_argv = [*multi_argv, "--output", str(output_path)]
+
+    python_multi = _run_python_cli_raw(multi_argv)
+    rust_multi = _run_rust_cli_raw(multi_argv)
+    assert python_multi.returncode == 0, python_multi.stderr
+    assert rust_multi.returncode == 0, rust_multi.stderr
+    assert rust_multi.stdout == python_multi.stdout
+    multi_metrics = json.loads(
+        python_multi.stdout.splitlines()[-2].removeprefix("GOALLOOP_METRICS=")
+    )
+    assert "delta_time_ns:boundary/render/render" in multi_metrics
+    assert "delta_time_ns:bucket/render/app" in multi_metrics
+
+    python_receipt = _run_python_cli_raw(receipt_argv)
+    python_artifact = output_path.read_text(encoding="utf-8")
+    rust_receipt = _run_rust_cli_raw(receipt_argv)
+    assert python_receipt.returncode == 0, python_receipt.stderr
+    assert rust_receipt.returncode == 0, rust_receipt.stderr
+    assert rust_receipt.stdout == python_receipt.stdout
+    # The artifact bytes are identical across languages and never carry the
+    # machine lines.
+    assert output_path.read_text(encoding="utf-8") == python_artifact
+    assert "emit_lines" not in json.loads(python_artifact)
+    assert python_receipt.stdout.splitlines()[-1].startswith("GOALLOOP_EVIDENCE=")
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
+def test_clankerprof_rust_compare_dual_axis_gate_matches_python(
+    tmp_path: Path,
+) -> None:
+    # The verifier probe: uniformly faster profile whose app share rises.
+    # Byte parity covers the v2 verdict fields (schema_version, gate_basis,
+    # before/after/delta_time_ns), and the exit-code contract distinguishes
+    # regression (5) from validation errors (2) in both binaries.
+    before: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 10_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 50.0, "time_ns": 5_000_000_000},
+            {"name": "other", "pct": 50.0, "time_ns": 5_000_000_000},
+        ],
+    }
+    after_fast: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 5_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 60.0, "time_ns": 3_000_000_000},
+            {"name": "other", "pct": 40.0, "time_ns": 2_000_000_000},
+        ],
+    }
+    after_slow: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 12_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 60.0, "time_ns": 7_200_000_000},
+            {"name": "other", "pct": 40.0, "time_ns": 4_800_000_000},
+        ],
+    }
+    before_path = tmp_path / "dual-before.json"
+    fast_path = tmp_path / "dual-after-fast.json"
+    slow_path = tmp_path / "dual-after-slow.json"
+    malformed_path = tmp_path / "dual-malformed.json"
+    before_path.write_text(json.dumps(before), encoding="utf-8")
+    fast_path.write_text(json.dumps(after_fast), encoding="utf-8")
+    slow_path.write_text(json.dumps(after_slow), encoding="utf-8")
+    malformed_path.write_text(
+        json.dumps({"tool": "clankerprof_slices"}), encoding="utf-8"
+    )
+
+    # Absolute speedup: exit 0 in both languages, byte-identical v2 verdicts.
+    speedup_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(fast_path),
+    ]
+    python_run = _run_python_cli_raw(speedup_argv)
+    rust_run = _run_rust_cli_raw(speedup_argv)
+    assert python_run.returncode == 0, python_run.stdout
+    assert rust_run.returncode == 0, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+    verdict = json.loads(python_run.stdout)
+    assert verdict["schema_version"] == "clankerprof.compare.v2"
+    assert verdict["has_regression"] is False
+    app_row = next(row for row in verdict["slices"] if row["name"] == "app")
+    assert app_row["gate_basis"] == "share_and_time"
+    assert app_row["delta_time_ns"] == -2_000_000_000
+
+    # Genuine dual-axis regression: exit 5 (not the validation 2) in both.
+    regression_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(slow_path),
+    ]
+    python_run = _run_python_cli_raw(regression_argv)
+    rust_run = _run_rust_cli_raw(regression_argv)
+    assert python_run.returncode == 5, python_run.stdout
+    assert rust_run.returncode == 5, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+    assert json.loads(python_run.stdout)["has_regression"] is True
+
+    # Malformed input on the same command surface: exit 2 with an identical
+    # error envelope on stderr and empty stdout.
+    malformed_argv = [
+        "compare",
+        "--before",
+        str(malformed_path),
+        "--after",
+        str(fast_path),
+    ]
+    python_run = _run_python_cli_raw(malformed_argv)
+    rust_run = _run_rust_cli_raw(malformed_argv)
+    assert python_run.returncode == 2, python_run.stderr
+    assert rust_run.returncode == 2, rust_run.stderr
+    assert python_run.stdout == "" and rust_run.stdout == ""
+    assert rust_run.stderr == python_run.stderr
+
+    # --threshold-time-ns shares one strict digits-only grammar and gates
+    # identically: at the exact delta it stays stable, below it regresses.
+    for spelling in ("1_0", " 2 ", "1.5", "+1", "9223372036854775808"):
+        envelope = _assert_identical_envelope(
+            [*regression_argv, "--threshold-time-ns", spelling],
+            f"time-threshold-{spelling!r}",
+        )
+        assert json.loads(envelope) == {
+            "ok": False,
+            "error": "Compare time threshold must be a non-negative integer.",
+        }
+    at_threshold = _assert_identical_success(
+        [*regression_argv, "--threshold-time-ns", "2200000000"],
+        "time-threshold-at-delta",
+    )
+    assert json.loads(at_threshold)["has_regression"] is False
+    below_argv = [*regression_argv, "--threshold-time-ns", "2199999999"]
+    python_run = _run_python_cli_raw(below_argv)
+    rust_run = _run_rust_cli_raw(below_argv)
+    assert python_run.returncode == 5, python_run.stdout
+    assert rust_run.returncode == 5, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+
+    # Time-less rows keep the recorded share-only fallback byte-identically.
+    shareonly_before = tmp_path / "shareonly-before.json"
+    shareonly_after = tmp_path / "shareonly-after.json"
+    shareonly_before.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 100},
+                "slices": [{"name": "hot", "pct": 10.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shareonly_after.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 100},
+                "slices": [{"name": "hot", "pct": 50.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shareonly_argv = [
+        "compare",
+        "--before",
+        str(shareonly_before),
+        "--after",
+        str(shareonly_after),
+    ]
+    python_run = _run_python_cli_raw(shareonly_argv)
+    rust_run = _run_rust_cli_raw(shareonly_argv)
+    assert python_run.returncode == 5, python_run.stdout
+    assert rust_run.returncode == 5, rust_run.stdout
+    assert rust_run.stdout == python_run.stdout
+    shareonly_row = json.loads(python_run.stdout)["slices"][0]
+    assert shareonly_row["gate_basis"] == "share_only"
+    assert shareonly_row["delta_time_ns"] is None
+
+
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is not installed")
 def test_clankerprof_rust_cli_rejects_malformed_flags(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
@@ -721,7 +1185,7 @@ def test_clankerprof_rust_output_receipts_and_usage_envelopes_match_python(
                 str(after_path),
             ]
         )
-        == 2
+        == 5
     )
     python_receipt = capsys.readouterr().out
     completed = run_rust(
@@ -735,7 +1199,7 @@ def test_clankerprof_rust_output_receipts_and_usage_envelopes_match_python(
             str(after_path),
         ]
     )
-    assert completed.returncode == 2, completed.stderr
+    assert completed.returncode == 5, completed.stderr
     assert completed.stdout.replace(
         str(rust_compare), "<path>"
     ) == python_receipt.replace(str(python_compare), "<path>")
@@ -3195,8 +3659,8 @@ def test_clankerprof_rust_round3_fixes_match_python(tmp_path: Path) -> None:
     ]
     python_run = _run_python_cli_raw(argv)
     rust_run = _run_rust_cli_raw(argv)
-    assert python_run.returncode == 2, python_run.stderr
-    assert rust_run.returncode == 2, rust_run.stderr
+    assert python_run.returncode == 5, python_run.stderr
+    assert rust_run.returncode == 5, rust_run.stderr
     assert rust_run.stdout == python_run.stdout
     payload = json.loads(python_run.stdout)
     negative = next(row for row in payload["slices"] if row["name"] == "negative")
@@ -5523,8 +5987,8 @@ def test_clankerprof_rust_round10_cluster_z_matches_python(tmp_path: Path) -> No
     ]
     python_run = _run_python_cli_raw(unfocused_argv)
     rust_run = _run_rust_cli_raw(unfocused_argv)
-    assert python_run.returncode == 2, python_run.stderr
-    assert rust_run.returncode == 2, rust_run.stderr
+    assert python_run.returncode == 5, python_run.stderr
+    assert rust_run.returncode == 5, rust_run.stderr
     assert python_run.stdout == rust_run.stdout
     assert json.loads(python_run.stdout)["has_regression"] is True
 
@@ -5590,6 +6054,4 @@ def test_clankerprof_rust_round10_cluster_z_matches_python(tmp_path: Path) -> No
     }
     max_legal = tmp_path / "max-legal-field.pb"
     max_legal.write_bytes(b"\xf8\xff\xff\xff\x0f\x00")
-    _assert_identical_success(
-        ["facts", "--profile", str(max_legal)], "max-legal-field"
-    )
+    _assert_identical_success(["facts", "--profile", str(max_legal)], "max-legal-field")

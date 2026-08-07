@@ -31,6 +31,13 @@ After each milestone, run the smallest relevant validation slice. Before declari
 - `./bin/dev test-full`
 - `./bin/dev check`
 
+The Tier-0 robustness playbook is part of the bar and is enforced by
+`tests/test_robustness_playbook.py` (the M11 compliance family): new
+subprocess call sites must carry a bounded `timeout=`; `shell=True` requires
+an allowlist entry in `tests/robustness_baseline.json` with a written
+justification; that baseline only shrinks — never grow it without a
+justification in the entry.
+
 ### Typing and style
 
 - Keep public functions fully annotated.

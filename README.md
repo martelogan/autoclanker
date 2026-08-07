@@ -45,6 +45,16 @@ getting buried inside prompt history.
 - Persist surface snapshots, append-only eval observations, canonicalization summaries, and influence summaries to disk.
 - Work with generic external adapters, plus built-in `autoresearch` and `cevolve` integrations.
 
+The through-line is a measurement thesis. Unattended agent loops routinely
+self-report success, and even dedicated performance-optimization benchmarks
+have been shown to conflate runtime instability, benchmark-specific scoring
+rules, and already-solved tasks into their leaderboards
+([arXiv:2607.01211](https://arxiv.org/abs/2607.01211)). This repo treats
+completion and improvement claims as unproven until they carry measured,
+contract-locked evidence: locked eval contracts with drift refusal,
+digest-gated priors behind an explicit preview-then-apply step, exit-code
+regression gates, and adversarial audit rounds that must converge.
+
 ## How It Works
 
 <p align="center">
@@ -233,6 +243,12 @@ call graph language-neutral, and project the same sample facts into target
 attribution, slice attribution, runtime-semantic caller evidence, and
 before/after comparison gates.
 
+New to the tool? The 60-second quickstart in
+[`clankerprof/README.md`](clankerprof/README.md) runs three copy-paste
+commands against the shipped deterministic sample profiles in
+[`examples/clankerprof/profiles`](examples/clankerprof/profiles) — no profile
+of your own required.
+
 ```bash
 clankerprof targets \
   --profile profile.pb.gz \
@@ -305,15 +321,32 @@ goalloop status         # per-wave progress JSON
 goalloop goal           # the deterministic completion check
 goalloop audit prompt   # charter for an independent auditor
 goalloop audit ingest triaged-findings.json
+goalloop repair --apply # heal a crash-torn audit ingest
 ```
 
 Confirmed audit findings become new tracker waves; refutations enter a log the
 auditor must not re-litigate; a round confirming nothing new converges the
-loop. Goal loops also plug into the Bayesian layer: the `goalloop` adapter
+loop (with `audit.countersign: true` in the charter, only after the auditor
+countersigns that round via `goalloop audit countersign`). Goal loops also plug into the Bayesian layer: the `goalloop` adapter
 kind lets a session evaluate suggested candidates against the loop's own
 locked gates (see `docs/INTEGRATIONS.md`). The full contract is in
 [`docs/GOALLOOP.md`](docs/GOALLOOP.md), and
 [`skills/goal-loop`](skills/goal-loop) packages the operator workflow.
+Paste-ready harness glue — a Claude Code stop-hook recipe and a Codex driver
+with `goalloop goal` as the exit oracle — ships in
+[`examples/goalloop`](examples/goalloop/README.md); for how this posture
+compares with the harness-native goal modes (with honest limitations), see
+[`docs/GOAL_WITH_RECEIPTS.md`](docs/GOAL_WITH_RECEIPTS.md).
+
+`goalloop` also builds as a standalone distribution whose only third-party
+dependency is PyYAML: `./bin/dev build-goalloop` stages and emits
+`dist/goalloop-<version>-py3-none-any.whl` plus the sdist, installable with
+`pip install dist/goalloop-*.whl`. A `pip install goalloop` from PyPI is
+forthcoming (pending the first release and the name-availability check);
+until that release lands, the wheel built above is the supported install
+path. The release checklist (versioned in
+lockstep with the monorepo, including the PyPI name-availability caveat)
+lives in [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## Quickstart
 
@@ -475,10 +508,54 @@ marks the benchmark as measurement-sensitive they also serialize the measured
 phase behind a contract-scoped lease and record soft-stabilization metadata on
 the eval result.
 
+The trust boundary is enforced in both directions. If the benchmark surface
+drifts after `session init`, then `run-eval`, `run-frontier`, and `ingest-eval`
+all refuse to record observations against the stale locked contract; accept an
+intentional change explicitly instead:
+
+```bash
+autoclanker session relock-contract \
+  --session-id parser-demo \
+  --reason "intentional benchmark refresh"
+```
+
+The relock (like a forced re-init) is recorded in an append-only
+`contract_events.jsonl` provenance log with both digests, a timestamp, and the
+acting user. Re-running `session init` on an existing session id requires
+`--force`, which archives prior observations, eval runs, the previous
+belief epoch's artifacts (beliefs, surface overlay, compiled preview and
+priors, canonicalization summary), and the previous run-derived artifacts
+(posterior and belief-delta summaries, query, frontier status, commit
+decision, proposal ledger, influence summary, RESULTS report, plots, and the
+observation quarantine) rather than mixing them with the fresh
+contract; the `force_reinit` event and the init output record the archived
+names (only `contract_events.jsonl` stays in place, as the append-only
+provenance log), so a re-initialized session reports an empty frontier and no
+inherited proposals until new evidence arrives, and a session
+whose overlay artifact disagrees with its manifest flag fails closed rather
+than silently applying a stale gene surface. An eval still in flight when the
+re-init lands is refused at append: archival and the fresh manifest install
+share the store's observations write lock with every observation append, which
+re-reads the manifest and rejects era-mismatched observations fail-closed
+(era-mismatched rows found at read are quarantined with reason
+`era_mismatch`). Repeated executions of the same candidate, seed,
+and replication under the same locked contract deduplicate by a content-derived
+`run_id`, so retried loops never double-count observations.
+
 That is the intended operational shape: keep the eval surface fixed, let the
 outer harness parallelize what it safely can, and let `autoclanker` preserve
 the trust boundary plus the belief-aware ranking and query state around those
 results.
+
+For an unattended inner loop, `session next` chains one full step in a single
+verb: rank the current frontier, evaluate the top acquisition-ranked candidate
+under the locked contract, append the observation, and refresh the posterior
+artifacts. It never bypasses the preview-then-apply gate, `--dry-run` reports
+the selection without evaluating, and `--run-id <key>` makes driver retries
+safe: when a stored eval-run record already carries the same key, the recorded
+result is replayed with `"replayed": true` instead of re-evaluating or
+refitting, while observation identity itself stays content-derived and
+deduplicated either way.
 
 Eval JSON should keep scalar optimization inputs in `raw_metrics`. Put
 structured, non-scalar support such as paired-test statistics, callsite
@@ -527,7 +604,9 @@ The key files are:
 - `eval_contract.json`: locked benchmark tree, eval harness, adapter, and
   environment digests for the session, plus the effective measurement policy
 - `observations.jsonl`: append-only eval results recorded for the session
-  including scalar `raw_metrics` and optional structured `evidence_metadata`
+  including scalar `raw_metrics` and optional structured `evidence_metadata`;
+  corrupt lines are quarantined to `observations.quarantine.jsonl` (and
+  counted in `session status`) instead of failing reads
 - `frontier_status.json`: persisted family representatives, pending queries, and
   heuristic merge suggestions for the active frontier
 - `belief_delta_summary.json`: machine-readable prior-vs-posterior change
@@ -536,7 +615,9 @@ The key files are:
 - `proposal_ledger.json`: machine-readable per-era proposal state for the
   current best lane, alternatives, blockers, and recommendation linkage
 - `eval_runs/`: per-candidate execution records written by `run-eval` and
-  `run-frontier`, including contract echo and lease/stabilization metadata
+  `run-frontier`, including contract echo and lease/stabilization metadata;
+  `next --run-id` stores its replay-keyed records one file per key, so
+  distinct replay keys for the same candidate coexist
 - `convergence.png`: observed utility over time plus best-so-far progress
 - `candidate_rankings.png`: current ranked candidates with acquisition scores
 - `belief_graph_prior.png`: the prior interaction structure implied by active

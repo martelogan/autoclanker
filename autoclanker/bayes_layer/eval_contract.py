@@ -5,18 +5,20 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
 
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from autoclanker.bayes_layer.belief_io import resolve_relative_path
+from autoclanker.bayes_layer.timeouts import git_timeout_sec
 from autoclanker.bayes_layer.types import (
     EvalContractSnapshot,
     EvalDriftStatus,
@@ -74,15 +76,126 @@ def _file_digest(path: Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _tree_digest(path: Path) -> str:
-    entries: list[str] = []
-    for candidate in sorted(path.rglob("*")):
-        relative = candidate.relative_to(path)
+def _is_executable_file(path: Path) -> bool:
+    """Whether ``path``'s resolved regular-file target carries any exec bit.
+
+    ``os.stat`` follows symlinks, so a symlink-to-file reports the target's
+    mode — matching what ``shutil.copytree``'s ``copy2`` preserves in the
+    execution snapshot. A stat failure (broken link, race) reads as
+    non-executable, keeping the historical entry stream for such paths.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return bool(stat.S_IMODE(mode) & 0o111)
+
+
+def _file_digest_entry(logical: str, path: Path) -> str:
+    """Entry for a materialized regular file, exec-bit aware.
+
+    Non-executable files emit the exact historical
+    ``"{logical}:{_file_digest(path)}"`` stream (frozen-vector guarded);
+    an executable file appends an ``:exec`` marker so flipping the exec bit
+    — which ``copy2`` preserves in the copy-mode snapshot and which changes
+    what candidate code can run — drifts the locked contract.
+    """
+    entry = f"{logical}:{_file_digest(path)}"
+    if _is_executable_file(path):
+        return f"{entry}:exec"
+    return entry
+
+
+def _collect_tree_digest_entries(
+    root: Path,
+    *,
+    logical_prefix: str,
+    entries: list[str],
+    visited: set[Path],
+) -> None:
+    """Append one entry per path the execution copy will materialize.
+
+    ``isolated_execution_workspace`` snapshots with ``shutil.copytree`` in
+    symlink-following mode, so the execution copy contains the *content
+    behind* every symlink. ``Path.rglob`` never descends into directory
+    symlinks and the historical ``is_dir()`` skip discarded them entirely,
+    leaving that materialized content outside the digest. Symlinks are
+    therefore handled before the directory skip: every symlink contributes
+    an entry derived from its readlink target (retargeting the link drifts
+    the digest even when the new target's content matches), and resolved
+    directory targets are recursed into under the link's logical path with
+    ``_COPY_IGNORE_NAMES`` filtering, so the digest covers exactly what the
+    copy materializes. ``visited`` holds resolved directories already
+    walked — cycle protection for links pointing back at an ancestor.
+
+    Non-symlink directories that the execution copy would materialize as
+    *empty* — no direct child surviving the ``_COPY_IGNORE_NAMES`` filter —
+    contribute a ``:dir:empty`` marker entry: ``shutil.copytree`` creates
+    such directories in the snapshot even though nothing is copied into
+    them, so adding or removing one changes what candidate code can observe
+    and must drift the digest. Directories with surviving children emit no
+    entry of their own (their contents already pin them).
+
+    Regular files (including symlink-to-file targets) whose resolved mode
+    carries any executable bit append an ``:exec`` marker to their entry:
+    ``copy2`` preserves file permissions in the copy-mode snapshot, so
+    flipping the exec bit changes what candidate code can execute and must
+    drift the digest even when the file's bytes are unchanged.
+    Non-executable files emit no marker.
+
+    Trees without symlinks, without empty-materialized directories, and
+    without executable files emit the exact historical entry stream,
+    keeping their digests byte-identical (frozen-vector guarded), so
+    existing locked contracts over such surfaces are unaffected.
+    """
+    for candidate in sorted(root.rglob("*")):
+        relative = candidate.relative_to(root)
         if any(part in _COPY_IGNORE_NAMES for part in relative.parts):
             continue
-        if candidate.is_dir():
+        logical = f"{logical_prefix}{relative.as_posix()}"
+        if candidate.is_symlink():
+            target = os.readlink(candidate)
+            # Hash the readlink target instead of embedding it verbatim: a
+            # crafted target containing newlines could otherwise forge
+            # another tree's joined entry stream.
+            target_digest = hashlib.sha256(target.encode("utf-8")).hexdigest()
+            entries.append(f"{logical}:symlink:sha256:{target_digest}")
+            if candidate.is_dir():
+                resolved = candidate.resolve()
+                if resolved in visited:
+                    continue
+                visited.add(resolved)
+                _collect_tree_digest_entries(
+                    resolved,
+                    logical_prefix=f"{logical}/",
+                    entries=entries,
+                    visited=visited,
+                )
+            elif candidate.is_file():
+                entries.append(_file_digest_entry(logical, candidate))
             continue
-        entries.append(f"{relative.as_posix()}:{_file_digest(candidate)}")
+        if candidate.is_dir():
+            # R7-01: copytree materializes this directory even when nothing
+            # inside it survives the copy-ignore filter, so an
+            # empty-materialized directory gets a marker entry — otherwise
+            # adding or removing it would leave a locked contract reporting
+            # "unchanged" while the execution snapshot's layout changed.
+            if not any(
+                child.name not in _COPY_IGNORE_NAMES for child in candidate.iterdir()
+            ):
+                entries.append(f"{logical}:dir:empty")
+            continue
+        entries.append(_file_digest_entry(logical, candidate))
+
+
+def _tree_digest(path: Path) -> str:
+    entries: list[str] = []
+    _collect_tree_digest_entries(
+        path,
+        logical_prefix="",
+        entries=entries,
+        visited={path.resolve()},
+    )
     return "sha256:" + hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
 
 
@@ -93,18 +206,28 @@ def _path_digest(path: Path | None, *, label: str) -> str:
         return _json_digest({"label": label, "state": "missing", "path": str(path)})
     if path.is_dir():
         return _tree_digest(path)
-    return _file_digest(path)
+    # A standalone file (e.g. eval_harness_path) is copy2'd with its mode
+    # preserved, so an executable one must drift the contract when the exec
+    # bit flips. Non-executable files keep the historical bare digest.
+    digest = _file_digest(path)
+    if _is_executable_file(path):
+        return f"{digest}:exec"
+    return digest
 
 
 def _git_root(path: Path | None) -> Path | None:
     if path is None:
         return None
-    completed = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=git_timeout_sec(),
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if completed.returncode != 0:
         return None
     resolved = completed.stdout.strip()
@@ -114,12 +237,16 @@ def _git_root(path: Path | None) -> Path | None:
 def _git_head(path: Path | None) -> str | None:
     if path is None:
         return None
-    completed = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "HEAD"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=git_timeout_sec(),
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if completed.returncode != 0:
         return None
     revision = completed.stdout.strip()
@@ -129,12 +256,16 @@ def _git_head(path: Path | None) -> str | None:
 def _git_is_clean(path: Path | None) -> bool:
     if path is None:
         return False
-    completed = subprocess.run(
-        ["git", "-C", str(path), "status", "--porcelain"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "status", "--porcelain"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=git_timeout_sec(),
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return completed.returncode == 0 and not completed.stdout.strip()
 
 
@@ -383,6 +514,34 @@ def capture_eval_contract(
     )
 
 
+def compute_run_id(
+    *,
+    session_id: str,
+    candidate_id: str,
+    seed: int,
+    replication_index: int,
+    contract_digest: str,
+) -> str:
+    """Content-derived observation identity for idempotent ingest.
+
+    Two measurements are the same run exactly when session, candidate, seed,
+    replication index, and locked contract digest all match; re-running after
+    an intentional relock yields a new ``run_id`` because the digest changed.
+    """
+    rendered = json.dumps(
+        {
+            "candidate_id": candidate_id,
+            "contract_digest": contract_digest,
+            "replication_index": replication_index,
+            "seed": seed,
+            "session_id": session_id,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "sha256:" + hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+
 def compare_eval_contracts(
     expected: EvalContractSnapshot,
     actual: EvalContractSnapshot,
@@ -468,6 +627,8 @@ def hardened_eval_result(
             ),
         ),
         evidence_metadata=result.evidence_metadata,
+        run_id=result.run_id,
+        metric_provenance=result.metric_provenance,
     )
 
 
@@ -580,39 +741,46 @@ def isolated_execution_workspace(
         if git_root is not None and revision is not None:
             with tempfile.TemporaryDirectory(prefix="autoclanker-worktree-") as tempdir:
                 temp_path = Path(tempdir)
-                completed = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(git_root),
-                        "worktree",
-                        "add",
-                        "--detach",
-                        str(temp_path),
-                        revision,
-                    ],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                if completed.returncode == 0:
+                completed: subprocess.CompletedProcess[str] | None
+                try:
+                    completed = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(git_root),
+                            "worktree",
+                            "add",
+                            "--detach",
+                            str(temp_path),
+                            revision,
+                        ],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=git_timeout_sec(),
+                    )
+                except subprocess.TimeoutExpired:
+                    completed = None
+                if completed is not None and completed.returncode == 0:
                     try:
                         yield ("git_worktree", str(temp_path))
                     finally:
-                        subprocess.run(
-                            [
-                                "git",
-                                "-C",
-                                str(git_root),
-                                "worktree",
-                                "remove",
-                                "--force",
-                                str(temp_path),
-                            ],
-                            check=False,
-                            capture_output=True,
-                            text=True,
-                        )
+                        with suppress(subprocess.TimeoutExpired):
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(git_root),
+                                    "worktree",
+                                    "remove",
+                                    "--force",
+                                    str(temp_path),
+                                ],
+                                check=False,
+                                capture_output=True,
+                                text=True,
+                                timeout=git_timeout_sec(),
+                            )
                     return
 
     with tempfile.TemporaryDirectory(prefix="autoclanker-copy-") as tempdir:

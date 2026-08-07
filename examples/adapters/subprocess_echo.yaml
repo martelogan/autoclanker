@@ -1,0 +1,18 @@
+# Runnable reference config for the generic `subprocess` adapter kind.
+#
+# The wire protocol (one JSON request on stdin per operation, one JSON response
+# on stdout) is documented in docs/INTEGRATIONS.md under "External adapter wire
+# protocol". The paired script examples/adapters/subprocess_echo_adapter.py is
+# stdlib-only, so any python3 on PATH can serve it.
+#
+# Note: command entries are executed verbatim from the caller's working
+# directory — they are NOT resolved relative to this config file (only
+# repo_path is). Run autoclanker from the repository root when using this
+# shipped example, or replace the script path with an absolute one.
+adapter:
+  kind: subprocess
+  mode: subprocess_cli
+  session_root: .autoclanker
+  command:
+    - python3
+    - examples/adapters/subprocess_echo_adapter.py

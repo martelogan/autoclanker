@@ -93,7 +93,7 @@ The Rust crate (`crates/clankerprof-core`, binary `clankerprof-rs`) is capabilit
 
 ### goalloop
 
-Host-neutral goal loops: `goalloop/model.py` holds the file-backed state contract (charter with YAML frontmatter gates/audit policy, wave-grouped tracker rows as the single source of execution state, append-only audit log and history JSONL); `goalloop/cli.py` exposes init/status/assert/gate/goal/lock/handoff/audit. `goalloop goal` exits 0 only when all rows are `done`/`dropped`-with-reason, gates pass (exit codes propagate verbatim), and any configured adversarial audit has converged (a round confirming nothing new). Confirmed audit findings are appended to the tracker as `R<N>` waves. Everything is documented in `docs/GOALLOOP.md`; the operator workflow ships as `skills/goal-loop`.
+Host-neutral goal loops: `goalloop/model.py` holds the file-backed state contract (charter with YAML frontmatter gates/audit policy, wave-grouped tracker rows as the single source of execution state, append-only audit log and history JSONL); `goalloop/cli.py` exposes init/status/assert/gate/goal/lock/handoff/audit/repair. `goalloop goal` exits 0 only when all rows are `done`/`dropped`-with-reason, gates pass (exit codes propagate verbatim), and any configured adversarial audit has converged (a round confirming nothing new). Confirmed audit findings are appended to the tracker as `R<N>` waves. Everything is documented in `docs/GOALLOOP.md`; the operator workflow ships as `skills/goal-loop`.
 
 ### bigbets
 
@@ -111,5 +111,6 @@ Consequences: adding or changing a requirement means editing the JSON, the doc m
 - CLI handlers return JSON-able dicts — no prose printing; JSON artifacts are written with sorted keys.
 - Preferred deps: numpy/scipy/jsonschema/PyYAML; avoid pymc/stan/gpytorch and heavy orchestration frameworks.
 - Era IDs are free-form strings, but cross-era prior decay (`_era_distance`, duplicated in `surrogate_objective.py` and `surrogate_feasibility.py`) gives graded distances only when both IDs are exactly `era_<digits>`; any other pair of distinct eras counts as distance 1.
+- Tier-0 robustness playbook is enforced by `tests/test_robustness_playbook.py` (the M11 compliance family): new subprocess call sites must carry a bounded `timeout=`; `shell=True` needs an allowlist entry in `tests/robustness_baseline.json` with a written justification; the baseline only shrinks — never grow it without a justification in the entry.
 - `skills/` contains operator-facing SKILL.md workflow packs (belief authoring, bigbets curation, clankerprof operation); update the matching skill when changing the CLI surface it documents.
 - New code goes in the existing package trees; tests in `tests/` (flat, filename-mapped), docs in `docs/`, schemas in `schemas/`, default configs in `configs/`, example payloads in `examples/`.

@@ -247,6 +247,7 @@ adapter list
 adapter probe
 session init
 session apply-beliefs
+session relock-contract
 session ingest-eval
 session run-eval
 session run-frontier

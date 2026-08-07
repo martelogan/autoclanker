@@ -42,6 +42,7 @@ Core commands:
   test-max-live
   test-all
   build
+  build-goalloop
   check
 
 Other:
@@ -192,6 +193,9 @@ fallback_core_task() {
             ;;
         build)
             dev_run_python -m build --no-isolation
+            ;;
+        build-goalloop)
+            dev_run_python "${ROOT_DIR}/scripts/release/build_goalloop_dist.py" "${@:2}"
             ;;
         check)
             bash "${ROOT_DIR}/scripts/check.sh"
@@ -379,7 +383,7 @@ case "${command_name}" in
     -h|--help|help)
         print_help
         ;;
-    setup|format|lint|typecheck|pylint|test|test-unit|test-integration|test-rust|test-full|test-upstream-live|test-live|test-max-live|test-all|build|check)
+    setup|format|lint|typecheck|pylint|test|test-unit|test-integration|test-rust|test-full|test-upstream-live|test-live|test-max-live|test-all|build|build-goalloop|check)
         run_task "${command_name}" "$@"
         ;;
     exec)

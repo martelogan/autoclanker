@@ -1,0 +1,38 @@
+[
+ {
+  "title": "in-flight apply-beliefs round-trips a stale manifest, silently undoing a force reinit",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Deterministic probe (scratchpad/r8-triage/R8-apply-undoes-reinit/probe.py, pause-in-compile_beliefs technique mirroring the repo's own R7-04 test) shows events apply_reached_compile then force_reinit_completed then apply_resumed; reinit installed era_fresh_v2 with beliefs absent, yet after apply returned success the manifest read back era_003 with beliefs_status applied and compiled_priors_active true, and a subsequent era_003 append_observation through the locked era-gated store path was ACCEPTED with observation_count 1 in the supposedly fresh session \u2014 silent on every path, both commands exit 0."
+ },
+ {
+  "title": "quarantined sole lock event reads as not-drifted, certifying a changed charter",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Repro: locked loop, edited charter gates to 'echo attacker-weakened-gate' (goal correctly blocked exit 3 reason contract drifted), then corrupted history line 1 (the sole init event) to non-JSON; goal now emits ok true reason goal met exit 0 running the weakened gate with history_quarantined 1; status shows drifted false locked false locked_digest null."
+ },
+ {
+  "title": "zero observation-noise floor passes config validation and crashes fitting loudly",
+  "verdict": "confirmed",
+  "severity": "minor",
+  "evidence": "Probe via uv run against sota-followup at ec4cadb: case A (floor=0.0, default=0.0, 1 fixture obs) printed loader_accepted floor=0.0 default=0.0 then fit_exception ZeroDivisionError float division by zero at surrogate_objective.py:395 in _observation_precision; case B (floor=0.0 only, 2 identical-seed replicates, utilities both -0.004) crashed identically; control with stock config (floor=1.0e-4) fit_ok backend=exact_joint_linear fallback=None. Crash is loud and pre-artifact: cli_session.py:931 catches only SessionFailure/ValidationFailure so the traceback propagates with nonzero exit; shipped defaults are positive so the trigger requires a hand-edited YAML, hence MINOR per the round bar (operator-authored misconfiguration plus loud crash, no silent corruption or gate bypass)."
+ },
+ {
+  "title": "exec-bit changes invisible to eval-contract digests while copy mode preserves them",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Repro at ec4cadb via production entry points: chmod 0o644->0o755 on workspace script yields compare_eval_contracts()==() and drift_status 'locked' with equal contract digests, yet isolated_execution_workspace copy-mode snapshot flips from PermissionError:13 to rc=0 'eval-ran'; inspect.signature confirms copytree default copy_function is copy2; probe at scratchpad/r8-triage/R8-04/repro.py."
+ },
+ {
+  "title": "configured artifact filenames can escape the session root",
+  "verdict": "refuted",
+  "severity": "minor",
+  "evidence": "Path('/declared/session-root/sess1') / '/outside/x.yaml' == '/outside/x.yaml' (root discarded); default_bayes_layer.yaml filenames all clean; load_bayes_layer_config() called with no path arg everywhere (config.py:251, cli_session.py:264/352/802); no --config/env override for bayes config (only adapter has --adapter-config at cli_session.py:120); SPEC:671-676 scopes safe-identifier guarantee to session_id/candidate_id only; _require_str (config.py:63) checks non-empty only."
+ },
+ {
+  "title": "digit-only overflow GOALLOOP_MAX_ITERATIONS re-disables the stop-hook cap",
+  "verdict": "confirmed",
+  "severity": "major",
+  "evidence": "Ran the real hook under bash with GOALLOOP_MAX_ITERATIONS=999999999999999999999999999999999999 and counter=1000000: lines 58 and 88 printed 'integer expression expected' on stderr, no fail-closed exit taken, hook exited 0 emitting decision:block at count 1000001; boundary check showed cap 9223372036854775807 works while 9223372036854775808 disables the cap; the R7-05 test's bad-cap list (typo, empty, -3, 0, 2.5) contains no digit-only overflow value."
+ }
+]

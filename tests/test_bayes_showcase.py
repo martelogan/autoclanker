@@ -370,3 +370,16 @@ def test_bayes_complex_showcase_outperforms_control_via_cli(
     assert _require_float(control_decision, "gain_probability") <= _require_float(
         post_expected, "max_control_gain_probability"
     )
+    # The rebuilt gate judges the posterior-best candidate against the
+    # incumbent policy (the registry default genotype): the belief-guided
+    # session identifies a materially larger predicted gain than control,
+    # and both honestly decline to commit until the winning candidate itself
+    # has been observed.
+    assert belief_decision.get("incumbent_candidate_id") == "registry_default"
+    assert control_decision.get("incumbent_candidate_id") == "registry_default"
+    assert _require_float(belief_decision, "predicted_gain") >= _require_float(
+        post_expected, "min_beliefs_predicted_gain"
+    )
+    assert _require_float(control_decision, "predicted_gain") <= _require_float(
+        post_expected, "max_control_predicted_gain"
+    )

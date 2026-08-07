@@ -10,6 +10,7 @@ target/
 build/
 develop-eggs/
 dist/
+dist-staging/
 downloads/
 eggs/
 .eggs/
@@ -95,3 +96,4 @@ cython_debug/
 
 # Local runtime and experiment artifacts
 .autoclanker-live/
+goalloop.lock

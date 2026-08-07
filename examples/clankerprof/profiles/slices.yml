@@ -1,0 +1,13 @@
+slices:
+  - name: app
+    paths:
+      - srv/app/**
+    metadata:
+      owner: app-team
+      contact: "#app-performance"
+
+  - name: default
+    default: true
+    metadata:
+      owner: unclassified
+      contact: "#profiling-help"

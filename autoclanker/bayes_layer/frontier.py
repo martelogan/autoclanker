@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import re
+
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import cast
@@ -21,6 +24,40 @@ from autoclanker.bayes_layer.types import (
     ValidationFailure,
 )
 
+_SAFE_CANDIDATE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _effective_budget_weight(candidate: FrontierCandidate) -> float:
+    """A candidate's budget weight with the default applied.
+
+    Only a *missing* weight falls back to the default of 1.0. An explicit
+    zero means "no budget for this family" and must stay zero — ``or 1.0``
+    would silently coerce it to the default.
+    """
+    if candidate.budget_weight is None:
+        return 1.0
+    weight = candidate.budget_weight
+    if weight < 0:
+        raise ValidationFailure(
+            f"budget_weight must be nonnegative; got {weight} for family "
+            f"{candidate.family_id!r}."
+        )
+    return weight
+
+
+def require_safe_candidate_id(value: str) -> str:
+    """Require a candidate id that is a single safe path component.
+
+    Candidate ids name on-disk eval-run artifacts, so they must never contain
+    path separators or resolve to ``.``/``..``.
+    """
+    if value in {".", ".."} or _SAFE_CANDIDATE_ID_PATTERN.fullmatch(value) is None:
+        raise ValidationFailure(
+            f"candidate_id {value!r} must be a single path component matching "
+            "[A-Za-z0-9][A-Za-z0-9._-]*."
+        )
+    return value
+
 
 def _require_mapping(value: object, label: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
@@ -40,9 +77,15 @@ def _optional_string(mapping: Mapping[str, object], key: str) -> str | None:
 
 def _require_float(mapping: Mapping[str, object], key: str) -> float:
     value = mapping.get(key)
-    if not isinstance(value, (int, float)):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise ValidationFailure(f"{key} must be numeric.")
-    return float(value)
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        # A non-finite budget weight would serialize as the non-RFC-JSON token
+        # NaN/Infinity and could not be re-read by the store; reject it at
+        # intake so no frontier artifact can ever carry one.
+        raise ValidationFailure(f"{key} must be finite; got {numeric}.")
+    return numeric
 
 
 def _optional_string_list(mapping: Mapping[str, object], key: str) -> tuple[str, ...]:
@@ -70,7 +113,7 @@ def parse_frontier_payload(payload: Mapping[str, object]) -> FrontierDocument:
     candidates: list[FrontierCandidate] = []
     for index, raw_candidate in enumerate(cast(list[object], raw_candidates), start=1):
         mapping = _require_mapping(raw_candidate, f"candidates[{index - 1}]")
-        candidate_id = (
+        candidate_id = require_safe_candidate_id(
             _optional_string(mapping, "candidate_id") or f"cand_input_{index:03d}"
         )
         origin_kind = cast(
@@ -88,8 +131,12 @@ def parse_frontier_payload(payload: Mapping[str, object]) -> FrontierDocument:
             raise ValidationFailure(
                 f"candidates[{index - 1}].origin_kind must be one of legacy_pool, manual, belief, query, merge, seed."
             )
+        family_id = _optional_string(mapping, "family_id") or default_family_id
         budget_weight: float | None = None
         if mapping.get("budget_weight") is not None:
+            # Nonnegativity is enforced by the schema (``minimum: 0``)
+            # validated above; ``summarize_frontier`` re-checks it at the
+            # consumption point for documents built without this parser.
             budget_weight = _require_float(mapping, "budget_weight")
         candidates.append(
             FrontierCandidate(
@@ -98,8 +145,9 @@ def parse_frontier_payload(payload: Mapping[str, object]) -> FrontierDocument:
                     mapping.get("genotype"),
                     f"candidates[{index - 1}].genotype",
                     preserve_order=True,
+                    unique_genes=True,
                 ),
-                family_id=_optional_string(mapping, "family_id") or default_family_id,
+                family_id=family_id,
                 origin_kind=origin_kind,
                 parent_candidate_ids=_optional_string_list(
                     mapping, "parent_candidate_ids"
@@ -109,6 +157,23 @@ def parse_frontier_payload(payload: Mapping[str, object]) -> FrontierDocument:
                 notes=_optional_string(mapping, "notes"),
                 budget_weight=budget_weight,
             )
+        )
+    family_totals: dict[str, float] = defaultdict(float)
+    for candidate in candidates:
+        family_totals[candidate.family_id] += _effective_budget_weight(candidate)
+    if candidates and sum(family_totals.values()) == 0.0:
+        # Weights are schema-guaranteed nonnegative, so a zero grand total
+        # means every candidate carried an explicit zero: allocations could
+        # not be normalized (they would sum to 0, not 1). Reject at intake
+        # naming each family and its total.
+        summary = ", ".join(
+            f"{family_id}={family_totals[family_id]}"
+            for family_id in sorted(family_totals)
+        )
+        raise ValidationFailure(
+            f"Frontier budget weights must not all be zero (got {summary}); "
+            "at least one candidate needs a positive budget_weight so "
+            "allocations can be normalized."
         )
     return FrontierDocument(
         candidates=tuple(candidates),
@@ -149,7 +214,9 @@ def summarize_frontier(
     ranked_by_family: dict[str, list[RankedCandidate]] = defaultdict(list)
     family_budget_weights: dict[str, float] = defaultdict(float)
     for candidate in frontier.candidates:
-        family_budget_weights[candidate.family_id] += candidate.budget_weight or 1.0
+        family_budget_weights[candidate.family_id] += _effective_budget_weight(
+            candidate
+        )
     for ranked in ranked_candidates:
         family_id = ranked.family_id or frontier.default_family_id
         ranked_by_family[family_id].append(ranked)
@@ -171,9 +238,21 @@ def summarize_frontier(
             )
         )
 
-    total_budget = (
-        sum(representative.budget_weight for representative in representatives) or 1.0
+    total_budget = sum(
+        representative.budget_weight for representative in representatives
     )
+    if representatives and total_budget <= 0.0:
+        # Per-family weights are validated nonnegative above, so a zero
+        # total means every ranked family carries an explicit zero budget:
+        # normalization is undefined (allocations would sum to 0, not 1).
+        family_ids = ", ".join(
+            representative.family_id for representative in representatives
+        )
+        raise ValidationFailure(
+            f"Frontier budget weights total zero across ranked families "
+            f"({family_ids}); allocations cannot be normalized — give at "
+            "least one of these families a positive budget_weight."
+        )
     budget_allocations = {
         representative.family_id: round(representative.budget_weight / total_budget, 3)
         for representative in representatives

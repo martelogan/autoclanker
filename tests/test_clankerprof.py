@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 
 from collections.abc import Callable
@@ -44,9 +45,11 @@ from clankerprof.analysis import (
 )
 from clankerprof.cli import main as clankerprof_main
 from clankerprof.compare import (
+    COMPARE_SCHEMA_VERSION,
     CompareOptions,
     compare_boundary_json,
     compare_json,
+    compare_runs_json,
     compare_slice_json,
 )
 from clankerprof.facts import (
@@ -850,6 +853,432 @@ def test_clankerprof_compare_new_rows_emit_finite_json() -> None:
     assert "Infinity" not in render_json_payload(boundary_compared)
 
 
+def test_clankerprof_compare_absolute_speedup_is_not_a_regression() -> None:
+    # The verifier probe: the profile got 2x absolutely faster (10s -> 5s),
+    # the app slice's share rose 50% -> 60% while its absolute time fell
+    # 5e9 -> 3e9 ns. The legacy share-only gate false-flagged this; the
+    # dual-axis gate must not.
+    before: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 10_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 50.0, "time_ns": 5_000_000_000},
+            {"name": "other", "pct": 50.0, "time_ns": 5_000_000_000},
+        ],
+    }
+    after: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 5_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 60.0, "time_ns": 3_000_000_000},
+            {"name": "other", "pct": 40.0, "time_ns": 2_000_000_000},
+        ],
+    }
+    compared = compare_slice_json(before, after)
+    assert compared["has_regression"] is False
+    assert compared["schema_version"] == COMPARE_SCHEMA_VERSION
+    rows = {
+        cast(str, row["name"]): row
+        for row in cast(list[dict[str, Any]], compared["slices"])
+    }
+    app = rows["app"]
+    assert app["status"] == "stable"
+    assert app["gate_basis"] == "share_and_time"
+    assert app["delta_time_ns"] == -2_000_000_000
+    assert app["before_time_ns"] == 5_000_000_000
+    assert app["after_time_ns"] == 3_000_000_000
+
+    # A genuine dual-axis regression (share AND absolute time up) still gates.
+    slower: dict[str, Any] = {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": 12_000_000_000},
+        "slices": [
+            {"name": "app", "pct": 60.0, "time_ns": 7_200_000_000},
+            {"name": "other", "pct": 40.0, "time_ns": 4_800_000_000},
+        ],
+    }
+    regressed = compare_slice_json(before, slower)
+    assert regressed["has_regression"] is True
+
+    # Boundary rows resolve their absolute time from the exact keys the render
+    # layer emits: 'total_time_ns' for boundaries, 'time_ns' for buckets.
+    boundary_before: dict[str, Any] = {
+        "tool": "clankerprof_boundaries",
+        "summary": {"total_time_ns": 10_000_000_000},
+        "boundaries": [
+            {
+                "name": "render",
+                "pct_of_profile": 50.0,
+                "total_time_ns": 5_000_000_000,
+                "buckets": [{"name": "app", "pct": 50.0, "time_ns": 5_000_000_000}],
+            }
+        ],
+    }
+    boundary_after: dict[str, Any] = {
+        "tool": "clankerprof_boundaries",
+        "summary": {"total_time_ns": 5_000_000_000},
+        "boundaries": [
+            {
+                "name": "render",
+                "pct_of_profile": 60.0,
+                "total_time_ns": 3_000_000_000,
+                "buckets": [{"name": "app", "pct": 60.0, "time_ns": 3_000_000_000}],
+            }
+        ],
+    }
+    boundary_compared = compare_boundary_json(boundary_before, boundary_after)
+    assert boundary_compared["has_regression"] is False
+    assert boundary_compared["schema_version"] == COMPARE_SCHEMA_VERSION
+    for row in cast(list[dict[str, Any]], boundary_compared["rows"]):
+        assert row["status"] == "stable"
+        assert row["gate_basis"] == "share_and_time"
+        assert row["delta_time_ns"] == -2_000_000_000
+
+
+def test_clankerprof_compare_share_only_rows_keep_legacy_gate() -> None:
+    # Rows without time fields keep the legacy share-only gate — recorded per
+    # row as gate_basis 'share_only', never silently.
+    before = _compare_slice_report([{"name": "hot", "pct": 10.0, "frames": []}])
+    after = _compare_slice_report([{"name": "hot", "pct": 50.0, "frames": []}])
+    compared = compare_slice_json(before, after)
+    assert compared["has_regression"] is True
+    row = cast(list[dict[str, Any]], compared["slices"])[0]
+    assert row["status"] == "regression"
+    assert row["gate_basis"] == "share_only"
+    assert row["delta_time_ns"] is None
+    assert row["before_time_ns"] is None
+    assert row["after_time_ns"] is None
+
+    # Mixed resolution (one side missing its time key) is also share-only.
+    timed_after = _compare_slice_report(
+        [{"name": "hot", "pct": 50.0, "time_ns": 50, "frames": []}]
+    )
+    mixed = compare_slice_json(before, timed_after)
+    mixed_row = cast(list[dict[str, Any]], mixed["slices"])[0]
+    assert mixed_row["gate_basis"] == "share_only"
+    assert mixed_row["before_time_ns"] is None
+    assert mixed_row["after_time_ns"] == 50
+    assert mixed_row["delta_time_ns"] is None
+
+    # A row absent from one report resolves its time to 0 (mirroring the pct
+    # default), so a new row with resolved time gates on both axes.
+    added = compare_slice_json(
+        _compare_slice_report([]),
+        _compare_slice_report([{"name": "hot", "pct": 50.0, "time_ns": 50}]),
+    )
+    added_row = cast(list[dict[str, Any]], added["slices"])[0]
+    assert added_row["gate_basis"] == "share_and_time"
+    assert added_row["before_time_ns"] == 0
+    assert added_row["delta_time_ns"] == 50
+
+
+def test_clankerprof_compare_time_fields_must_be_integers() -> None:
+    good = _compare_slice_report([{"name": "hot", "pct": 10.0, "time_ns": 10}])
+    for bad_time in (10.5, True, "10", 10**30):
+        bad = _compare_slice_report([{"name": "hot", "pct": 10.0, "time_ns": bad_time}])
+        with pytest.raises(
+            ValueError, match=r"Slice field 'time_ns' must be an integer\."
+        ):
+            compare_slice_json(good, bad)
+    boundary_bad = _compare_boundary_report(
+        [{"name": "B", "pct_of_profile": 40.0, "total_time_ns": 1.5}]
+    )
+    with pytest.raises(
+        ValueError, match=r"Boundary field 'total_time_ns' must be an integer\."
+    ):
+        compare_boundary_json(boundary_bad, boundary_bad)
+    bucket_bad = _compare_boundary_report(
+        [
+            {
+                "name": "B",
+                "pct_of_profile": 40.0,
+                "buckets": [{"name": "X", "pct": 10.0, "time_ns": False}],
+            }
+        ]
+    )
+    with pytest.raises(
+        ValueError, match=r"Bucket field 'time_ns' must be an integer\."
+    ):
+        compare_boundary_json(bucket_bad, bucket_bad)
+    # A delta of two in-bound values can exceed the aggregate bound: fail
+    # closed rather than emit an integer the Rust core cannot represent.
+    low = _compare_slice_report([{"name": "hot", "pct": 10.0, "time_ns": -(2**63)}])
+    high = _compare_slice_report([{"name": "hot", "pct": 10.0, "time_ns": 2**64 - 1}])
+    with pytest.raises(
+        ValueError, match=r"Compare time delta for 'hot' exceeds the aggregate bound\."
+    ):
+        compare_slice_json(low, high)
+
+
+def test_clankerprof_compare_time_threshold_flag_uses_strict_grammar(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    before_path.write_text(
+        json.dumps(
+            _compare_slice_report([{"name": "hot", "pct": 10.0, "time_ns": 10}])
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            _compare_slice_report([{"name": "hot", "pct": 50.0, "time_ns": 15}])
+        ),
+        encoding="utf-8",
+    )
+    base = ["compare", "--before", str(before_path), "--after", str(after_path)]
+    # Digits only: no sign, whitespace, underscores, floats, or overflow.
+    for spelling in ("1_0", " 2 ", "1.5", "+1", "", "9223372036854775808"):
+        exit_code = clankerprof_main([*base, f"--threshold-time-ns={spelling}"])
+        assert exit_code == 2, spelling
+        envelope = _error_envelope(capsys)
+        assert (
+            envelope["error"]
+            == "Compare time threshold must be a non-negative integer."
+        ), spelling
+    exit_code = clankerprof_main([*base, "--threshold-time-ns=-1"])
+    assert exit_code == 2
+    envelope = _error_envelope(capsys)
+    assert envelope["error"] == "Compare time threshold must be a non-negative integer."
+    # The gate is strictly-greater: a delta equal to the threshold does not
+    # regress; one nanosecond below it does.
+    assert clankerprof_main([*base, "--threshold-time-ns", "5"]) == 0
+    capsys.readouterr()
+    assert clankerprof_main([*base, "--threshold-time-ns", "4"]) == 5
+    capsys.readouterr()
+
+
+def test_clankerprof_compare_regression_exit_is_distinct_from_validation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # An exit-code-only consumer (goalloop gates, CI) must be able to tell a
+    # measured regression (5, verdict JSON on stdout) from garbage input
+    # (2, error envelope on stderr, empty stdout) — through the standalone
+    # CLI and the autoclanker pprof umbrella alike.
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    malformed_path = tmp_path / "malformed.json"
+    before_path.write_text(
+        json.dumps(
+            _compare_slice_report([{"name": "hot", "pct": 10.0, "time_ns": 10}])
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            _compare_slice_report([{"name": "hot", "pct": 50.0, "time_ns": 50}])
+        ),
+        encoding="utf-8",
+    )
+    malformed_path.write_text(
+        json.dumps({"tool": "clankerprof_slices"}), encoding="utf-8"
+    )
+
+    regressing = ["compare", "--before", str(before_path), "--after", str(after_path)]
+    malformed = ["compare", "--before", str(malformed_path), "--after", str(after_path)]
+    for entry_point, prefix in (
+        (clankerprof_main, []),
+        (autoclanker_main, ["pprof"]),
+    ):
+        assert entry_point([*prefix, *regressing]) == 5
+        captured = capsys.readouterr()
+        verdict = json.loads(captured.out)
+        assert verdict["has_regression"] is True
+        assert verdict["tool"] == "clankerprof_compare"
+
+        assert entry_point([*prefix, *malformed]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        envelope = json.loads(captured.err)
+        assert envelope["ok"] is False
+        assert envelope["error"]
+
+
+def _timed_slice_report(
+    total: int, app_pct: float, app_time: int, other_pct: float, other_time: int
+) -> dict[str, Any]:
+    return {
+        "tool": "clankerprof_slices",
+        "summary": {"total_time_ns": total},
+        "slices": [
+            {"name": "app", "pct": app_pct, "time_ns": app_time},
+            {"name": "other", "pct": other_pct, "time_ns": other_time},
+        ],
+    }
+
+
+def test_clankerprof_compare_multi_run_paired_gate() -> None:
+    # Three runs whose mean app-share delta is +10pp with modest variance: the
+    # paired t is above the dof=2 critical value, so the dual-axis regression
+    # stands. Same means with huge variance fall below the critical value and
+    # read 'stable' with significant False.
+    befores = [
+        _timed_slice_report(10_000_000_000, 50.0, 5_000_000_000, 50.0, 5_000_000_000)
+        for _ in range(3)
+    ]
+    afters = [
+        _timed_slice_report(12_000_000_000, 60.0, 7_200_000_000, 40.0, 4_800_000_000),
+        _timed_slice_report(12_100_000_000, 61.0, 7_300_000_000, 39.0, 4_800_000_000),
+        _timed_slice_report(11_900_000_000, 59.0, 7_100_000_000, 41.0, 4_800_000_000),
+    ]
+    compared = compare_runs_json(befores, afters)
+    assert compared["has_regression"] is True
+    assert compared["runs"] == 3
+    assert compared["schema_version"] == COMPARE_SCHEMA_VERSION
+    assert compared["before_total_ns"] == 10_000_000_000.0
+    assert compared["before_total_ns_runs"] == [
+        10_000_000_000,
+        10_000_000_000,
+        10_000_000_000,
+    ]
+    assert compared["after_total_ns_runs"] == [
+        12_000_000_000,
+        12_100_000_000,
+        11_900_000_000,
+    ]
+    by_name = {
+        cast(str, row["name"]): row
+        for row in cast(list[dict[str, Any]], compared["slices"])
+    }
+    app = by_name["app"]
+    assert app["status"] == "regression"
+    assert app["gate_basis"] == "share_and_time"
+    assert app["delta_abs"] == 10.0
+    assert app["paired"] == {
+        "n": 3,
+        "mean_delta_pct": 10.0,
+        "std_delta_pct": 1.0,
+        "t_stat": 17.32050807568877,
+        "significant": True,
+    }
+
+    # Same +10pp mean, wildly varying per run (deltas 40, -20, 10): t below the
+    # critical value, so the regression is not significant.
+    noisy_afters = [
+        _timed_slice_report(12_000_000_000, 90.0, 7_000_000_000, 10.0, 5_000_000_000),
+        _timed_slice_report(12_000_000_000, 30.0, 7_000_000_000, 70.0, 5_000_000_000),
+        _timed_slice_report(12_000_000_000, 60.0, 7_000_000_000, 40.0, 5_000_000_000),
+    ]
+    noisy = compare_runs_json(befores, noisy_afters)
+    assert noisy["has_regression"] is False
+    noisy_app = {
+        cast(str, row["name"]): row
+        for row in cast(list[dict[str, Any]], noisy["slices"])
+    }["app"]
+    assert noisy_app["status"] == "stable"
+    assert noisy_app["paired"]["mean_delta_pct"] == 10.0
+    assert noisy_app["paired"]["significant"] is False
+
+
+def test_clankerprof_compare_multi_run_degenerate_zero_variance() -> None:
+    # Identical share-only deltas each run: the sample std is zero, so the
+    # statistic is undefined (t_stat null) but the consistent positive delta is
+    # significant. Share-only rows keep the recorded fallback and still gate.
+    befores = [
+        _compare_slice_report([{"name": "hot", "pct": 10.0, "frames": []}])
+        for _ in range(3)
+    ]
+    afters = [
+        _compare_slice_report([{"name": "hot", "pct": 50.0, "frames": []}])
+        for _ in range(3)
+    ]
+    compared = compare_runs_json(befores, afters)
+    row = cast(list[dict[str, Any]], compared["slices"])[0]
+    assert row["paired"]["t_stat"] is None
+    assert row["paired"]["significant"] is True
+    assert row["paired"]["std_delta_pct"] == 0.0
+    assert row["gate_basis"] == "share_only"
+    assert compared["has_regression"] is True
+
+
+def test_clankerprof_compare_multi_run_requires_equal_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Direct API: zero and unequal counts share one message.
+    report = _compare_slice_report([{"name": "hot", "pct": 10.0}])
+    for befores, afters in (([report], []), ([report, report], [report])):
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Compare requires the same number of --before and --after reports\."
+            ),
+        ):
+            compare_runs_json(befores, afters)
+
+    # CLI: mismatched --before/--after counts exit 2 with the shared envelope.
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    before_path.write_text(json.dumps(report), encoding="utf-8")
+    after_path.write_text(json.dumps(report), encoding="utf-8")
+    exit_code = clankerprof_main(
+        [
+            "compare",
+            "--before",
+            str(before_path),
+            "--after",
+            str(after_path),
+            "--before",
+            str(before_path),
+        ]
+    )
+    assert exit_code == 2
+    envelope = _error_envelope(capsys)
+    assert (
+        envelope["error"]
+        == "Compare requires the same number of --before and --after reports."
+    )
+
+
+def test_clankerprof_compare_single_run_output_is_unchanged() -> None:
+    # n==1 through compare_runs_json is byte-identical to the single-run
+    # verdict: no 'runs'/'paired' keys, so the existing byte-parity flag matrix
+    # is unaffected.
+    before = _timed_slice_report(100, 10.0, 10, 90.0, 90)
+    after = _timed_slice_report(100, 50.0, 50, 50.0, 50)
+    via_runs = compare_runs_json([before], [after])
+    direct = compare_json(before, after)
+    assert via_runs == direct
+    assert "runs" not in via_runs
+    assert all(
+        "paired" not in row for row in cast(list[dict[str, Any]], via_runs["slices"])
+    )
+
+
+def test_clankerprof_compare_multi_run_boundary_reports() -> None:
+    # Multi-run aggregation covers boundary reports too, with the paired block
+    # on every row and the same significance gate.
+    def boundary(total: int, pct: float, time: int) -> dict[str, Any]:
+        return {
+            "tool": "clankerprof_boundaries",
+            "summary": {"total_time_ns": total},
+            "boundaries": [
+                {
+                    "name": "web",
+                    "pct_of_profile": pct,
+                    "total_time_ns": time,
+                }
+            ],
+        }
+
+    befores = [boundary(1000, 40.0, 400) for _ in range(3)]
+    afters = [
+        boundary(1200, 60.0, 720),
+        boundary(1200, 61.0, 730),
+        boundary(1200, 59.0, 710),
+    ]
+    compared = compare_runs_json(befores, afters)
+    assert compared["projection"] == "boundaries"
+    assert compared["runs"] == 3
+    web = cast(list[dict[str, Any]], compared["rows"])[0]
+    assert web["status"] == "regression"
+    assert web["paired"]["n"] == 3
+    assert web["paired"]["significant"] is True
+    assert compared["has_regression"] is True
+
+
 def test_clankerprof_boundary_compare_orders_top_improvements_by_magnitude() -> None:
     before = _compare_boundary_report(
         [
@@ -1433,12 +1862,14 @@ def test_clankerprof_compare_output_receipt_preserves_regression_exit(
     after_path = tmp_path / "after.json"
     output_path = tmp_path / "compare.json"
     global_output_path = tmp_path / "compare-global.json"
+    # The fixture regresses on BOTH axes (share and absolute time) so it
+    # exercises the dual-axis gate rather than the share-only fallback.
     before_path.write_text(
         json.dumps(
             {
                 "tool": "clankerprof_slices",
                 "summary": {"total_time_ns": 100},
-                "slices": [{"name": "A", "pct": 10.0}],
+                "slices": [{"name": "A", "pct": 10.0, "time_ns": 10}],
             }
         ),
         encoding="utf-8",
@@ -1448,7 +1879,7 @@ def test_clankerprof_compare_output_receipt_preserves_regression_exit(
             {
                 "tool": "clankerprof_slices",
                 "summary": {"total_time_ns": 100},
-                "slices": [{"name": "A", "pct": 50.0}],
+                "slices": [{"name": "A", "pct": 50.0, "time_ns": 50}],
             }
         ),
         encoding="utf-8",
@@ -1465,16 +1896,18 @@ def test_clankerprof_compare_output_receipt_preserves_regression_exit(
             str(output_path),
         ]
     )
-    assert exit_code == 2
+    assert exit_code == 5
     receipt = json.loads(capsys.readouterr().out)
     assert receipt == {
         "has_regression": True,
         "ok": True,
         "output": str(output_path),
+        "schema_version": "clankerprof.compare.v2",
         "tool": "clankerprof_compare",
     }
     artifact = json.loads(output_path.read_text(encoding="utf-8"))
     assert artifact["tool"] == "clankerprof_compare"
+    assert artifact["schema_version"] == "clankerprof.compare.v2"
     assert artifact["has_regression"] is True
 
     exit_code = clankerprof_main(
@@ -1488,7 +1921,7 @@ def test_clankerprof_compare_output_receipt_preserves_regression_exit(
             str(after_path),
         ]
     )
-    assert exit_code == 2
+    assert exit_code == 5
     capsys.readouterr()
     assert global_output_path.read_text(encoding="utf-8") == output_path.read_text(
         encoding="utf-8"
@@ -1529,6 +1962,7 @@ def test_autoclanker_pprof_compare_output_receipt_both_placements(
         "has_regression": False,
         "ok": True,
         "output": str(local_path),
+        "schema_version": "clankerprof.compare.v2",
         "tool": "clankerprof_compare",
     }
 
@@ -1548,6 +1982,270 @@ def test_autoclanker_pprof_compare_output_receipt_both_placements(
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["output"] == str(global_path)
     assert global_path.read_text(encoding="utf-8") == local_path.read_text(
+        encoding="utf-8"
+    )
+
+
+def _goalloop_probe_paths(tmp_path: Path) -> tuple[Path, Path]:
+    """The T3-001 verifier probe: the profile got 2x absolutely faster
+    (10s -> 5s) while the app slice's share rose — delta_perf must land at a
+    truthful +0.5 (positive = faster) with zero regressed rows."""
+    before_path = tmp_path / "gl-before.json"
+    after_path = tmp_path / "gl-after.json"
+    before_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 10_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 50.0, "time_ns": 5_000_000_000},
+                    {"name": "other", "pct": 50.0, "time_ns": 5_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    after_path.write_text(
+        json.dumps(
+            {
+                "tool": "clankerprof_slices",
+                "summary": {"total_time_ns": 5_000_000_000},
+                "slices": [
+                    {"name": "app", "pct": 60.0, "time_ns": 3_000_000_000},
+                    {"name": "other", "pct": 40.0, "time_ns": 2_000_000_000},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return before_path, after_path
+
+
+_GOALLOOP_PROBE_METRICS = {
+    "after_total_ns": 5_000_000_000,
+    "before_total_ns": 10_000_000_000,
+    "compare_schema_version": "clankerprof.compare.v2",
+    "delta_perf": 0.5,
+    # Flattened scalar per-row absolute deltas, ranked by |delta_time_ns|.
+    "delta_time_ns:app": -2_000_000_000,
+    "delta_time_ns:other": -3_000_000_000,
+    "has_regression": False,
+    "improved_rows": 1,
+    "regressed_rows": 0,
+    "utility": 0.5,
+}
+
+
+def test_clankerprof_compare_emits_goalloop_metrics_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before_path, after_path = _goalloop_probe_paths(tmp_path)
+    argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+        "--emit-goalloop-metrics",
+    ]
+
+    assert clankerprof_main(argv) == 0
+    standalone_out = capsys.readouterr().out
+    lines = standalone_out.splitlines()
+    metrics_lines = [line for line in lines if line.startswith("GOALLOOP_METRICS=")]
+    # Exactly one machine line, after the verdict JSON: the goalloop adapter
+    # treats multiple GOALLOOP_METRICS lines as a hard failure, and the JSON
+    # must stay a parseable prefix of stdout.
+    assert len(metrics_lines) == 1
+    assert lines[-1] == metrics_lines[0]
+    verdict = json.loads("\n".join(lines[:-1]))
+    assert verdict["tool"] == "clankerprof_compare"
+    assert verdict["has_regression"] is False
+    assert "emit_lines" not in verdict
+    # A truthful positive delta_perf for a 2x speedup — the inverted signal
+    # (share-only regression reading as negative utility) is gone.
+    metrics = json.loads(metrics_lines[0].removeprefix("GOALLOOP_METRICS="))
+    assert metrics == _GOALLOOP_PROBE_METRICS
+
+    # The umbrella shares run_compare and must emit identical bytes.
+    assert autoclanker_main(["pprof", *argv]) == 0
+    assert capsys.readouterr().out == standalone_out
+
+
+def test_clankerprof_compare_emits_eval_evidence_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before_path, after_path = _goalloop_probe_paths(tmp_path)
+
+    assert (
+        clankerprof_main(
+            [
+                "compare",
+                "--before",
+                str(before_path),
+                "--after",
+                str(after_path),
+                "--emit-goalloop-metrics",
+                "--emit-eval-evidence",
+            ]
+        )
+        == 0
+    )
+    lines = capsys.readouterr().out.splitlines()
+    # Combinable flags emit metrics first, then evidence, both after the JSON.
+    assert lines[-2].startswith("GOALLOOP_METRICS=")
+    assert lines[-1].startswith("GOALLOOP_EVIDENCE=")
+    envelope = json.loads(lines[-1].removeprefix("GOALLOOP_EVIDENCE="))
+    assert envelope == {
+        "clankerprof_compare": {
+            "after_total_ns": 5_000_000_000,
+            "before_total_ns": 10_000_000_000,
+            "has_regression": False,
+            "options": {
+                "threshold_abs": 2.0,
+                "threshold_rel": 15.0,
+                "threshold_time_ns": 0,
+            },
+            "projection": "slices",
+            "rows": [
+                {
+                    "after_pct": 60.0,
+                    "before_pct": 50.0,
+                    "delta_abs": 10.0,
+                    "delta_time_ns": -2_000_000_000,
+                    "gate_basis": "share_and_time",
+                    "name": "app",
+                    "status": "stable",
+                },
+                {
+                    "after_pct": 40.0,
+                    "before_pct": 50.0,
+                    "delta_abs": -10.0,
+                    "delta_time_ns": -3_000_000_000,
+                    "gate_basis": "share_and_time",
+                    "name": "other",
+                    "status": "improvement",
+                },
+            ],
+            "schema_version": "clankerprof.compare.v2",
+        }
+    }
+
+    # The envelope caps its rows at 32, keeping the verdict's own
+    # |delta_abs|-descending order.
+    wide_before = tmp_path / "wide-before.json"
+    wide_after = tmp_path / "wide-after.json"
+    wide_before.write_text(
+        json.dumps(
+            _compare_slice_report(
+                [{"name": f"row{index:02}", "pct": 1.0} for index in range(40)]
+            )
+        ),
+        encoding="utf-8",
+    )
+    wide_after.write_text(
+        json.dumps(
+            _compare_slice_report(
+                [
+                    {"name": f"row{index:02}", "pct": 1.0 + index * 0.01}
+                    for index in range(40)
+                ]
+            )
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        clankerprof_main(
+            [
+                "compare",
+                "--before",
+                str(wide_before),
+                "--after",
+                str(wide_after),
+                "--emit-eval-evidence",
+            ]
+        )
+        == 0
+    )
+    wide_lines = capsys.readouterr().out.splitlines()
+    wide_envelope = json.loads(wide_lines[-1].removeprefix("GOALLOOP_EVIDENCE="))
+    wide_rows = wide_envelope["clankerprof_compare"]["rows"]
+    assert len(wide_rows) == 32
+    assert wide_rows[0]["name"] == "row39"
+    assert wide_rows[0]["gate_basis"] == "share_only"
+
+
+def test_clankerprof_compare_emit_lines_survive_output_receipt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before_path, after_path = _goalloop_probe_paths(tmp_path)
+    plain_artifact = tmp_path / "verdict-plain.json"
+    flagged_artifact = tmp_path / "verdict-flagged.json"
+    base_argv = [
+        "compare",
+        "--before",
+        str(before_path),
+        "--after",
+        str(after_path),
+    ]
+
+    assert clankerprof_main([*base_argv, "--output", str(plain_artifact)]) == 0
+    capsys.readouterr()
+    assert (
+        clankerprof_main(
+            [
+                *base_argv,
+                "--emit-goalloop-metrics",
+                "--emit-eval-evidence",
+                "--output",
+                str(flagged_artifact),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    # Receipt JSON first, then both machine lines on stdout only.
+    assert lines[-2].startswith("GOALLOOP_METRICS=")
+    assert lines[-1].startswith("GOALLOOP_EVIDENCE=")
+    receipt = json.loads("\n".join(lines[:-2]))
+    assert receipt == {
+        "has_regression": False,
+        "ok": True,
+        "output": str(flagged_artifact),
+        "schema_version": "clankerprof.compare.v2",
+        "tool": "clankerprof_compare",
+    }
+    metrics = json.loads(lines[-2].removeprefix("GOALLOOP_METRICS="))
+    assert metrics == _GOALLOOP_PROBE_METRICS
+    # The verdict artifact bytes are unchanged by the emit flags.
+    assert flagged_artifact.read_text(encoding="utf-8") == plain_artifact.read_text(
+        encoding="utf-8"
+    )
+    assert "emit_lines" not in json.loads(flagged_artifact.read_text(encoding="utf-8"))
+
+    # The umbrella receipt path prints the same receipt-then-lines shape.
+    umbrella_artifact = tmp_path / "verdict-umbrella.json"
+    assert (
+        autoclanker_main(
+            [
+                "pprof",
+                *base_argv,
+                "--emit-goalloop-metrics",
+                "--emit-eval-evidence",
+                "--output",
+                str(umbrella_artifact),
+            ]
+        )
+        == 0
+    )
+    umbrella_lines = capsys.readouterr().out.splitlines()
+    assert umbrella_lines[-2] == lines[-2]
+    assert umbrella_lines[-1] == lines[-1]
+    assert umbrella_artifact.read_text(encoding="utf-8") == plain_artifact.read_text(
         encoding="utf-8"
     )
 
@@ -3703,7 +4401,10 @@ def test_clankerprof_slice_analysis_supports_filters_collapse_attributes_and_com
     after_slices = cast(list[dict[str, object]], after["slices"])
     for item in after_slices:
         if item["name"] == "app":
+            # Regress on both axes: the dual-axis gate requires the absolute
+            # time to increase alongside the share.
             item["pct"] = 30.0
+            item["time_ns"] = 3_000_000
     compared = compare_slice_json(
         before,
         cast(dict[str, object], after),
@@ -3728,7 +4429,10 @@ def test_clankerprof_compare_supports_boundary_outputs() -> None:
     after_buckets = cast(list[dict[str, object]], after_boundary["buckets"])
     for bucket in after_buckets:
         if bucket["name"] == "Mechanics":
+            # Regress on both axes: the dual-axis gate requires the absolute
+            # time to increase alongside the share.
             bucket["pct"] = 90.0
+            bucket["time_ns"] = cast(int, bucket["time_ns"]) * 10
 
     compared = compare_boundary_json(
         cast(dict[str, Any], before),
@@ -4505,15 +5209,17 @@ unattributed_libraries: 1
 def test_clankerprof_compare_exits_nonzero_for_regression_gate(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # Regresses on BOTH axes (share and absolute time) so the dual-axis gate
+    # itself is exercised, not the share-only fallback.
     before: dict[str, Any] = {
         "tool": "clankerprof_slices",
         "summary": {"total_time_ns": 100, "matching_time_ns": 100},
-        "slices": [{"name": "rendering", "pct": 10.0, "frames": []}],
+        "slices": [{"name": "rendering", "pct": 10.0, "time_ns": 10, "frames": []}],
     }
     after: dict[str, Any] = {
         "tool": "clankerprof_slices",
         "summary": {"total_time_ns": 100, "matching_time_ns": 100},
-        "slices": [{"name": "rendering", "pct": 15.0, "frames": []}],
+        "slices": [{"name": "rendering", "pct": 15.0, "time_ns": 15, "frames": []}],
     }
     before_path = tmp_path / "before.json"
     after_path = tmp_path / "after.json"
@@ -4536,10 +5242,12 @@ def test_clankerprof_compare_exits_nonzero_for_regression_gate(
                 "rendering",
             ]
         )
-        == 2
+        == 5
     )
     payload = json.loads(capsys.readouterr().out)
     assert payload["has_regression"] is True
+    assert payload["schema_version"] == "clankerprof.compare.v2"
+    assert payload["slices"][0]["gate_basis"] == "share_and_time"
 
 
 @covers("M9-005")
@@ -4565,6 +5273,42 @@ def test_clankerprof_real_profile_parity_helper_requires_opt_in(
     assert parity_main(["--profile", str(profile_path)]) == 2
     error_payload = json.loads(capsys.readouterr().err)
     assert "CLANKERPROF_REAL_PROFILE_PARITY" in error_payload["error"]
+
+
+def test_clankerprof_cargo_timeout_knob_rejects_non_finite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The `cargo run` timeout knob is a bounded-subprocess-timeout site
+    (M11 invariant 1): a non-finite value parses as a float but would silently
+    disable the bound — a NaN or infinite deadline never fires — so `inf`,
+    `-inf`, `+inf`, `Infinity`, and `nan` must all fall back to the default,
+    exactly like the shared autoclanker timeout helper. clankerprof cannot
+    import that helper (one-way dependency direction), so this mirrors the
+    sanctioned math.isfinite guard inline; enforce it here for this site."""
+    from clankerprof.parity import (
+        CARGO_TIMEOUT_ENV,
+        DEFAULT_CARGO_TIMEOUT_SEC,
+        _cargo_timeout_sec,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    monkeypatch.delenv(CARGO_TIMEOUT_ENV, raising=False)
+    assert _cargo_timeout_sec() == DEFAULT_CARGO_TIMEOUT_SEC
+
+    for rejected in (
+        "nan",
+        "inf",
+        "-inf",
+        "+inf",
+        "Infinity",
+        "not_a_number",
+        "0",
+        "-5",
+    ):
+        monkeypatch.setenv(CARGO_TIMEOUT_ENV, rejected)
+        assert _cargo_timeout_sec() == DEFAULT_CARGO_TIMEOUT_SEC, rejected
+
+    monkeypatch.setenv(CARGO_TIMEOUT_ENV, "42.5")
+    assert _cargo_timeout_sec() == 42.5
 
 
 @covers("M9-006")
@@ -5889,7 +6633,7 @@ def test_clankerprof_compare_focus_flags_take_one_comma_delimited_value(
     capsys.readouterr()
     assert clankerprof_main([*gated, "--focus-slices", "b", "--focus-slices", "a"]) == 0
     capsys.readouterr()
-    assert clankerprof_main([*gated, "--focus-slices", "a", "--focus-slices", "b"]) == 2
+    assert clankerprof_main([*gated, "--focus-slices", "a", "--focus-slices", "b"]) == 5
     last_wins = json.loads(capsys.readouterr().out)
     assert last_wins["has_regression"] is True
 
@@ -7901,7 +8645,7 @@ def test_clankerprof_comma_names_rejected_and_focus_fails_closed(
     exit_code = clankerprof_main(
         ["compare", "--before", str(before_path), "--after", str(after_path)]
     )
-    assert exit_code == 2
+    assert exit_code == 5
     payload = json.loads(capsys.readouterr().out)
     assert payload["has_regression"] is True
 
@@ -7938,3 +8682,95 @@ def test_clankerprof_decoder_rejects_over_maximum_field_numbers() -> None:
         decode_profile_bytes(b"\x80\x80\x80\x80\x10\x00")
     profile = decode_profile_bytes(b"\xf8\xff\xff\xff\x0f\x00")
     assert profile.to_sample_facts().samples == ()
+
+
+def _example_profile_payload(app_ns: int, runtime_ns: int) -> bytes:
+    """The examples/clankerprof/profiles regeneration recipe, ungzipped.
+
+    Keep this in lockstep with the snippet documented verbatim in
+    examples/clankerprof/profiles/README.md: the shipped binaries are pinned
+    to this builder output below.
+    """
+    builder = PprofFixtureBuilder.create()
+    app_parse = builder.function("app_parse", "/srv/app/parse.py")
+    runtime_loop = builder.function("runtime_eval_loop", "/opt/runtime/eval_loop.c")
+    builder.sample((builder.location(app_parse),), app_ns)
+    builder.sample((builder.location(runtime_loop),), runtime_ns)
+    return builder.encode()
+
+
+def test_clankerprof_example_profiles_decode_and_compare(tmp_path: Path) -> None:
+    """The shipped example profiles stay decodable, regenerable, and stable.
+
+    The committed before/after pair encodes the canonical dual-axis scenario:
+    uniformly faster (10s -> 5s) while the app share climbs 50% -> 60%, so a
+    share-only gate would false-flag a regression the v2 dual-axis gate
+    correctly reports as stable.
+    """
+    root = Path(__file__).resolve().parents[1]
+    profiles_dir = root / "examples" / "clankerprof" / "profiles"
+    before_path = profiles_dir / "before.pb.gz"
+    after_path = profiles_dir / "after.pb.gz"
+    slices_config = profiles_dir / "slices.yml"
+
+    # The committed binaries are exactly the documented regeneration
+    # snippet's output; the pin compares gunzipped payloads so it is
+    # independent of the platform's compressed-byte choices.
+    assert gzip.decompress(before_path.read_bytes()) == _example_profile_payload(
+        5_000_000_000, 5_000_000_000
+    )
+    assert gzip.decompress(after_path.read_bytes()) == _example_profile_payload(
+        3_000_000_000, 2_000_000_000
+    )
+
+    facts_payload = sample_facts_to_jsonable(
+        load_profile(str(before_path)).to_sample_facts()
+    )
+    assert facts_payload["schema_version"] == SAMPLE_FACTS_SCHEMA_VERSION
+    assert facts_payload["schema_version"] == "clankerprof.sample_facts.v2"
+    facts_summary = cast("dict[str, Any]", facts_payload["summary"])
+    assert facts_summary["total_primary_value"] == 10_000_000_000
+
+    reports: dict[str, dict[str, Any]] = {}
+    for name, profile_path in (("before", before_path), ("after", after_path)):
+        output_path = tmp_path / f"{name}.json"
+        assert (
+            clankerprof_main(
+                [
+                    "slices",
+                    "--profile",
+                    str(profile_path),
+                    "--slices",
+                    str(slices_config),
+                    "--output",
+                    str(output_path),
+                ]
+            )
+            == 0
+        )
+        reports[name] = cast(
+            "dict[str, Any]", json.loads(output_path.read_text(encoding="utf-8"))
+        )
+
+    assert reports["before"]["summary"]["total_time_ns"] == 10_000_000_000
+    assert reports["after"]["summary"]["total_time_ns"] == 5_000_000_000
+
+    verdict = compare_json(reports["before"], reports["after"])
+    assert verdict["has_regression"] is False
+    assert verdict["before_total_ns"] == 10_000_000_000
+    assert verdict["after_total_ns"] == 5_000_000_000
+    rows = {
+        cast(str, row["name"]): row
+        for row in cast("list[dict[str, Any]]", verdict["slices"])
+    }
+    app = rows["app"]
+    assert (app["before_pct"], app["after_pct"]) == (50.0, 60.0)
+    # Share-only (pre-v2) semantics would have gated this row: both share
+    # thresholds are exceeded ...
+    assert app["delta_abs"] == 10.0
+    assert app["delta_rel"] == 20.0
+    # ... but the absolute time fell, so the dual-axis gate holds it stable.
+    assert app["delta_time_ns"] == -2_000_000_000
+    assert app["gate_basis"] == "share_and_time"
+    assert app["status"] == "stable"
+    assert rows["default"]["status"] == "improvement"

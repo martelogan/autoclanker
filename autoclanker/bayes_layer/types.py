@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Literal, TypeAlias, cast
 
 JsonScalar: TypeAlias = None | bool | int | float | str
@@ -74,7 +74,7 @@ EvalPolicyMode: TypeAlias = Literal["auto", "exclusive", "parallel_ok"]
 EvalMeasurementMode: TypeAlias = Literal["exclusive", "parallel_ok"]
 EvalStabilizationMode: TypeAlias = Literal["off", "soft"]
 PreferenceDirection: TypeAlias = Literal["left", "right", "tie"]
-IsolationMode: TypeAlias = Literal["git_worktree", "copy", "fixture"]
+IsolationMode: TypeAlias = Literal["git_worktree", "copy", "fixture", "none"]
 FrontierOriginKind: TypeAlias = Literal[
     "legacy_pool",
     "manual",
@@ -103,6 +103,7 @@ FailureMode: TypeAlias = Literal[
 EvalStatus: TypeAlias = Literal[
     "valid", "compile_fail", "runtime_fail", "oom", "timeout"
 ]
+MetricProvenance: TypeAlias = Literal["real", "heuristic", "fixture", "absent"]
 
 
 class AutoclankerError(Exception):
@@ -119,6 +120,10 @@ class SessionFailure(AutoclankerError):
 
 class AdapterFailure(AutoclankerError):
     """Raised when an adapter cannot satisfy a requested action."""
+
+
+class AdapterTimeout(AdapterFailure):
+    """Raised when an adapter subprocess exceeded its bounded timeout."""
 
 
 def _stringify_key(value: object) -> str:
@@ -493,6 +498,8 @@ class ValidEvalResult:
     eval_contract: EvalContractSnapshot | None = None
     execution_metadata: EvalExecutionMetadata | None = None
     evidence_metadata: dict[str, JsonValue] | None = None
+    run_id: str | None = None
+    metric_provenance: MetricProvenance | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,6 +538,8 @@ class AggregatedObservation:
     peak_vram_mb_mean: float
     count: int
     status_counts: dict[str, int]
+    objective_count: int = 0
+    objective_excluded_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,6 +590,17 @@ class ObjectivePosterior:
     used_jitter: float = 0.0
     observation_noise: float | None = None
     fallback_reason: str | None = None
+    # Diagnostic: pairwise preference pseudo-observations applied as
+    # difference rows in the exact fit. Never counted in observation_count
+    # (an eval-observation count); their precisions do enter
+    # effective_observation_count, which is a sum of row precisions.
+    preference_row_count: int = 0
+    # Mean recorded utility across failed (non-"valid") evaluations, None when
+    # the session has observed no failures. Acquisition folds it into expected
+    # utility as the failure branch of ``p * u + (1 - p) * u_fail`` — capped at
+    # acquisition time so a failed gate printing an inflated utility can never
+    # make failure look attractive.
+    failure_utility: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,6 +654,23 @@ class PosteriorGraphEdge:
 class PosteriorGraph:
     nodes: tuple[str, ...]
     edges: tuple[PosteriorGraphEdge, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CandidatePool:
+    """Automatic candidate pool plus coverage diagnostics.
+
+    ``coverage`` is ``enumerated_count / reachable_count`` capped at ``1.0``,
+    where ``reachable_count`` is the full factorial space over materializable
+    genes. ``mask_filtered_count`` counts distinct genotypes excluded by
+    compiled hard masks before candidate IDs were assigned.
+    """
+
+    candidates: tuple[tuple[str, tuple[GeneStateRef, ...]], ...]
+    enumerated_count: int
+    reachable_count: int
+    coverage: float
+    mask_filtered_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -704,6 +741,12 @@ class PosteriorSummary:
     objective_used_jitter: float = 0.0
     objective_observation_noise: float | None = None
     objective_fallback_reason: str | None = None
+    objective_excluded_observation_count: int = 0
+    objective_preference_row_count: int = 0
+    pool_coverage: float | None = None
+    pool_enumerated: int | None = None
+    pool_reachable: int | None = None
+    masked_candidate_ids: tuple[str, ...] = ()
     fit_runtime_ms: float | None = None
     suggest_runtime_ms: float | None = None
     influence_summary: tuple[InfluenceSummary, ...] = ()
@@ -745,6 +788,20 @@ class CommitDecision:
     reason: str
     thresholds: dict[str, float]
     influence_summary: tuple[InfluenceSummary, ...] = ()
+    # The policy the judged candidate is contrasted against: the registry
+    # default genotype (the deployed configuration), recorded as
+    # "registry_default". None only for the no-candidates decision.
+    incumbent_candidate_id: str | None = None
+    # Posterior-mean utility predicted for the incumbent policy.
+    incumbent_utility: float = 0.0
+    # Std of the joint-posterior contrast u(best) - u(incumbent).
+    contrast_std: float = 0.0
+    # max(epsilon_commit_floor_min, epsilon_commit_spread_fraction * observed
+    # valid utility spread) — the effective minimum gain for this decision.
+    epsilon_effective: float = 0.0
+    # "joint_contrast" (exact backend, d^T Sigma d) or
+    # "independent_marginals" (heuristic fallback, sums marginal variances).
+    gain_probability_backend: str = "joint_contrast"
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,3 +887,7 @@ class SessionStatus:
     proposal_entry_count: int = 0
     latest_proposal_id: str | None = None
     latest_proposal_state: ProposalReadinessState | None = None
+    quarantined_observation_count: int = 0
+    observation_contract_digest_counts: dict[str, int] = field(
+        default_factory=dict[str, int]
+    )
